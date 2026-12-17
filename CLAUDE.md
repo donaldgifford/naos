@@ -42,11 +42,10 @@ just run --kernel testdata/vmlinux --mem 256
 Arguments after `just test` go to nextest, so `just test page_tables` runs the
 tests whose name contains "page_tables".
 
-Tests that need KVM skip themselves when `/dev/kvm` is not accessible. CI opens
-it first and fails if it can't, so the KVM unit tests do run there. The boot e2e
-test also needs `testdata/vmlinux` and skips without it, including in CI. Build
-the kernel with `just kernel-linux` and run `just test` after changing boot or
-vCPU code.
+Tests that need KVM skip themselves when `/dev/kvm` is not accessible, and the
+boot e2e test also skips without `testdata/vmlinux`. CI provides both and fails
+if either is missing. Locally, run `just kernel-linux` once so that `just test`
+boots a real guest.
 
 ## Development Environment
 

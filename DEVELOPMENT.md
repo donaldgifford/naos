@@ -80,52 +80,44 @@ naos-linux boots a Linux vmlinux ELF. We build our own from source against
 built from first principles: we want to know exactly what's in the kernel we're
 booting and why.
 
-The test kernel lives outside the naos repo (it's large and not source code we
-own). Convention: build it under `~/src/linux` and symlink the resulting vmlinux
-into `~/code/naos/testdata/vmlinux`. When `naos-macos` is ready, it will need
-its own aarch64 test kernel under `testdata/aarch64/` — instructions will be
-added here at that time.
+`scripts/build-test-kernel-x86_64.sh` does the whole job. It downloads a pinned
+kernel version into `target/test-kernel/`, checks its SHA-256, configures and
+builds it, and copies the result to `testdata/vmlinux`. That file is gitignored.
+When `naos-macos` is ready, it will need its own aarch64 test kernel under
+`testdata/aarch64/`.
 
-### One-time setup
-
-On NixOS, drop into a shell with the kernel build dependencies:
-
-```bash
-nix-shell -p gcc gnumake flex bison bc elfutils openssl pkg-config ncurses
-```
+### Build dependencies
 
 On Debian/Ubuntu:
 
 ```bash
-sudo apt install build-essential flex bison bc libelf-dev libssl-dev libncurses-dev
+sudo apt install build-essential flex bison bc libelf-dev libssl-dev
 ```
 
-### Fetch and configure
+On NixOS, run the build inside a shell that has them:
 
 ```bash
-mkdir -p ~/src && cd ~/src
-git clone --depth 1 --branch v6.12 https://github.com/torvalds/linux.git
-cd linux
-
-# Start from the smallest possible config.
-make tinyconfig
-
-# Enable just enough to boot under naos and print to serial.
-# Each option below has a specific reason — do not add more without justification.
-./scripts/config \
-  --enable 64BIT \
-  --enable PRINTK \
-  --enable EARLY_PRINTK \
-  --enable TTY \
-  --enable SERIAL_8250 \
-  --enable SERIAL_8250_CONSOLE \
-  --enable BINFMT_ELF
-
-# Resolve any new dependencies tinyconfig didn't pull in.
-make olddefconfig
+nix-shell -p gcc gnumake flex bison bc elfutils openssl pkg-config curl xz \
+  --run ./scripts/build-test-kernel-x86_64.sh
 ```
 
-What each option buys us:
+### Build
+
+```bash
+just kernel-linux
+```
+
+The first build takes a few minutes, depending on the machine. Later runs reuse
+the source tree and rebuild only what changed. `cargo clean` removes the source
+tree but leaves `testdata/vmlinux` alone.
+
+To build a kernel tree of your own instead of the pinned version, set
+`NAOS_KERNEL_SRC` to its path. The script overwrites its `.config`.
+
+### Configuration
+
+The script starts from `tinyconfig` and enables only what naos needs. Do not add
+an option without a reason:
 
 - **64BIT** — naos-linux boots the vCPU directly into long mode; we need a
   64-bit kernel.
@@ -138,41 +130,11 @@ What each option buys us:
 - **BINFMT_ELF** — strictly speaking only needed once we have userspace, but
   tinyconfig disables it and re-enabling now avoids surprise later.
 
-### Build
+### Upgrading the kernel
 
-```bash
-make -j$(nproc) vmlinux
-```
-
-This produces `vmlinux` (the ELF naos-linux loads) in the kernel source root. On
-a workstation-class machine this is a 3–5 minute build the first time, much
-faster on subsequent rebuilds.
-
-### Wire it into naos
-
-```bash
-mkdir -p ~/code/naos/testdata
-ln -sf ~/src/linux/vmlinux ~/code/naos/testdata/vmlinux
-```
-
-`testdata/` is gitignored — the vmlinux is a build artifact, not source.
-
-### Shortcut: the kernel-build script
-
-The "one-time setup", "Fetch and configure", "Build", and "Wire it into naos"
-steps above are bundled into `scripts/build-test-kernel-x86_64.sh`, invoked via
-the justfile:
-
-```bash
-just kernel-linux
-```
-
-The script is idempotent — running it again after the kernel source has pulled
-new changes rebuilds only what changed and refreshes the symlink. It respects
-the `NAOS_KERNEL_SRC` environment variable if your kernel source lives somewhere
-other than `~/src/linux`. You still need the kernel source cloned and the
-build-essential packages installed (the one-time setup steps above); the script
-covers configure, build, and symlink.
+Change `KERNEL_VERSION` and `KERNEL_SHA256` together in the script. CI caches
+the built kernel under a hash of the script, so any edit to it triggers a fresh
+build there.
 
 ## Running naos-linux
 

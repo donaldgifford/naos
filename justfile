@@ -102,7 +102,7 @@ coverage:
 coverage-html:
     cargo llvm-cov -p {{ crate }} --html --open
 
-# Build the x86_64 vmlinux for naos-linux tests (kernel source in ~/src/linux)
+# Build the pinned x86_64 vmlinux for naos-linux tests
 [group('kernel')]
 kernel-linux:
     ./scripts/build-test-kernel-x86_64.sh
