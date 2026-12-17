@@ -1,7 +1,7 @@
 ---
 id: IMPL-0001
 title: "Event loop and concurrency model"
-status: Draft
+status: In Progress
 author: Donald Gifford
 created: 2026-07-06
 ---
@@ -9,7 +9,7 @@ created: 2026-07-06
 
 # IMPL 0001: Event loop and concurrency model
 
-**Status:** Draft
+**Status:** In Progress
 **Author:** Donald Gifford
 **Date:** 2026-07-06
 
