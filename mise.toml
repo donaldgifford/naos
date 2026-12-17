@@ -1,28 +1,53 @@
 [tools]
-# Install rust with the components the toolchain needs: rustfmt (fmt), clippy
-# (lint), and llvm-tools (cargo-llvm-cov coverage instrumentation). mise's rust
-# governs the active toolchain, so the components must be declared here — and
-# also in rust-toolchain.toml for anyone driving rustup directly.
-rust = { version = "latest", components = "rustfmt,clippy,llvm-tools" }
-just = "latest"
-# Rust coverage. cargo-llvm-cov is a cargo subcommand; it relies on the
-# llvm-tools component installed with rust above.
-"aqua:taiki-e/cargo-llvm-cov" = "latest"
-shellcheck = "latest"
-shfmt = "latest"
+# llvm-tools is for cargo-llvm-cov. rust-toolchain.toml declares the same
+# components for anyone driving rustup directly.
+rust = { version = "1.100", mr_boxington = true, components = "rustfmt,clippy,llvm-tools" }
+# renovate: datasource=github-releases depName=jdx/mr-boxington
+mr-boxington = "1.31.0"
 
+# Rust tooling (used by the justfile and CI)
+# renovate: datasource=crate depName=cargo-nextest
+"aqua:nextest-rs/nextest/cargo-nextest" = "latest"
+# renovate: datasource=github-releases depName=EmbarkStudios/cargo-deny
+cargo-deny = "latest"
+# renovate: datasource=github-releases depName=taiki-e/cargo-llvm-cov
+"aqua:taiki-e/cargo-llvm-cov" = "latest"
+# renovate: datasource=github-releases depName=tamasfe/taplo
+taplo = "latest"
 
 # Repo utilities
 # Formatters and linters
+# renovate: datasource=npm depName=markdownlint-cli2
 markdownlint-cli2 = "0.18.1"
+# renovate: datasource=github-releases depName=google/yamlfmt
 yamlfmt = "0.20.0"
+# renovate: datasource=github-tags depName=adrienverge/yamllint
 yamllint = "1.37.1"
+# renovate: datasource=npm depName=prettier
 prettier = "3.7.4"
-"github:donaldgifford/makefmt" = "latest"
-checkmake = "latest"
-git-cliff = "latest"
+# renovate: datasource=github-releases depName=koalaman/shellcheck
+shellcheck = "latest"
+# renovate: datasource=github-releases depName=mvdan/sh
+shfmt = "latest"
+# renovate: datasource=github-releases depName=rhysd/actionlint
+actionlint = "1.7.12"
 
 # tools
+# renovate: datasource=github-releases depName=casey/just
+just = "1.51.0"
+# renovate: datasource=github-releases depName=mikefarah/yq
 yq = "4.48.1"
+# renovate: datasource=github-releases depName=jqlang/jq
 jq = "latest"
-"github:donaldgifford/docz" = "latest"
+# renovate: datasource=github-releases depName=donaldgifford/docz
+"github:donaldgifford/docz" = "2.6.2"
+
+# Release tools
+# renovate: datasource=github-releases depName=orhun/git-cliff
+git-cliff = "latest"
+
+# Security
+# renovate: datasource=github-releases depName=aquasecurity/trivy
+trivy = "0.75.0"
+# renovate: datasource=github-releases depName=anchore/syft
+syft = "1.54.1"

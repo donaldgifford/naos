@@ -143,7 +143,7 @@ not as a single binary.
 The Cargo workspace is structured to reflect the project ladder. Crates are
 added as they are built, not speculatively.
 
-```
+```text
 naos/
 ├── Cargo.toml              # workspace manifest
 ├── ARCHITECTURE.md         # this document

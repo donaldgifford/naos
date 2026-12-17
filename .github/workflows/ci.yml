@@ -1,4 +1,5 @@
 ---
+# yaml-language-server: $schema=https://www.schemastore.org/github-workflow.json
 name: CI
 
 on:
@@ -10,70 +11,97 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+env:
+  CARGO_TERM_COLOR: always
 
+# The jobs run the same just recipes as `just ci`, with the tools pinned in
+# mise.toml, so a local `just ci` reproduces them. `just ci` additionally runs
+# the YAML, Markdown, and workflow linters and builds the docs.
 jobs:
-  check:
-    name: fmt / clippy / test / build
+  labeler:
+    name: Label PR
+    if: github.event_name == 'pull_request'
+    permissions:
+      contents: read
+      pull-requests: write
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/labeler@v6
 
-      # mise provides `just`; rust comes from the rust-toolchain.toml-pinned
-      # toolchain (rustup installs it, with the clippy/rustfmt/llvm-tools
-      # components, on the first cargo invocation).
-      - name: Set up mise (rust, just)
-        uses: jdx/mise-action@v2
+  check:
+    name: Check & Lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Set up mise
+        uses: jdx/mise-action@v4
         with:
-          install_args: rust just
-
-      # mise and the rustup shim can resolve to the same version under different
-      # toolchain names, and rustup auto-installs the rust-toolchain.toml
-      # toolchain with only the minimal profile. Add the components explicitly to
-      # whatever toolchain cargo resolves to so fmt/clippy are present.
-      - name: Ensure rust components
-        run: rustup component add rustfmt clippy llvm-tools
-
-      - name: Format check
+          experimental: true
+      - uses: Swatinem/rust-cache@v2
+      - name: Format check (rustfmt and taplo)
         run: just fmt-check
+      - name: Clippy
+        run: just clippy
+      - name: Deny check
+        run: just deny
 
-      - name: Clippy (warnings as errors)
-        run: just lint
-
-      # The KVM-gated unit tests and the boot e2e test skip cleanly when
-      # /dev/kvm is unavailable (as on standard hosted runners), so the suite
-      # stays green here while still exercising every pure-logic path.
-      - name: Tests
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Set up mise
+        uses: jdx/mise-action@v4
+        with:
+          experimental: true
+      - uses: Swatinem/rust-cache@v2
+      # The KVM-gated unit tests and the boot e2e test skip when /dev/kvm is
+      # unavailable, as on standard hosted runners.
+      - name: Run tests
         run: just test
 
-      - name: Build
-        run: just build
-
   coverage:
-    name: coverage
+    name: Coverage
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up mise (rust, just, cargo-llvm-cov)
-        uses: jdx/mise-action@v2
+      - uses: actions/checkout@v6
+      - name: Set up mise
+        uses: jdx/mise-action@v4
         with:
-          install_args: rust just aqua:taiki-e/cargo-llvm-cov
-
-      - name: Ensure rust components
-        run: rustup component add rustfmt clippy llvm-tools
-
-      # Hosted runners have no /dev/kvm, so the KVM-gated tests skip and their
-      # lines show as uncovered — this report covers the pure-logic surface.
-      # Full coverage requires KVM access (see DEVELOPMENT.md / `just coverage`).
-      - name: Generate lcov coverage
-        run: just coverage-lcov
-
-      - name: Upload coverage report
-        uses: actions/upload-artifact@v4
+          experimental: true
+      - uses: Swatinem/rust-cache@v2
+      # KVM-gated tests skip here, so their lines show as uncovered. Full
+      # coverage needs a host with /dev/kvm (see DEVELOPMENT.md).
+      - name: Generate coverage
+        run: just coverage
+      - name: Upload coverage
+        uses: codecov/codecov-action@v6
         with:
-          name: lcov-report
-          path: lcov.info
-          if-no-files-found: error
+          files: lcov.info
+          token: ${{ secrets.CODECOV_TOKEN }}
+          fail_ci_if_error: false
+
+  # Builds with the minimum supported Rust version instead of the mise
+  # toolchain. The version is read from `rust-version` in Cargo.toml, so there
+  # is one place to change it.
+  msrv:
+    name: MSRV Check
+    runs-on: ubuntu-latest
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    steps:
+      - uses: actions/checkout@v6
+      - name: Read rust-version from Cargo.toml
+        id: msrv
+        run: |
+          version="$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' Cargo.toml)"
+          test -n "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ steps.msrv.outputs.version }}
+      - uses: Swatinem/rust-cache@v2
+      # `+<version>` because rust-toolchain.toml would otherwise select stable.
+      - name: Check MSRV
+        run: cargo "+$MSRV" check -p naos-linux
+        env:
+          MSRV: ${{ steps.msrv.outputs.version }}

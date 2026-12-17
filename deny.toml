@@ -4,6 +4,9 @@ unmaintained = "workspace"
 yanked = "deny"
 
 [licenses]
+# The allow list is shared across projects; do not warn about entries this
+# dependency tree does not happen to use.
+unused-allowed-license = "allow"
 allow = [
   "MIT",
   "Apache-2.0",
@@ -14,6 +17,10 @@ allow = [
   "Zlib",
   "CDLA-Permissive-2.0",
 ]
+
+[licenses.private]
+# Workspace crates marked `publish = false` do not need a license expression.
+ignore = true
 
 [bans]
 multiple-versions = "warn" # flag duplicate versions in the tree
