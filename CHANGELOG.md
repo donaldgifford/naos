@@ -18,6 +18,10 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Hand the kernel a two-entry e820 map
 - Treat a guest reset request as a clean exit
 
+### Refactor
+
+- *(naos-linux)* Run the vCPU on its own thread
+
 ### Documentation
 
 - Record architecture decisions as ADRs (docz)

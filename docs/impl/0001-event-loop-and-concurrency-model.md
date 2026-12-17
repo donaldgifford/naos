@@ -157,20 +157,20 @@ VM still boots to the init panic and exits 0.
 
 #### Tasks
 
-- [ ] Change `Vmm::_guest_mem` to `Arc<GuestMemoryMmap>`; clone the `Arc` into
+- [x] Change `Vmm::_guest_mem` to `Arc<GuestMemoryMmap>`; clone the `Arc` into
   the vCPU thread while `memory::register`, `kernel::load`, and `boot::*` keep
   taking `&GuestMemoryMmap` via `Arc` deref.
-- [ ] Refactor `Vmm::run` to spawn a `std::thread` that owns the moved-in
+- [x] Refactor `Vmm::run` to spawn a `std::thread` that owns the moved-in
   `VcpuFd` (and, for now, the `serial` device) and calls the `vcpu::run`-shaped
   loop, returning its `Result` through the `JoinHandle`.
-- [ ] Guarantee the supervisor joins the vCPU thread before `Vmm`'s `VmFd` and
+- [x] Guarantee the supervisor joins the vCPU thread before `Vmm`'s `VmFd` and
   `Arc<GuestMemoryMmap>` drop, preserving KVM's fd drop-order invariant across
   the thread boundary; document the ordering.
-- [ ] Convert a vCPU-thread panic into an `anyhow` error return (match on
+- [x] Convert a vCPU-thread panic into an `anyhow` error return (match on
   `JoinHandle::join`'s `Err`), never a naked `unwrap` of the handle.
-- [ ] Keep `main` unchanged in behavior: `Vmm::new` then `Vmm::run`, same exit
+- [x] Keep `main` unchanged in behavior: `Vmm::new` then `Vmm::run`, same exit
   codes.
-- [ ] Write tests: a KVM-gated test that a spawned vCPU thread whose guest
+- [x] Write tests: a KVM-gated test that a spawned vCPU thread whose guest
   immediately `hlt`s joins with `Ok`; a non-KVM test that a panicking vCPU
   closure surfaces as an error from the supervisor rather than aborting.
 

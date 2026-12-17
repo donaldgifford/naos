@@ -40,7 +40,7 @@ struct Args {
 fn main() -> Result<()> {
     let args = Args::parse();
 
-    let mut vmm = vmm::Vmm::new(&args.kernel, args.mem, &args.cmdline)?;
+    let vmm = vmm::Vmm::new(&args.kernel, args.mem, &args.cmdline)?;
 
     vmm.run()
 }
