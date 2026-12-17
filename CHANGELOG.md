@@ -33,6 +33,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Add phased implementation docs IMPL-0001..0005
 - Resolve all IMPL open questions (all option a)
 - Add INV-0001 on what naos can learn from virtax
+- Fix the vCPU wakeup protocol before M2
 
 ### Testing
 
