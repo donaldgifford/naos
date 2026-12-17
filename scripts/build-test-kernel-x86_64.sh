@@ -1,23 +1,41 @@
-#!/bin/bash
+#!/usr/bin/env bash
 #
 # build-test-kernel-x86_64.sh
 #
-# Build the x86_64 test kernel used by naos-linux. The output vmlinux is
-# symlinked into testdata/vmlinux at the naos repo root. See DEVELOPMENT.md
-# for the one-time setup (kernel source clone, build dependencies) this
-# script assumes is in place.
+# Build the x86_64 test kernel used by naos-linux and copy it to
+# testdata/vmlinux. The kernel version and its checksum are pinned below, so
+# every machine (including CI) boots the same kernel. See DEVELOPMENT.md for
+# the build dependencies and the reason for each config option.
 #
-# This script is idempotent — run it again after pulling new kernel changes
-# and it rebuilds only what changed.
+# The source is downloaded to target/test-kernel/. Set NAOS_KERNEL_SRC to build
+# an existing kernel tree instead; its .config is overwritten.
+#
+# CI caches the result under a hash of this file, so any edit here rebuilds it.
 
 set -Eeuo pipefail
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-readonly SCRIPT_DIR
-readonly REPO_ROOT="${SCRIPT_DIR}/.."
-readonly KERNEL_SRC="${NAOS_KERNEL_SRC:-${HOME}/src/linux}"
-readonly TESTDATA_DIR="${REPO_ROOT}/testdata"
-readonly VMLINUX_SYMLINK="${TESTDATA_DIR}/vmlinux"
+# To upgrade: change both values. The checksum comes from
+# https://cdn.kernel.org/pub/linux/kernel/v6.x/sha256sums.asc
+readonly KERNEL_VERSION="6.12.122"
+readonly KERNEL_SHA256="9996dbb27157f37ead16b49d64fef540a5a49e87165aeb129dd088d1dfc18f3a"
+readonly KERNEL_URL="https://cdn.kernel.org/pub/linux/kernel/v${KERNEL_VERSION%%.*}.x/linux-${KERNEL_VERSION}.tar.xz"
+
+# Enough to boot under naos-linux and print to serial, on top of tinyconfig.
+readonly KERNEL_OPTIONS=(
+  64BIT
+  PRINTK
+  EARLY_PRINTK
+  TTY
+  SERIAL_8250
+  SERIAL_8250_CONSOLE
+  BINFMT_ELF
+)
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+readonly REPO_ROOT
+readonly WORK_DIR="${REPO_ROOT}/target/test-kernel"
+readonly KERNEL_SRC="${NAOS_KERNEL_SRC:-${WORK_DIR}/linux-${KERNEL_VERSION}}"
+readonly VMLINUX="${REPO_ROOT}/testdata/vmlinux"
 
 err() {
   echo "[$(date +'%Y-%m-%dT%H:%M:%S%z')]: $*" >&2
@@ -29,72 +47,80 @@ die() {
 }
 
 check_prerequisites() {
-  [[ -d "${KERNEL_SRC}" ]] \
-    || die "Kernel source not found at ${KERNEL_SRC}. See DEVELOPMENT.md for setup. Override the path with NAOS_KERNEL_SRC."
-
-  [[ -f "${KERNEL_SRC}/Makefile" ]] \
-    || die "${KERNEL_SRC} does not look like a kernel source tree (no Makefile)."
-
-  for cmd in make gcc flex bison bc; do
+  local cmd
+  for cmd in make gcc flex bison bc curl tar xz sha256sum; do
     command -v "${cmd}" >/dev/null 2>&1 \
       || die "Required build tool not found: ${cmd}. See DEVELOPMENT.md for the full list."
   done
 }
 
+# Download and unpack the pinned kernel, unless it is already there.
+fetch_kernel() {
+  if [[ -n "${NAOS_KERNEL_SRC:-}" ]]; then
+    [[ -f "${KERNEL_SRC}/Makefile" ]] \
+      || die "NAOS_KERNEL_SRC=${KERNEL_SRC} is not a kernel source tree (no Makefile)."
+    err "Using ${KERNEL_SRC} instead of the pinned ${KERNEL_VERSION}."
+    return
+  fi
+  if [[ -d "${KERNEL_SRC}" ]]; then
+    return
+  fi
+
+  local archive="${WORK_DIR}/linux-${KERNEL_VERSION}.tar.xz"
+  mkdir -p "${WORK_DIR}"
+  err "Downloading ${KERNEL_URL}"
+  curl -fsSL --retry 3 -o "${archive}" "${KERNEL_URL}"
+  echo "${KERNEL_SHA256}  ${archive}" | sha256sum --check --quiet \
+    || die "Checksum mismatch for ${archive}."
+
+  # Unpack beside the final path, so an interrupted run leaves no partial tree
+  # that a later run would mistake for a complete one.
+  local unpack_dir
+  unpack_dir="$(mktemp -d "${WORK_DIR}/unpack.XXXXXX")"
+  tar -xJf "${archive}" -C "${unpack_dir}"
+  mv "${unpack_dir}/linux-${KERNEL_VERSION}" "${KERNEL_SRC}"
+  rmdir "${unpack_dir}"
+  rm -f "${archive}"
+}
+
 configure_kernel() {
-  pushd "${KERNEL_SRC}" >/dev/null
-
-  # Start from the smallest possible config.
-  make tinyconfig >/dev/null
-
-  # Enable just enough to boot under naos-linux and print to serial. Each
-  # option has a specific reason — see DEVELOPMENT.md for the rationale.
-  ./scripts/config \
-    --enable 64BIT \
-    --enable PRINTK \
-    --enable EARLY_PRINTK \
-    --enable TTY \
-    --enable SERIAL_8250 \
-    --enable SERIAL_8250_CONSOLE \
-    --enable BINFMT_ELF
-
+  local option
+  make -C "${KERNEL_SRC}" tinyconfig >/dev/null
+  for option in "${KERNEL_OPTIONS[@]}"; do
+    "${KERNEL_SRC}/scripts/config" --file "${KERNEL_SRC}/.config" --enable "${option}"
+  done
   # Resolve any new dependencies tinyconfig did not pull in.
-  make olddefconfig >/dev/null
+  make -C "${KERNEL_SRC}" olddefconfig >/dev/null
 
-  popd >/dev/null
+  # olddefconfig silently drops an option whose dependencies are not met.
+  for option in "${KERNEL_OPTIONS[@]}"; do
+    grep -qx "CONFIG_${option}=y" "${KERNEL_SRC}/.config" \
+      || die "CONFIG_${option} was dropped by olddefconfig."
+  done
 }
 
 build_kernel() {
-  pushd "${KERNEL_SRC}" >/dev/null
-
   local jobs
   jobs="$(nproc 2>/dev/null || echo 4)"
-
   err "Building vmlinux (jobs=${jobs})..."
-  make -j"${jobs}" vmlinux
-
-  popd >/dev/null
+  make -C "${KERNEL_SRC}" -j"${jobs}" vmlinux
 }
 
-wire_symlink() {
-  mkdir -p "${TESTDATA_DIR}"
-
-  # Use an atomic rename so in-progress builds never see a broken symlink.
-  local tmp_link
-  tmp_link="$(mktemp -u "${TESTDATA_DIR}/vmlinux.XXXXXX")"
-
-  ln -s "${KERNEL_SRC}/vmlinux" "${tmp_link}"
-  mv -f "${tmp_link}" "${VMLINUX_SYMLINK}"
-
-  err "Symlinked ${VMLINUX_SYMLINK} -> ${KERNEL_SRC}/vmlinux"
+install_kernel() {
+  mkdir -p "$(dirname "${VMLINUX}")"
+  # Rename into place. This also replaces the symlink older versions of this
+  # script made, instead of writing through it.
+  cp "${KERNEL_SRC}/vmlinux" "${VMLINUX}.tmp"
+  mv -f "${VMLINUX}.tmp" "${VMLINUX}"
 }
 
 main() {
   check_prerequisites
+  fetch_kernel
   configure_kernel
   build_kernel
-  wire_symlink
-  err "Done. Run \`just run\` to boot it."
+  install_kernel
+  err "Built ${VMLINUX}. Boot it with: just run --kernel testdata/vmlinux"
 }
 
 main "$@"

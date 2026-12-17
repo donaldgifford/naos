@@ -45,4 +45,5 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Add GitHub Actions workflow
 - Align repo tooling with the rust/std forge blueprint
 - Run the KVM tests on GitHub-hosted runners
+- Boot a pinned test kernel on every pull request
 

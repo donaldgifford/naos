@@ -45,8 +45,28 @@ jobs:
       - name: Deny check
         run: just deny
 
+  # Builds the pinned guest kernel for the boot e2e test. The build script is the
+  # only input, so its hash is the cache key and a cached run takes seconds.
+  kernel:
+    name: Test kernel
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/cache@v6
+        id: cache
+        with:
+          path: testdata/vmlinux
+          key: test-kernel-${{ hashFiles('scripts/build-test-kernel-x86_64.sh') }}
+      - name: Build the kernel
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential flex bison bc libelf-dev libssl-dev
+          ./scripts/build-test-kernel-x86_64.sh
+
   test:
     name: Test
+    needs: kernel
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -62,12 +82,19 @@ jobs:
           grep -m1 'model name' /proc/cpuinfo
           sudo chmod 666 /dev/kvm
           : <> /dev/kvm
-      # The boot e2e test still skips: it needs a kernel at testdata/vmlinux.
+      # Without this file the boot e2e test would skip and still pass.
+      - name: Restore the test kernel
+        uses: actions/cache/restore@v6
+        with:
+          path: testdata/vmlinux
+          key: test-kernel-${{ hashFiles('scripts/build-test-kernel-x86_64.sh') }}
+          fail-on-cache-miss: true
       - name: Run tests
         run: just test
 
   coverage:
     name: Coverage
+    needs: kernel
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -83,6 +110,13 @@ jobs:
           grep -m1 'model name' /proc/cpuinfo
           sudo chmod 666 /dev/kvm
           : <> /dev/kvm
+      # Without this file the boot e2e test would skip and still pass.
+      - name: Restore the test kernel
+        uses: actions/cache/restore@v6
+        with:
+          path: testdata/vmlinux
+          key: test-kernel-${{ hashFiles('scripts/build-test-kernel-x86_64.sh') }}
+          fail-on-cache-miss: true
       - name: Generate coverage
         run: just coverage
       - name: Upload coverage
