@@ -128,7 +128,8 @@ a vCPU thread (topology per Open Questions §3).
                           PIO/MMIO  → dispatch (lock device)      subscriber fd → callback
                           Hlt/reset → break                       exit_evt      → break
                           other     → fatal; break
-                          on break: signal exit_evt              on break: signal exit_evt
+                          on break: signal exit_evt              on break: return; the
+                                                                 supervisor stops the vCPU
 ```
 
 - **Main thread (supervisor).** Owns `Vmm` (`Kvm`, `VmFd`, the `Arc` guest
@@ -210,12 +211,31 @@ guards. A shared `exit_evt: EventFd` (registered as a loop subscriber) plus an
   path — a guest `poweroff` lands here), then writes `exit_evt`. The event-loop
   thread wakes on `exit_evt` and returns from `epoll_wait`; the supervisor joins
   both threads and returns exit 0.
-- **Host-initiated (error, or operator request in a later design).** The loop must
-  stop a vCPU that may be blocked inside `KVM_RUN`. It sets the stop flag, calls
-  `VcpuFd::set_kvm_immediate_exit(1)`, and sends the vCPU thread a signal with a
-  no-op handler (`SIGUSR1`); the in-flight `KVM_RUN` returns promptly, the vCPU
-  thread observes the stop flag and breaks. (Which wakeup mechanism is robust on
-  our kernel is Open Questions §2.)
+- **Host-initiated (error, or operator request in a later design).** The
+  event-loop thread returns. The supervisor, which joins that thread first, must
+  then stop a vCPU that may be blocked inside `KVM_RUN`: it sets the stop flag,
+  sends the vCPU thread `SIGUSR1`, and joins it. The signal handler runs on the
+  vCPU thread and sets `kvm_run.immediate_exit = 1` there, so `KVM_RUN` returns
+  `EINTR`, and the vCPU thread sees the stop flag and breaks.
+- **The wakeup in detail (Open Questions §2).** The stopping thread cannot set
+  `immediate_exit` itself: `VcpuFd::run` and `VcpuFd::set_kvm_immediate_exit` both
+  take `&mut self`, and the vCPU thread owns the `VcpuFd`. Instead:
+  1. Before its first stop-flag check, the vCPU thread stores its `kvm_run`
+     pointer in a thread-local. It clears the pointer before the `VcpuFd` drops.
+  2. The handler writes `immediate_exit` through that pointer, or does nothing if
+     the pointer is null.
+  3. The vCPU loop checks the stop flag before every `KVM_RUN`. On `EINTR` it
+     clears `immediate_exit` and goes back to that check, so a stray signal does
+     not end the VM.
+
+  The stopping side always sets the flag before it sends the signal, so a signal
+  that lands at any point is safe, including between the check and `KVM_RUN`.
+- **Who may signal.** Only the supervisor signals the vCPU thread, because it owns
+  the `JoinHandle`. A thread's `pthread_t` is invalid once it has been joined, so
+  no other thread should hold a copy.
+- **Join order.** Event-loop thread first, then the vCPU thread. This relies on
+  every vCPU-thread exit writing `exit_evt`, including a panic, so a drop guard
+  writes it.
 - **Idempotency.** `exit_evt` is an eventfd counter and the stop flag is atomic;
   both sides may signal, and a second signal is harmless. Join happens exactly
   once on the main thread.
@@ -284,8 +304,9 @@ and a gated end-to-end check.
 - **Unit — shutdown protocol (KVM-gated).** With a vCPU whose guest immediately
   `hlt`s: the guest-initiated path signals `exit_evt`, the loop returns, and
   `run` yields `Ok`. With a guest that spins: the host-initiated path
-  (`set_kvm_immediate_exit` + signal) breaks the in-flight `KVM_RUN` and the vCPU
-  thread stops. Double-signalling `exit_evt` is idempotent.
+  (stop flag + signal) breaks the in-flight `KVM_RUN` and the vCPU thread stops.
+  It also stops when the signal lands after the stop-flag check but before
+  `KVM_RUN`, and a signal without the stop flag does not end the VM. Double-signalling `exit_evt` is idempotent.
 - **Unit — irqfd/ioeventfd registration (KVM-gated).** `register_irqfd` on a GSI
   and `register_ioevent` on an address succeed against a real `VmFd`.
 - **Corner cases (KVM-gated).** vCPU thread panic → `run` returns an error and the
@@ -350,7 +371,12 @@ How the host side breaks an in-flight `KVM_RUN`.
   loop; simplest, but cannot stop a wedged or compute-bound guest.
 - **other.** *(write-in)*
 
-**Decision:** a — immediate-exit + no-op SIGUSR1.
+**Decision:** a, revised 2026-12-17 — `SIGUSR1` whose handler sets
+`immediate_exit` on the vCPU thread. Option a as first written cannot be built in
+safe Rust, because only the vCPU thread can reach the `VcpuFd`. Dropping the flag
+and keeping the no-op handler loses any signal that lands just before `KVM_RUN`.
+See §5 for the protocol and [[0001-what-can-naos-learn-from-virtaxs-vmm]] for the
+finding and the test results.
 
 ### 3. Loop thread topology
 
@@ -412,4 +438,4 @@ How the host side breaks an in-flight `KVM_RUN`.
   `KVM_SET_KVM_IMMEDIATE_EXIT`, in-kernel IRQ chip.
 - rust-vmm crates: `event-manager` (`Subscriber`, `EventManager`), `vmm-sys-util`
   (`EventFd`, epoll), `kvm-ioctls` (`VmFd::register_irqfd`, `register_ioevent`,
-  `VcpuFd::set_kvm_immediate_exit`).
+  `VcpuFd::get_kvm_run`, `VcpuFd::set_kvm_immediate_exit`).

@@ -13,6 +13,7 @@ created: 2026-12-17
 <!--toc:start-->
 <!-- markdownlint-capture -->
 <!-- markdownlint-disable MD013 -->
+
 - [Question](#question)
 - [Hypothesis](#hypothesis)
 - [Context](#context)
@@ -30,8 +31,8 @@ created: 2026-12-17
 - [Conclusion](#conclusion)
 - [Recommendation](#recommendation)
 - [References](#references)
-<!-- markdownlint-restore -->
-<!--toc:end-->
+  <!-- markdownlint-restore -->
+  <!--toc:end-->
 
 <!--docz:question:start-->
 
@@ -159,6 +160,21 @@ mapping, and a signal that arrives early still makes the next `KVM_RUN` return
 `EINTR`. The loop clears the flag on `EINTR` and checks the wanted state again.
 Its shutdown path also re-sends the signal every 5 ms until the thread ends.
 
+We tested both handlers on 2026-12-17 with a throwaway program: a guest spinning
+on `jmp $`, stopped by one signal, on an AMD Ryzen 7 6800H host running Linux
+6.18. A trial counts as hung if the vCPU thread is still running 300 ms later.
+
+| Case                                                              | Trials | Hung |
+| ----------------------------------------------------------------- | ------ | ---- |
+| Handler sets `immediate_exit`; signal sent at 0 to 149 µs         | 3000   | 0    |
+| Handler sets `immediate_exit`; signal aimed just before `KVM_RUN` | 300    | 0    |
+| Handler sets `immediate_exit`; five stray signals, then a stop    | 50     | 0    |
+| No-op handler, no flag; signal aimed just before `KVM_RUN`        | 20     | 20   |
+
+The slowest stop in the first case took 0.8 ms. One signal was always enough, so
+naos does not need to re-send it. The program is not in this repository;
+IMPL-0001 Phase 3 includes tests for the same cases.
+
 ### 4. PCI buys features naos has not asked for
 
 virtax uses PCI for hotplug of disks and nets and for per-queue MSI-X vectors,
@@ -237,8 +253,9 @@ where virtax differs, it is serving goals that naos has deferred, such as
 hotplug, live migration, and snapshots.
 
 One settled decision does need to change. The vCPU wakeup in DESIGN-0001 cannot
-be built as written. This comes from reading the code and the `kvm-ioctls` API,
-and has not been reproduced in naos.
+be built as written. The test in finding 3 confirms that the no-op handler loses
+signals and that the replacement does not. DESIGN-0001 and IMPL-0001 were
+revised on 2026-12-17.
 
 <!--docz:conclusion:end-->
 
@@ -246,14 +263,14 @@ and has not been reproduced in naos.
 
 ## Recommendation
 
-1. **Before starting M2:** revise DESIGN-0001 question 2 and IMPL-0001 so the
-   signal handler sets `immediate_exit` through a thread-local pointer. Add a
-   test that sends the signal before `KVM_RUN` starts.
+1. **Done 2026-12-17, before M2:** revise DESIGN-0001 question 2 and IMPL-0001
+   so the signal handler sets `immediate_exit` through a thread-local pointer.
+   Add a test that sends the signal before `KVM_RUN` starts.
 2. **Before starting M3:** state in IMPL-0003 that an invalid available index
    stops the queue until the driver resets it, and test that case.
 3. **Before starting M3:** move linux-loader, vm-memory, and virtio-queue to a
    matching set together.
-4. **Optional:** pin the test kernel's version and checksum in
+4. **Done 2026-12-17:** pin the test kernel's version and checksum in
    `scripts/build-test-kernel-x86_64.sh`.
 5. **Later:** reread virtax when ADR-0007 (process model) or snapshots come up.
    Its one-process-per-VM layout and memfd-backed memory are relevant to both.
