@@ -1,0 +1,49 @@
+# Changelog
+
+All notable changes to this project are documented here. The format is
+based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and
+this project adheres to [Semantic Versioning](https://semver.org/).
+
+## [unreleased]
+
+### Features
+
+- Naos-linux mvp
+
+### Bug Fixes
+
+- Correct build-test-kernel script filenames
+- Seed guest CPUID so the kernel can enter long mode
+- Create in-kernel PIT so timer calibration completes
+- Hand the kernel a two-entry e820 map
+- Treat a guest reset request as a clean exit
+
+### Documentation
+
+- Record architecture decisions as ADRs (docz)
+- Add M2–M4 milestone design docs (docz)
+- Restructure design open questions as lettered decisions
+- Split milestone designs into ADR-aligned designs
+- Resolve DESIGN-0001 open questions
+- DESIGN-0001 Q3 = dedicated event-loop thread (topology b)
+- Resolve DESIGN-0002 open questions
+- Ground device-locking in Firecracker/CH source; resolve DESIGN-0003
+- Resolve DESIGN-0004 open questions
+- Resolve DESIGN-0005 open questions
+- Add phased implementation docs IMPL-0001..0005
+- Resolve all IMPL open questions (all option a)
+- Add INV-0001 on what naos can learn from virtax
+
+### Testing
+
+- Add unit + integration test suite for naos-linux
+
+### Miscellaneous Tasks
+
+- Add just to mise.toml
+- Add coverage tooling (cargo-llvm-cov, llvm-tools, just recipes)
+- Add GitHub Actions workflow
+- Align repo tooling with the rust/std forge blueprint
+- Run the KVM tests on GitHub-hosted runners
+- Boot a pinned test kernel on every pull request
+

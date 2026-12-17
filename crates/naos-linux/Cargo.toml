@@ -10,10 +10,10 @@ name = "naos-linux"
 version = "0.1.0"
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
 description = "Minimum viable KVM-based hypervisor, Linux x86_64 backend"
 publish = false
-license = "Apache-2.0"
-repository = "https://github.com/donaldgifford/naos"
 keywords = ["vmm", "virtualization", "hypervisor"]
 categories = ["virtualization"]
 

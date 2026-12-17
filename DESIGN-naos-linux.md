@@ -59,7 +59,7 @@ a later design doc when it becomes load-bearing; none are permanent exclusions.
 
 Single binary, single command, three arguments:
 
-```
+```text
 naos-linux --kernel <PATH> --mem <MIB> [--cmdline <STRING>]
 ```
 
@@ -97,7 +97,7 @@ receives the most comments — it is the only file where the _why_ is not obviou
 from the _what_, and it should be auditable against the Intel SDM or AMD APM by
 someone who has never touched the code before.
 
-```
+```text
 crates/naos-linux/
 ├── Cargo.toml
 └── src/
@@ -179,7 +179,7 @@ That dispatch table is the entire MVP control flow.
 
 ### Boot sequence
 
-```
+```text
 main
  └─ parse args (kernel path, mem MiB, cmdline)
  └─ Vmm::new

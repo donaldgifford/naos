@@ -1,0 +1,128 @@
+# justfile — task runner for naos.
+#
+# just is the only task runner in this repo; there is no Makefile. Run `just`
+# with no arguments to list recipes, and `just ci` before opening a PR. See
+# DEVELOPMENT.md for prerequisites and context.
+
+set shell := ["bash", "-eu", "-o", "pipefail", "-c"]
+
+# naos-linux needs KVM and naos-macos needs Hypervisor.framework, so neither is
+# expected to build on the other's host. Recipes therefore act on the crate for
+# this host instead of `--workspace`. Override with e.g.
+# `just crate=naos-macos build`.
+
+crate := if os() == "macos" { "naos-macos" } else { "naos-linux" }
+
+_default:
+    @just --list --unsorted
+
+# Build this host's crate; extra args (e.g. --release) are passed through
+[group('build')]
+build *args:
+    cargo build -p {{ crate }} {{ args }}
+
+# Build the docs, treating rustdoc warnings as errors
+[group('build')]
+doc:
+    RUSTDOCFLAGS="-D warnings" cargo doc -p {{ crate }} --no-deps
+
+# Remove build artifacts
+[group('build')]
+clean:
+    cargo clean
+
+# Run this host's crate, e.g. just run --kernel testdata/vmlinux --mem 256
+[group('run')]
+run *args:
+    cargo run -p {{ crate }} -- {{ args }}
+
+# Trace the KVM ioctls of a naos-linux run (Linux only)
+[group('run')]
+strace kernel="testdata/vmlinux":
+    strace -f -e ioctl cargo run -p naos-linux -- --kernel {{ kernel }} --mem 256
+
+# Format all Rust and TOML
+[group('format')]
+fmt:
+    cargo fmt --all
+    RUST_LOG=warn taplo fmt
+
+# Verify Rust and TOML formatting without modifying anything
+[group('format')]
+fmt-check:
+    cargo fmt --all -- --check
+    RUST_LOG=warn taplo fmt --check
+
+# Lint with clippy, warnings as errors
+[group('lint')]
+clippy:
+    cargo clippy -p {{ crate }} --all-targets -- -D warnings
+
+# Check dependencies for advisories, licences, and sources
+[group('lint')]
+deny:
+    cargo deny check
+
+# Lint YAML files
+[group('lint')]
+lint-yaml:
+    yamllint .
+
+# Lint GitHub Actions workflows
+[group('lint')]
+lint-actions:
+    actionlint
+
+# Lint Markdown files
+[group('lint')]
+lint-md:
+    markdownlint-cli2 "*.md" "docs/**/*.md"
+
+# Run every linter
+[group('lint')]
+lint: clippy deny lint-yaml lint-actions lint-md
+
+# There is no doctest recipe: naos-linux is a binary crate, and cargo only runs
+# doctests for libraries.
+
+# Run the test suite with nextest; extra args are passed through
+[group('test')]
+test *args:
+    cargo nextest run -p {{ crate }} {{ args }}
+
+# KVM-gated tests only count when /dev/kvm is accessible; see DEVELOPMENT.md.
+
+# Generate an lcov coverage report at lcov.info
+[group('test')]
+coverage:
+    cargo llvm-cov -p {{ crate }} --lcov --output-path lcov.info
+
+# Build an HTML coverage report and open it in a browser
+[group('test')]
+coverage-html:
+    cargo llvm-cov -p {{ crate }} --html --open
+
+# Build the pinned x86_64 vmlinux for naos-linux tests
+[group('kernel')]
+kernel-linux:
+    ./scripts/build-test-kernel-x86_64.sh
+
+# Build the aarch64 Image for naos-macos tests (placeholder until stage 2)
+[group('kernel')]
+kernel-macos:
+    ./scripts/build-test-kernel-aarch64.sh
+
+# Print the changelog for unreleased commits
+[group('release')]
+changelog:
+    git-cliff --unreleased
+
+# Pre-commit gate: formatting, clippy, and tests
+[group('gate')]
+check: fmt-check clippy test
+    @echo "✓ Pre-commit checks passed"
+
+# Everything CI runs, plus the repo linters
+[group('gate')]
+ci: fmt-check lint test doc
+    @echo "✓ CI checks passed"

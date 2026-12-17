@@ -22,9 +22,10 @@ naos-linux needs:
 - **Membership in the `kvm` group** so your user can open `/dev/kvm` without
   root. Check with `id | grep kvm`. If missing: `sudo usermod -aG kvm $USER` and
   log out/in.
-- **Rust stable toolchain.** Whatever rustup gives you. naos pins the toolchain
-  via `rust-toolchain.toml` in the repo root, so the first `cargo` invocation
-  will fetch the right version.
+- **mise.** `mise trust && mise install` installs the pinned Rust toolchain,
+  `just`, and every tool the recipes use. Without mise, `rust-toolchain.toml`
+  selects current stable through rustup, and you install the other tools
+  yourself.
 - **Build essentials for the test kernel:** `gcc`, `make`, `flex`, `bison`,
   `bc`, `libelf-dev` (or your distro's equivalent), `libssl-dev`. On NixOS these
   come in via a one-shot `nix-shell -p` invocation documented below — we are
@@ -48,11 +49,10 @@ cd ~/code/naos
 just check
 ```
 
-`just check` detects your host OS and runs `cargo check` against the appropriate
-crate (`naos-linux` on Linux hosts, `naos-macos` on macOS hosts). If this
-succeeds, your toolchain and dependencies are wired up correctly. See the
-"Editor setup" and "Running commands: Justfile" sections below for more on how
-the Justfile works.
+`just check` runs the format check, clippy, and the tests against the crate for
+your host (`naos-linux` on Linux, `naos-macos` on macOS). If it succeeds, your
+toolchain and dependencies are wired up correctly. See "Running commands:
+justfile" below for how the recipes pick a crate.
 
 To build for real:
 
@@ -80,52 +80,44 @@ naos-linux boots a Linux vmlinux ELF. We build our own from source against
 built from first principles: we want to know exactly what's in the kernel we're
 booting and why.
 
-The test kernel lives outside the naos repo (it's large and not source code we
-own). Convention: build it under `~/src/linux` and symlink the resulting vmlinux
-into `~/code/naos/testdata/vmlinux`. When `naos-macos` is ready, it will need
-its own aarch64 test kernel under `testdata/aarch64/` — instructions will be
-added here at that time.
+`scripts/build-test-kernel-x86_64.sh` does the whole job. It downloads a pinned
+kernel version into `target/test-kernel/`, checks its SHA-256, configures and
+builds it, and copies the result to `testdata/vmlinux`. That file is gitignored.
+When `naos-macos` is ready, it will need its own aarch64 test kernel under
+`testdata/aarch64/`.
 
-### One-time setup
-
-On NixOS, drop into a shell with the kernel build dependencies:
-
-```bash
-nix-shell -p gcc gnumake flex bison bc elfutils openssl pkg-config ncurses
-```
+### Build dependencies
 
 On Debian/Ubuntu:
 
 ```bash
-sudo apt install build-essential flex bison bc libelf-dev libssl-dev libncurses-dev
+sudo apt install build-essential flex bison bc libelf-dev libssl-dev
 ```
 
-### Fetch and configure
+On NixOS, run the build inside a shell that has them:
 
 ```bash
-mkdir -p ~/src && cd ~/src
-git clone --depth 1 --branch v6.12 https://github.com/torvalds/linux.git
-cd linux
-
-# Start from the smallest possible config.
-make tinyconfig
-
-# Enable just enough to boot under naos and print to serial.
-# Each option below has a specific reason — do not add more without justification.
-./scripts/config \
-  --enable 64BIT \
-  --enable PRINTK \
-  --enable EARLY_PRINTK \
-  --enable TTY \
-  --enable SERIAL_8250 \
-  --enable SERIAL_8250_CONSOLE \
-  --enable BINFMT_ELF
-
-# Resolve any new dependencies tinyconfig didn't pull in.
-make olddefconfig
+nix-shell -p gcc gnumake flex bison bc elfutils openssl pkg-config curl xz \
+  --run ./scripts/build-test-kernel-x86_64.sh
 ```
 
-What each option buys us:
+### Build
+
+```bash
+just kernel-linux
+```
+
+The first build takes a few minutes, depending on the machine. Later runs reuse
+the source tree and rebuild only what changed. `cargo clean` removes the source
+tree but leaves `testdata/vmlinux` alone.
+
+To build a kernel tree of your own instead of the pinned version, set
+`NAOS_KERNEL_SRC` to its path. The script overwrites its `.config`.
+
+### Configuration
+
+The script starts from `tinyconfig` and enables only what naos needs. Do not add
+an option without a reason:
 
 - **64BIT** — naos-linux boots the vCPU directly into long mode; we need a
   64-bit kernel.
@@ -138,41 +130,11 @@ What each option buys us:
 - **BINFMT_ELF** — strictly speaking only needed once we have userspace, but
   tinyconfig disables it and re-enabling now avoids surprise later.
 
-### Build
+### Upgrading the kernel
 
-```bash
-make -j$(nproc) vmlinux
-```
-
-This produces `vmlinux` (the ELF naos-linux loads) in the kernel source root. On
-a workstation-class machine this is a 3–5 minute build the first time, much
-faster on subsequent rebuilds.
-
-### Wire it into naos
-
-```bash
-mkdir -p ~/code/naos/testdata
-ln -sf ~/src/linux/vmlinux ~/code/naos/testdata/vmlinux
-```
-
-`testdata/` is gitignored — the vmlinux is a build artifact, not source.
-
-### Shortcut: the kernel-build script
-
-The "one-time setup", "Fetch and configure", "Build", and "Wire it into naos"
-steps above are bundled into `scripts/build-test-kernel-x86_64.sh`, invoked via
-the Justfile:
-
-```bash
-just kernel-linux
-```
-
-The script is idempotent — running it again after the kernel source has pulled
-new changes rebuilds only what changed and refreshes the symlink. It respects
-the `NAOS_KERNEL_SRC` environment variable if your kernel source lives somewhere
-other than `~/src/linux`. You still need the kernel source cloned and the
-build-essential packages installed (the one-time setup steps above); the script
-covers configure, build, and symlink.
+Change `KERNEL_VERSION` and `KERNEL_SHA256` together in the script. CI caches
+the built kernel under a hash of the script, so any edit to it triggers a fresh
+build there.
 
 ## Running naos-linux
 
@@ -197,7 +159,7 @@ design doc for the rationale.
 
 A minimal expected trace looks roughly like:
 
-```
+```text
 [    0.000000] Linux version 6.12.0 ...
 [    0.000000] Command line: console=ttyS0 reboot=k panic=1 pci=off
 [    0.000000] BIOS-provided physical RAM map:
@@ -310,7 +272,7 @@ your own `~/code/` tree this is reasonable; for cloning random repos, it is not.
 After enabling `exrc` and opening the naos repo in Neovim, verify rust-analyzer
 is indexing the right crate:
 
-```
+```text
 :LspInfo
 ```
 
@@ -345,33 +307,30 @@ Swap `naos-linux` for `naos-macos` on macOS hosts. The repo's `.gitignore`
 excludes `.vscode/` and `.idea/`, so any per-editor configuration you add stays
 local to your machine.
 
-## Running commands: Justfile
+## Running commands: justfile
 
-The repo includes a `Justfile` at the root with task-runner recipes. Install
-`just` via your package manager (`nix-env -iA nixpkgs.just` on NixOS,
-`brew install just` on macOS, etc.) and then run `just` with no args to see all
-recipes.
-
-The commands you will actually type most of the time are the host-aware
-shortcuts, which dispatch to the right crate for the current OS:
+The repo includes a `justfile` at the root with task-runner recipes. mise
+installs `just`; run it with no arguments to see all recipes.
 
 ```bash
-just check              # typecheck the appropriate crate
-just build              # build it
-just test               # run its tests
+just check              # pre-commit gate: format check, clippy, tests
+just ci                 # everything CI runs, plus the repo linters and docs
+just build              # build this host's crate (add --release if needed)
+just test               # run its tests with nextest
 just run --kernel testdata/vmlinux --mem 256   # run it with args
-just lint               # clippy, warnings as errors
-just fmt                # format everything, any host
+just strace             # boot the test kernel and trace KVM ioctls
+just fmt                # format Rust and TOML
 ```
 
-Explicit per-crate recipes are also available — `just check-linux`,
-`just build-macos`, `just run-linux --kernel ...` — for cases where you need to
-target a specific crate regardless of host.
+Recipes act on the crate for the current host. To target the other one, override
+the `crate` variable, which must come before the recipe name:
 
-Running the host-wrong recipe on the host-wrong machine (e.g. `just build-macos`
-on Linux) will fail at the dependency-resolution step with a clear error from
-Cargo. This is expected — it is how the workspace signals "this crate is not for
-this host."
+```bash
+just crate=naos-macos build
+```
+
+Once `naos-macos` depends on Hypervisor.framework, building it on Linux will
+fail, and the same already applies to `naos-linux` on macOS. This is expected.
 
 ## Why this guide is Linux-only (for now)
 
@@ -404,15 +363,18 @@ most VMM developers with Apple Silicon machines do.
   path.
 - **Workspace manifest** at the root (`Cargo.toml`) declares member crates and
   workspace-wide lints.
-- **Toolchain** is pinned to current stable via `rust-toolchain.toml` at the
-  root. rustup fetches the correct version on first `cargo` invocation.
+- **Toolchain** is pinned in `mise.toml`. `rust-toolchain.toml` covers machines
+  without mise and follows current stable. The minimum supported version is
+  `rust-version` in the root `Cargo.toml`.
+- **Repo tooling** follows the `rust/std` blueprint in forge-registry. Run
+  `forge check` to see where naos differs from it.
 - **Crates** live under `crates/`. Stage 1 ships `crates/naos-linux`;
   `crates/naos-macos` and `crates/naos-vmm` appear as their stages begin. See
   `ARCHITECTURE.md` for the ladder.
 - **Test artifacts** (like the test vmlinux) live under `testdata/` and are
   gitignored. aarch64 test kernels for `naos-macos` will live under
   `testdata/aarch64/` when that crate is built.
-- **Build scripts** live under `scripts/`. The Justfile wraps them with
+- **Build scripts** live under `scripts/`. The justfile wraps them with
   host-aware recipes.
 - **Documentation** lives in two places: `ARCHITECTURE.md` and `DEVELOPMENT.md`
   at the repo root for project-level and operational context, and design docs

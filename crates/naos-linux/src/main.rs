@@ -1,10 +1,8 @@
-// main.rs
-//
-// CLI entry point for naos-linux.
-//
-// Parses three arguments (kernel path, memory size, optional cmdline),
-// builds the VMM, and runs it. Errors propagate via anyhow and are
-// printed to stderr on exit.
+//! CLI entry point for naos-linux.
+//!
+//! Parses three arguments (kernel path, memory size, optional cmdline),
+//! builds the VMM, and runs it. Errors propagate via anyhow and are
+//! printed to stderr on exit.
 
 use std::path::PathBuf;
 

@@ -1,0 +1,6 @@
+# rustfmt.toml
+max_width = 100
+use_field_init_shorthand = true
+use_try_shorthand = true
+# Keep in sync with `edition` under [workspace.package] in Cargo.toml.
+edition = "2024"

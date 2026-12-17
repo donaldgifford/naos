@@ -82,7 +82,7 @@ Mirrors `naos-linux` non-goals, adjusted for the stage:
 
 Single binary, single command, three arguments, parallel to `naos-linux`:
 
-```
+```text
 naos-macos --kernel <PATH> --mem <MIB> [--cmdline <STRING>]
 ```
 
@@ -124,7 +124,7 @@ Linux-only and will not compile on macOS regardless of architecture.
 Parallel to `naos-linux` but with different internals where the architecture
 differs.
 
-```
+```text
 crates/naos-macos/
 ├── Cargo.toml
 └── src/

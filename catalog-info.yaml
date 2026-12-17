@@ -1,0 +1,19 @@
+---
+# yaml-language-server: $schema=https://www.schemastore.org/catalog-info.json
+apiVersion: backstage.io/v1alpha1
+kind: Component
+metadata:
+  name: naos
+  title: naos
+  description: A KVM-based microVM monitor, built from first principles
+  annotations:
+    backstage.io/source-location: url:https://github.com/donaldgifford/naos
+    backstage.io/techdocs-ref: "dir:."
+  tags:
+    - rust
+  namespace: default
+spec:
+  lifecycle: experimental
+  type: service
+  owner: donaldgifford
+  system: infrastructure

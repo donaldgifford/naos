@@ -13,7 +13,7 @@
 --
 -- What this does not do:
 --   Stop you from running `cargo` commands against the wrong crate. Use the
---   Justfile recipes (`just check`, `just build`, etc.) which dispatch to the
+--   justfile recipes (`just check`, `just build`, etc.) which dispatch to the
 --   right crate for the current host automatically.
 
 local sysname = vim.loop.os_uname().sysname
