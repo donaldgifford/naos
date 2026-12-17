@@ -55,8 +55,14 @@ jobs:
         with:
           experimental: true
       - uses: Swatinem/rust-cache@v2
-      # The KVM-gated unit tests and the boot e2e test skip when /dev/kvm is
-      # unavailable, as on standard hosted runners.
+      # The runner user cannot open /dev/kvm by default. Fail here if it stays
+      # closed, because the KVM-gated tests would otherwise skip and still pass.
+      - name: Enable KVM
+        run: |
+          grep -m1 'model name' /proc/cpuinfo
+          sudo chmod 666 /dev/kvm
+          : <> /dev/kvm
+      # The boot e2e test still skips: it needs a kernel at testdata/vmlinux.
       - name: Run tests
         run: just test
 
@@ -70,8 +76,13 @@ jobs:
         with:
           experimental: true
       - uses: Swatinem/rust-cache@v2
-      # KVM-gated tests skip here, so their lines show as uncovered. Full
-      # coverage needs a host with /dev/kvm (see DEVELOPMENT.md).
+      # The runner user cannot open /dev/kvm by default. Fail here if it stays
+      # closed, because the KVM-gated tests would otherwise skip and still pass.
+      - name: Enable KVM
+        run: |
+          grep -m1 'model name' /proc/cpuinfo
+          sudo chmod 666 /dev/kvm
+          : <> /dev/kvm
       - name: Generate coverage
         run: just coverage
       - name: Upload coverage

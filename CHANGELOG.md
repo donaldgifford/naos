@@ -44,4 +44,5 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Add coverage tooling (cargo-llvm-cov, llvm-tools, just recipes)
 - Add GitHub Actions workflow
 - Align repo tooling with the rust/std forge blueprint
+- Run the KVM tests on GitHub-hosted runners
 
