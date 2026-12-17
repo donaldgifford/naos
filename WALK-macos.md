@@ -25,7 +25,7 @@ init process.
 
 **What success looks like:**
 
-```
+```text
 [    0.000000] Booting Linux on physical CPU 0x0000000000 [0x00000000]
 [    0.000000] Linux version 6.12.0 ...
 [    0.000000] Machine model: naos virtual machine
@@ -65,7 +65,7 @@ that drives a kernel-level hypervisor — but every concrete detail is different
 macOS has a different hypervisor API, the CPU is ARM instead of x86, and the
 boot protocol the kernel expects is fundamentally different.
 
-```
+```text
 ┌──────────────────────────────────────────────────────────┐
 │  macOS (XNU kernel)                                      │
 │  ┌──────────────────────────────────────────────────────┐│
@@ -126,7 +126,7 @@ Unlike KVM's ioctl-based API, Hypervisor.framework is a C function library. No
 file descriptors, no ioctl numbers — just C function calls that return error
 codes:
 
-```
+```text
 hv_vm_create()                          ← create a VM (once per process)
 hv_vm_map(host_addr, guest_addr, size, flags)  ← map memory into guest
 hv_vcpu_create(&vcpu, &exit, NULL)      ← create a vCPU
@@ -167,7 +167,7 @@ painful part of naos-linux's boot.rs entirely.
 x86_64 has ring 0 (kernel) and ring 3 (user), selected via segment descriptors.
 ARM64 has four exception levels:
 
-```
+```text
 EL3 — Secure Monitor (firmware, TrustZone)
 EL2 — Hypervisor (this is where Hypervisor.framework runs)
 EL1 — OS kernel (this is where the Linux guest runs)
@@ -237,7 +237,7 @@ serial.rs section.
 
 ### Summary table
 
-```
+```text
                     naos-linux (x86_64)         naos-macos (aarch64)
 ─────────────────   ───────────────────────     ───────────────────────
 Hypervisor API      KVM (/dev/kvm, ioctls)      Hypervisor.framework (C calls)
@@ -264,7 +264,7 @@ ARM64 is more flexible than x86_64 about memory layout — there's no legacy BIO
 area, no ISA hole, no mandatory addresses. But the Linux kernel still has
 conventions, and the DTB must accurately describe where everything lives.
 
-```
+```text
 Guest Physical Address Space (256 MiB)
 ═══════════════════════════════════════════════════════
 
@@ -437,7 +437,7 @@ Hypervisor.framework uses `hv_vm_map` instead of KVM's
 `KVM_SET_USER_MEMORY_REGION`. The concepts are identical — "this host memory
 backs this guest physical address range" — but the API shape differs:
 
-```
+```text
 KVM (naos-linux):
   ioctl(vm_fd, KVM_SET_USER_MEMORY_REGION, {
       slot: 0,
@@ -460,7 +460,7 @@ Notable differences:
 - **No VM fd.** HVF has a global VM context per process (created by
   `hv_vm_create`). Memory mappings are against this global context.
 
-```
+```text
 Host process address space              Guest physical address space
 ┌─────────────────────────┐             ┌─────────────────────────┐
 │                         │             │  MMIO devices           │
@@ -559,7 +559,7 @@ Unlike x86's vmlinux ELF with program headers and sections, `Image` is a raw
 binary with a 64-byte header at the top. The rest is the kernel's code and data,
 ready to execute from the first byte after the header.
 
-```
+```text
 ARM64 Image file
 ┌──────────────────────────────────────┐
 │  Header (64 bytes)                    │
@@ -1020,6 +1020,8 @@ pub fn build(mem_size: u64, cmdline: &str) -> Result<Vec<u8>> {
 > structure — nodes, properties, phandle references — is standard FDT regardless
 > of which library builds it.
 
+<!-- separate quotes -->
+
 > **Open question:** Whether a GIC node is truly required for the MVP, or
 > whether the kernel can boot with `noapic`-equivalent options on aarch64.
 > Testing will tell. If we can drop the GIC node, the DTB becomes significantly
@@ -1037,7 +1039,7 @@ tables to build (MMU off at entry), and no long-mode transition dance.
 
 From `Documentation/arm64/booting.rst`:
 
-```
+```text
   Register  Value
   ────────  ──────────────────────────────────────────
   x0        Physical address of the DTB in memory
@@ -1067,7 +1069,7 @@ ARM64 system registers are accessed via dedicated instructions (`MSR`/`MRS`),
 not via memory-mapped locations. We set them through HVF's
 `hv_vcpu_set_sys_reg`. The ones that matter:
 
-```
+```text
 SCTLR_EL1 (System Control Register, EL1):
 ┌──────────────────────────────────────────────────┐
 │  Bit 0:  M   = 0  (MMU off — kernel turns it on)│
@@ -1235,7 +1237,7 @@ learning value justifies the code.
 
 The PL011 has registers at offsets from its MMIO base address (0x09000000):
 
-```
+```text
 Offset  Name   Description
 ──────  ─────  ──────────────────────────────────────────────────
 0x000   UARTDR Data Register — write a byte here to transmit
@@ -1395,7 +1397,7 @@ HVF's vmexit model differs from KVM's. Instead of a tagged enum like
 `VcpuExit::IoOut`, HVF provides an exit information structure that describes
 what happened. The exit reasons relevant to our MVP:
 
-```
+```text
 Exit Reason             What Happened                     Our Response
 ───────────────────     ─────────────────────────────     ─────────────────────
 MMIO (data abort)       Guest read/wrote an unmapped      Dispatch to PL011 or
@@ -1423,7 +1425,7 @@ management in virtualized environments. When the Linux kernel wants to halt or
 reboot, it calls PSCI functions via the HVC instruction. The function is
 identified by a number in register `x0`:
 
-```
+```text
 PSCI Function           x0 value        What it means
 ───────────────         ─────────       ──────────────────────
 PSCI_SYSTEM_OFF         0x84000008      Power off the system
@@ -1766,7 +1768,7 @@ just run --kernel testdata/aarch64/Image --mem 256
 
 ### Expected output
 
-```
+```text
 [    0.000000] Booting Linux on physical CPU 0x0000000000 [0x00000000]
 [    0.000000] Linux version 6.12.0 ...
 [    0.000000] Machine model: naos virtual machine

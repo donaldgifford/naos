@@ -14,7 +14,7 @@ because there is no init process.
 
 **What success looks like:**
 
-```
+```text
 [    0.000000] Linux version 6.12.0 ...
 [    0.000000] Command line: console=ttyS0 reboot=k panic=1 pci=off
 ...
@@ -51,7 +51,7 @@ CPU state setup, and serial I/O.
 A KVM-based VMM is a normal Linux userspace process that asks the kernel to run
 code inside a hardware-isolated virtual machine. The relationship is:
 
-```
+```text
 ┌──────────────────────────────────────────────────────────┐
 │  Host Linux kernel                                       │
 │  ┌──────────────────────────────────────────────────────┐│
@@ -97,7 +97,7 @@ cases. We emulate one device and handle three exit reasons.
 KVM exposes three layers of file descriptors, each opened via `ioctl()` on the
 previous:
 
-```
+```text
 /dev/kvm                    ← system-level (check version, get capabilities)
   └─ ioctl(KVM_CREATE_VM)
       → VM fd               ← per-VM (memory slots, IRQ chip, create vCPUs)
@@ -123,7 +123,7 @@ Before writing any code, we need to decide where things go in the guest's
 physical address space. This is an x86_64 machine we're building, and the kernel
 has expectations about what it will find at certain addresses.
 
-```
+```text
 Guest Physical Address Space (256 MiB)
 ═══════════════════════════════════════════════════════
 
@@ -303,7 +303,7 @@ process.
 
 ### How KVM memory works
 
-```
+```text
 Host process address space              Guest physical address space
 ┌─────────────────────────┐             ┌─────────────────────────┐
 │                         │             │                         │
@@ -320,7 +320,7 @@ Host process address space              Guest physical address space
 KVM's `KVM_SET_USER_MEMORY_REGION` ioctl creates this mapping. The struct it
 takes:
 
-```
+```text
 kvm_userspace_memory_region {
     slot:            u32,  // an index (we use 0, the first and only slot)
     flags:           u32,  // 0 for normal RAM, KVM_MEM_READONLY for ROM
@@ -468,7 +468,7 @@ physical addresses (the kernel is linked to run at specific physical addresses).
 The `linux-loader` crate reads these headers and copies the segments into our
 guest memory.
 
-```
+```text
 vmlinux ELF file                    Guest physical memory
 ┌─────────────────────┐             ┌──────────────────────────┐
 │  ELF header         │             │                          │
@@ -591,7 +591,7 @@ We need to fill in three things:
 3. **The boot protocol header** — a few fields that identify us as a boot loader
    and specify the protocol version.
 
-```
+```text
 struct boot_params (4096 bytes at BOOT_PARAMS_ADDR = 0x7000)
 ┌──────────────────────────────────────────────────────────┐
 │  ...                                                     │
@@ -625,7 +625,7 @@ can't fully shed.
 
 Our GDT has three entries:
 
-```
+```text
 Entry 0 (offset 0x00): Null descriptor — required by the CPU, must be all zeros
 Entry 1 (offset 0x08): 64-bit code segment — selector 0x08, used by CS
 Entry 2 (offset 0x10): Data segment — selector 0x10, used by DS/ES/FS/GS/SS
@@ -638,7 +638,7 @@ address 0x500.
 
 Every GDT entry is a segment descriptor with this bit layout:
 
-```
+```text
  63       56 55  52 51  48 47       40 39       32
 ┌──────────┬──────┬──────┬──────────┬──────────┐
 │ Base     │Flags │Limit │ Access   │ Base     │
@@ -680,7 +680,7 @@ const GDT_NULL: u64 = 0;
 
 **64-bit code segment (entry 1):**
 
-```
+```text
 Base  = 0x00000000  (ignored in long mode, but must be valid)
 Limit = 0xFFFFF     (ignored in long mode with G=1)
 Access byte = 0x9A:
@@ -699,7 +699,7 @@ const GDT_CODE: u64 = 0x00AF_9A00_0000_FFFF;
 
 **Data segment (entry 2):**
 
-```
+```text
 Base  = 0x00000000
 Limit = 0xFFFFF
 Access byte = 0x92:
@@ -739,7 +739,7 @@ it needs _something_ valid to start with.
 When the CPU translates a 48-bit virtual address, it walks four levels of
 tables:
 
-```
+```text
 Virtual address (48 bits used):
 ┌────────┬────────┬────────┬────────┬──────────────┐
 │ PML4   │ PDPT   │  PD    │  PT    │ Page offset  │
@@ -784,7 +784,7 @@ space, which is more than enough for a 256 MiB guest.
 
 Each entry in a page table is 8 bytes (64 bits):
 
-```
+```text
  63  62:52  51:12                           11:0
 ┌───┬──────┬─────────────────────────────┬──────────────┐
 │NX │ Avl  │ Physical address of next    │ Flags        │
@@ -800,7 +800,7 @@ Key flags (bits 11:0):
 
 For our identity mapping:
 
-```
+```text
 PML4[0] = PDPT_ADDR | P | R/W    = 0x2000 | 0x3 = 0x2003
 PDPT[0] = PD_ADDR   | P | R/W    = 0x3000 | 0x3 = 0x3003
 PD[i]   = (i * 2MB)  | P | R/W | PS = (i * 0x200000) | 0x83
@@ -820,7 +820,7 @@ Z."
 
 #### Control registers
 
-```
+```text
 CR0 (Control Register 0):
 ┌────┬──┬──┬──┬──┬──┬──┬───────────────────────────────┬──┐
 │ PG │  │  │  │  │NE│ET│              ...              │PE│
@@ -853,6 +853,8 @@ EFER (Extended Feature Enable Register, MSR 0xC0000080):
 > ("Control Registers") or AMD APM Vol. 2, Section 3.1.1. EFER is in Intel SDM
 > Vol. 3A, Section 2.2.1 or AMD APM Vol. 2, Section 3.1.7.
 
+<!-- separate quotes -->
+
 > **Why set both LME and LMA?** LME is the "enable" switch; LMA is the "active"
 > indicator. On real hardware, the CPU sets LMA automatically when you enable
 > paging with LME=1 and CR0.PG=1. But we're setting registers via KVM before the
@@ -866,7 +868,7 @@ privilege level and code segment attributes. DS/ES/FS/GS/SS are largely ignored
 in long mode (base is forced to 0, limits are ignored) but must be loaded with
 valid selectors pointing to present segments in the GDT, or the CPU faults.
 
-```
+```text
 CS:  selector = 0x08 (GDT entry 1 × 8 bytes per entry)
      base = 0, limit = 0xFFFF_FFFF, type = 11 (code, exec/read, accessed)
      present = 1, dpl = 0, db = 0, long = 1, granularity = 1
@@ -879,7 +881,7 @@ DS/ES/FS/GS/SS:
 
 #### General registers
 
-```
+```text
 RIP    = kernel entry point (from kernel.rs, the ELF e_entry)
 RSI    = BOOT_PARAMS_ADDR (0x7000 — pointer to struct boot_params)
 RFLAGS = 0x2 (bit 1 is reserved and must always be 1)
@@ -1249,7 +1251,7 @@ perspective, it's talking to real hardware. From our perspective, it's
 The 16550 has 8 registers, accessed via I/O ports 0x3F8 through 0x3FF (for
 COM1):
 
-```
+```text
 Port    Offset  Register (when reading)    Register (when writing)
 ──────  ──────  ─────────────────────────  ─────────────────────────
 0x3F8   0       RBR (Receive Buffer)       THR (Transmit Holding)
@@ -1452,7 +1454,7 @@ pub fn handle_read(
 
 This is the heartbeat of any KVM-based VMM. The cycle is:
 
-```
+```text
 ┌──────────────────────────────────────────────────────────┐
 │                                                          │
 │  ┌────────────┐   KVM_RUN ioctl    ┌──────────────────┐  │
@@ -1815,7 +1817,7 @@ just run --kernel testdata/vmlinux --mem 256
 
 You should see kernel boot messages scrolling on stdout:
 
-```
+```text
 [    0.000000] Linux version 6.12.0 (gcc ...) #1 ...
 [    0.000000] Command line: console=ttyS0 reboot=k panic=1 pci=off
 [    0.000000] BIOS-provided physical RAM map:

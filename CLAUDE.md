@@ -1,0 +1,76 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with
+code in this repository.
+
+## Project Overview
+
+naos is a microVM monitor built from first principles on KVM and the rust-vmm
+crates. Read `ARCHITECTURE.md` before designing anything: it sets the project's
+rules (minimum viable everything, concrete before abstract, few dependencies,
+opinions instead of options).
+
+## Architecture
+
+A Cargo workspace. The root `Cargo.toml` holds the shared package metadata and
+lints; crates live under `crates/`.
+
+- **`crates/naos-linux/`**: the KVM backend for x86_64 guests, a binary crate.
+  `vmm.rs` sets up the VM in the order KVM requires, `boot.rs` writes the boot
+  structures and registers, and `vcpu.rs` runs the exit loop.
+- **`crates/naos-macos/`**: placeholder for the Hypervisor.framework backend.
+
+Decisions and plans live under `docs/` and are managed with `docz`: ADRs,
+designs, implementation plans, and investigations.
+
+## Build Commands
+
+Tasks run through [just](https://just.systems/); `just` with no arguments lists
+every recipe. Recipes act on the crate for the current host, not the whole
+workspace. Override with `just crate=naos-macos build`.
+
+```bash
+just build      # build this host's crate
+just clippy     # clippy, warnings as errors
+just test       # cargo nextest run
+just fmt        # rustfmt and taplo, in place
+just check      # pre-commit gate: fmt-check, clippy, test
+just ci         # everything CI runs, plus the YAML/Markdown/workflow linters
+just run --kernel testdata/vmlinux --mem 256
+```
+
+Arguments after `just test` go to nextest, so `just test page_tables` runs the
+tests whose name contains "page_tables".
+
+Tests that need KVM skip themselves when `/dev/kvm` is not accessible. CI opens
+it first and fails if it can't, so the KVM unit tests do run there. The boot e2e
+test also needs `testdata/vmlinux` and skips without it, including in CI. Build
+the kernel with `just kernel-linux` and run `just test` after changing boot or
+vCPU code.
+
+## Development Environment
+
+Managed via [mise](https://mise.jdx.dev/). Run `mise trust && mise install` to
+set up Rust, `just`, and the lint and test tools, then `just ci` to confirm the
+checkout is healthy.
+
+Under mise, `cargo` runs the Rust version pinned in `mise.toml`. That is the
+development toolchain. The minimum supported Rust version is separate: it is
+`rust-version` in the root `Cargo.toml`, and the MSRV job in CI reads it from
+there.
+
+## Key Design Decisions
+
+- Every member crate has `[lints] workspace = true` in its `Cargo.toml`. Without
+  it the lints in the root `Cargo.toml` do not apply to that crate.
+- `missing_docs` is on: every public item needs a doc comment.
+- `unsafe` blocks need a `// SAFETY:` comment (`undocumented_unsafe_blocks` is
+  denied).
+- Dependencies are declared in the crate that uses them. Move one to
+  `[workspace.dependencies]` once a second crate needs it. Do not declare a
+  dependency nothing uses.
+- `vm-memory` must match the version `linux-loader` depends on. See the comment
+  in `crates/naos-linux/Cargo.toml`.
+- `rustfmt.toml` and `[workspace.package]` must name the same edition.
+- `just ci` is the single command that reproduces CI. Run it before opening a
+  PR.

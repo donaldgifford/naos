@@ -1,4 +1,5 @@
 ---
+# $schema=https://www.schemastore.org/yamllint.json
 # yamllint configuration for project
 
 extends: default
@@ -8,6 +9,9 @@ rules:
   line-length:
     max: 120
     level: warning
+    # Inherited from the registry defaults with a long schema URL.
+    ignore: |-
+      .markdownlint.yaml
 
   # Indentation - 2 spaces
   indentation:
@@ -34,6 +38,10 @@ rules:
   empty-values:
     forbid-in-block-mappings: true
     forbid-in-flow-mappings: true
+    # Bare triggers such as `pull_request:` and `workflow_dispatch:` are the
+    # idiomatic form in workflows.
+    ignore: |-
+      .github/workflows/
 
   # Brackets
   brackets:
@@ -49,3 +57,7 @@ ignore: |-
   node_modules/
   vendor/
   .git/
+  .docz.yaml
+  target/
+  firmware/target/
+  firmware/.embuild/

@@ -546,6 +546,13 @@ mod tests {
         let vm = kvm.create_vm().unwrap();
         let mem = guest_mem(TWO_MIB); // covers GDT + page tables
         let vcpu = vm.create_vcpu(0).unwrap();
+        // Seed CPUID first, as Vmm::new does (step 9b). KVM checks sregs against
+        // the guest's CPUID, and recent kernels reject these with EINVAL while
+        // the table is still empty.
+        let cpuid = kvm
+            .get_supported_cpuid(kvm_bindings::KVM_MAX_CPUID_ENTRIES)
+            .unwrap();
+        vcpu.set_cpuid2(&cpuid).unwrap();
         let entry = 0x10_0000;
 
         configure(&vcpu, &mem, entry).unwrap();

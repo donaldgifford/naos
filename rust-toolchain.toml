@@ -1,14 +1,14 @@
 # Pin the Rust toolchain channel and ensure required components are installed
-# on first `cargo` invocation. This means every machine that builds naos uses
-# the same toolchain configuration without manual setup.
+# on first `cargo` invocation, so a machine without mise still builds the host
+# workspace with the right components.
 #
-# We pin the channel (stable) rather than a specific version — naos tracks
-# current stable Rust. If a specific version becomes necessary (e.g. a regression
-# in a newer release), change `channel = "stable"` to `channel = "1.NN.N"` here.
+# Under mise, `cargo` runs the version pinned in mise.toml and this file is
+# ignored.
+#
+# We pin the channel (stable) rather than a specific version. If a specific
+# version becomes necessary (e.g. a regression in a newer release), change
+# `channel = "stable"` to `channel = "1.NN.N"` here.
 
 [toolchain]
 channel = "stable"
-# llvm-tools (formerly llvm-tools-preview) is required by cargo-llvm-cov for
-# coverage instrumentation; rustup installs it alongside the toolchain.
-components = ["rustfmt", "clippy", "llvm-tools"]
-profile = "default"
+components = ["rustfmt", "clippy", "llvm-tools-preview"]
