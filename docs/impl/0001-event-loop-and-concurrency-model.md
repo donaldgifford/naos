@@ -52,7 +52,7 @@ Replace naos-linux's single blocking `KVM_RUN` loop with the threaded
 concurrency substrate every later milestone stands on: a supervisor `main`
 thread, a dedicated `event-manager` epoll loop on its own thread, and a vCPU
 thread that still blocks in `KVM_RUN`. This milestone lands the shutdown and
-wakeup protocol (`exit_evt` + `set_kvm_immediate_exit` + a `SIGUSR1` wakeup),
+wakeup protocol (`exit_evt` + a `SIGUSR1` handler that sets `immediate_exit`),
 the clean three-way join and teardown ordering, and the device-facing irqfd /
 ioeventfd primitives plus the coarse `Arc<Mutex<dyn VirtioDevice>>` shared-state
 model — all with no new device and no user-visible change: the VM still boots to
@@ -70,8 +70,8 @@ the init panic and exits 0.
   (`EventManager`), with the shutdown `exit_evt` as its only subscriber this
   milestone.
 - The shutdown and coordination protocol: `exit_evt: EventFd`, an
-  `Arc<AtomicBool>` stop flag, `VcpuFd::set_kvm_immediate_exit` plus a no-op
-  `SIGUSR1` to break an in-flight `KVM_RUN`, idempotent signalling, and a clean
+  `Arc<AtomicBool>` stop flag, a `SIGUSR1` handler that sets `immediate_exit`
+  to break an in-flight `KVM_RUN`, idempotent signalling, and a clean
   join of both threads before `Vmm` drops.
 - The shared-state model: `Arc<GuestMemoryMmap>` guest memory, the coarse
   `Arc<Mutex<dyn VirtioDevice>>` device model with `InterruptStatus` as an
@@ -119,8 +119,8 @@ loop suffices — which is exactly what breaks the moment a second I/O source
   `~0.4` line; exact pin and subscriber container type are an Open Question.
 - **Already present:** `vmm-sys-util` supplies `EventFd` and epoll; `kvm-ioctls`
   supplies `VmFd::register_irqfd`, `VmFd::register_ioevent`, and
-  `VcpuFd::set_kvm_immediate_exit`; `libc` supplies `sigaction` / `pthread_kill`
-  for the wakeup signal.
+  `VcpuFd::get_kvm_run` / `VcpuFd::set_kvm_immediate_exit`; `vmm-sys-util` also
+  supplies `register_signal_handler` and `Killable` for the wakeup signal.
 - **Nothing blocks this** — it is the substrate. IMPL-0002
   ([[0002-interactive-serial-console]]), IMPL-0003
   ([[0003-virtio-mmio-device-model]]), IMPL-0004
@@ -139,14 +139,14 @@ protocol, to the device-facing primitives, then hardening and tests.
    Vmm::new()  (KVM/VM/mem/vCPU setup, install SIGUSR1 handler)
    build event loop + exit_evt; register irqfd/ioeventfd for future devices
    spawn vCPU thread ─────────┐        spawn event-loop thread ─────────┐
-   join both; run teardown    │                                         │
+   join loop, stop+join vCPU  │                                         │
    return exit status         ▼                                         ▼
                         vCPU thread                             event-loop thread
                         loop KVM_RUN:                           EventManager::run:
                           PIO/MMIO  -> dispatch (lock device)     subscriber fd -> callback
                           Hlt/reset -> break                      exit_evt      -> stop
                           other     -> fatal; break
-                          on break: signal exit_evt              on stop: signal vCPU
+                          on break: signal exit_evt              on stop: return
 ```
 
 ### Phase 1: Behavior-preserving threading
@@ -212,30 +212,37 @@ serial stays inline on the vCPU thread (output-only).
 ### Phase 3: Shutdown and wakeup protocol
 
 Make shutdown fire cleanly from either side. The host side breaks an in-flight
-`KVM_RUN` with `set_kvm_immediate_exit` plus a no-op `SIGUSR1`; guest halt,
+`KVM_RUN` with a `SIGUSR1` whose handler sets `immediate_exit`; guest halt,
 shutdown, and reset all land on a clean exit 0.
 
 #### Tasks
 
 - [ ] Add an `Arc<AtomicBool>` stop flag shared by the vCPU thread and the event
   loop; make `exit_evt` writes and the flag idempotent.
-- [ ] Install a no-op `SIGUSR1` handler once at startup (via `libc::sigaction`),
-  and publish the vCPU thread's `pthread_t` so the host side can `pthread_kill`
-  it.
-- [ ] Implement host-initiated stop: set the stop flag, call
-  `VcpuFd::set_kvm_immediate_exit(1)`, send `SIGUSR1`; the vCPU loop observes the
-  interrupted `KVM_RUN` (EINTR), checks the flag, and breaks.
+- [ ] Add a thread-local `Cell<*mut kvm_run>`, const-initialized to null. The vCPU
+  thread sets it from `VcpuFd::get_kvm_run` before its first stop-flag check; a
+  drop guard clears it before the `VcpuFd` drops.
+- [ ] Install a `SIGUSR1` handler once at startup. It does one thing: if the
+  thread-local is non-null, a volatile write of `immediate_exit = 1` through it.
+- [ ] Make the vCPU loop check the stop flag before every `KVM_RUN`. On `EINTR`,
+  call `set_kvm_immediate_exit(0)` and go back to that check. Today `EINTR` is a
+  fatal "KVM_RUN failed" error.
+- [ ] Implement host-initiated stop on the supervisor: join the event-loop thread,
+  set the stop flag, send `SIGUSR1` through the vCPU thread's `JoinHandle`, then
+  join it. Set the flag before sending the signal, and never signal after the join.
 - [ ] On any vCPU break (Hlt, Shutdown, `is_reset_request`, or a fatal exit)
-  write `exit_evt`; on the event-loop side, drive the same host-initiated stop so
-  both threads terminate regardless of which side initiates.
+  write `exit_evt`, from a drop guard so that a panic writes it too. The
+  supervisor joins the event-loop thread first, so a missed write would hang it.
 - [ ] Preserve behavior: Hlt / Shutdown / reset yield exit 0; an unexpected exit
   or failed ioctl yields a non-zero exit with the `anyhow` chain intact.
 - [ ] Ensure the join happens exactly once on the supervisor and teardown guards
   run on normal, error, and panic-unwind paths.
 - [ ] Write KVM-gated tests: a guest that `hlt`s takes the guest-initiated path
   and `run` yields `Ok`; a guest that spins is stopped by the host-initiated path
-  (`set_kvm_immediate_exit` + `SIGUSR1`); double-signalling `exit_evt` is
-  harmless.
+  (stop flag + `SIGUSR1`); double-signalling `exit_evt` is harmless.
+- [ ] Write KVM-gated tests for the wakeup edge cases: a signal sent after the
+  stop-flag check but before `KVM_RUN` still stops a spinning guest, and a signal
+  without the stop flag leaves the guest running.
 
 #### Success Criteria
 
@@ -334,7 +341,12 @@ are honored above; these are narrower.
   is not interrupted until the next natural exit.
 - **other** — *(write-in)*
 
-**Decision:** a — install the no-op `SIGUSR1` handler process-wide in `main` before spawning, publish the vCPU thread's `pthread_t`, and `pthread_kill` it after `set_kvm_immediate_exit`.
+**Decision:** a, revised 2026-12-17 — install the `SIGUSR1` handler process-wide in
+`main` before spawning, but the handler sets `immediate_exit` itself through a
+thread-local `kvm_run` pointer. The stopping thread cannot call
+`set_kvm_immediate_exit`, because the vCPU thread owns the `VcpuFd`. The supervisor
+sends the signal through the `JoinHandle`, so no `pthread_t` is published. See
+DESIGN-0001 §5.
 
 ### 3. Serial path placement in this milestone
 
@@ -370,8 +382,8 @@ are honored above; these are narrower.
 | crates/naos-linux/Cargo.toml | Modify | Add the `event-manager` dependency (pin per Open Question 1). |
 | crates/naos-linux/src/event_loop.rs | Create | `EventManager` wiring, the `MutEventSubscriber` wrapper and exit subscriber, `register_irqfd` / `register_ioevent` helpers, the `VirtioDevice` trait plus `Arc<Mutex<_>>` / `Arc<AtomicU32>` `InterruptStatus` shared-state types, and the subscriber-registration entry point. |
 | crates/naos-linux/src/vmm.rs | Modify | `_guest_mem` becomes `Arc<GuestMemoryMmap>`; `run` spawns and joins the vCPU and event-loop threads, owns `exit_evt`, the `Arc<AtomicBool>` stop flag, and RAII teardown guards, and records irqfd / ioeventfd registrations. |
-| crates/naos-linux/src/vcpu.rs | Modify | The loop runs on the vCPU thread, gains the stop-flag check after `KVM_RUN` and the `exit_evt` signal on break; signature takes the shared handles; keeps the reset / Hlt / Shutdown semantics and the defensive `bail!`. |
-| crates/naos-linux/src/main.rs | Modify | Install the no-op `SIGUSR1` handler before spawning; add `mod event_loop`; keep the `Vmm::new` then `Vmm::run` supervisor flow. |
+| crates/naos-linux/src/vcpu.rs | Modify | The loop runs on the vCPU thread, gains the stop-flag check before `KVM_RUN`, `EINTR` handling, the `SIGUSR1` handler with its thread-local `kvm_run` pointer, and the `exit_evt` signal on break; signature takes the shared handles; keeps the reset / Hlt / Shutdown semantics and the defensive `bail!`. |
+| crates/naos-linux/src/main.rs | Modify | Install the `SIGUSR1` handler before spawning; add `mod event_loop`; keep the `Vmm::new` then `Vmm::run` supervisor flow. |
 | crates/naos-linux/src/serial.rs | Modify | Keep the UART output-only; make it shareable (`Arc<Mutex<Serial>>`) only if Open Question 3 resolves to a subscriber this milestone. |
 | crates/naos-linux/tests/boot_e2e.rs | Modify | Unchanged in intent; runs as the behavior-preserving regression gate for the threaded loop. |
 
@@ -383,9 +395,9 @@ are honored above; these are narrower.
 - [ ] Unit — supervisor (no KVM): a panicking vCPU closure surfaces as an error
   from the join, guards still run, no deadlock.
 - [ ] Unit — shutdown protocol (KVM-gated): guest `hlt` takes the
-  guest-initiated path and `run` is `Ok`; a spinning guest is stopped by
-  `set_kvm_immediate_exit` + `SIGUSR1`; double-signalling `exit_evt` is
-  idempotent.
+  guest-initiated path and `run` is `Ok`; a spinning guest is stopped by the stop
+  flag + `SIGUSR1`, including when the signal lands just before `KVM_RUN`; a stray
+  `SIGUSR1` does not end the VM; double-signalling `exit_evt` is idempotent.
 - [ ] Unit — device primitives (KVM-gated): `register_irqfd` on a GSI and
   `register_ioevent` on an address succeed; a dummy `Arc<Mutex<dyn VirtioDevice>>`
   locks and its `Arc<AtomicU32>` status updates.
@@ -408,6 +420,6 @@ are honored above; these are narrower.
 - Crate docs: `event-manager` (`EventManager`, `MutEventSubscriber`, `EventOps`,
   `Events`, `EventSet`), `vmm-sys-util` (`EventFd`, epoll), `kvm-ioctls`
   (`VmFd::register_irqfd`, `VmFd::register_ioevent`,
-  `VcpuFd::set_kvm_immediate_exit`).
+  `VcpuFd::get_kvm_run`, `VcpuFd::set_kvm_immediate_exit`).
 - Code: `crates/naos-linux/src/{main,vmm,vcpu,serial,memory}.rs`,
   `crates/naos-linux/tests/boot_e2e.rs`, `crates/naos-linux/Cargo.toml`.
