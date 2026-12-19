@@ -8,14 +8,16 @@
 use std::io::Stdout;
 use std::path::Path;
 use std::sync::Arc;
+use std::thread::JoinHandle;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, anyhow};
 use kvm_ioctls::{Kvm, VcpuFd, VmFd};
 use vm_memory::{Address, GuestMemoryMmap};
 use vm_superio::serial::{NoEvents, Serial};
 
+use crate::event_loop::ExitNotifier;
 use crate::serial::EventFdTrigger;
-use crate::{boot, kernel, memory, serial, vcpu};
+use crate::{boot, event_loop, kernel, memory, serial, vcpu};
 
 /// The Vmm struct owns all resources for a single virtual machine.
 ///
@@ -144,13 +146,88 @@ impl Vmm {
 
     /// Run the VM until the guest halts or an error occurs.
     ///
-    /// The guest runs on its own thread; the calling thread supervises and
-    /// returns that thread's result. Takes `self` because the vCPU moves away
-    /// for good: a VM runs once.
+    /// The guest runs on the vCPU thread and host I/O is served on the
+    /// event-loop thread. The calling thread supervises: it starts both, waits
+    /// for both, and returns the guest's result. Takes `self` because the vCPU
+    /// moves away for good: a VM runs once.
     pub fn run(self) -> Result<()> {
-        let handle = vcpu::spawn(self.vcpu, self.serial, Arc::clone(&self.guest_mem))?;
-        // Nothing may return between the spawn and this join, or the VM fd
-        // would drop while the vCPU is still running.
-        vcpu::join(handle)
+        let exit_evt = event_loop::exit_event()?;
+        let notifier = ExitNotifier::new(
+            exit_evt
+                .try_clone()
+                .context("Failed to clone the exit eventfd")?,
+        );
+        let event_loop = event_loop::spawn(
+            exit_evt
+                .try_clone()
+                .context("Failed to clone the exit eventfd")?,
+        )?;
+
+        // Nothing below may return before both threads are joined, or the VM
+        // fd would drop while the vCPU is still running.
+        let vcpu = vcpu::spawn(
+            self.vcpu,
+            self.serial,
+            Arc::clone(&self.guest_mem),
+            notifier,
+        );
+        if vcpu.is_err() {
+            // No vCPU thread exists to stop the event loop, so do it here.
+            let _ = exit_evt.write(1);
+        }
+
+        // Join the event loop first. It ends when the vCPU thread does, because
+        // that thread's `ExitNotifier` writes `exit_evt`. If the loop fails on
+        // its own, the vCPU keeps running until the guest stops: interrupting
+        // it is IMPL-0001 Phase 3.
+        let loop_result = join_thread(event_loop, "event-loop");
+        let vcpu_result = vcpu.and_then(|handle| join_thread(handle, "vCPU"));
+
+        // The guest's result comes first: it is the one a user can act on.
+        vcpu_result.and(loop_result)
+    }
+}
+
+/// Wait for a thread and return its result.
+///
+/// A panic on that thread becomes an error here, so the caller can still clean
+/// up and exit non-zero.
+pub fn join_thread(handle: JoinHandle<Result<()>>, name: &str) -> Result<()> {
+    handle.join().unwrap_or_else(|payload| {
+        // `panic!` carries a &str or a String, depending on its arguments.
+        let message = payload
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("unknown panic");
+        Err(anyhow!("{name} thread panicked: {message}"))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::thread;
+
+    use super::join_thread;
+
+    #[test]
+    fn a_thread_panic_becomes_an_error() {
+        for (handle, expected) in [
+            (thread::spawn(|| panic!("plain")), "plain"),
+            (thread::spawn(|| panic!("code {}", 7)), "code 7"),
+        ] {
+            let error = join_thread(handle, "vCPU").unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!("vCPU thread panicked: {expected}")
+            );
+        }
+    }
+
+    #[test]
+    fn a_thread_result_passes_through() {
+        join_thread(thread::spawn(|| Ok(())), "vCPU").unwrap();
+        let error = join_thread(thread::spawn(|| anyhow::bail!("boom")), "vCPU").unwrap_err();
+        assert_eq!(error.to_string(), "boom");
     }
 }

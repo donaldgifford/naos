@@ -21,6 +21,7 @@ categories = ["virtualization"]
 [dependencies]
 anyhow = "1.0.102"
 clap = { version = "4.6.1", features = ["derive"] }
+event-manager = "0.4.2"
 kvm-bindings = { version = "0.14.1", features = ["fam-wrappers"] }
 kvm-ioctls = "0.25.0"
 libc = "0.2"
