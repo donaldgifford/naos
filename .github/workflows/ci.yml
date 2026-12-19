@@ -16,7 +16,7 @@ env:
 
 # The jobs run the same just recipes as `just ci`, with the tools pinned in
 # mise.toml, so a local `just ci` reproduces them. `just ci` additionally runs
-# the YAML, Markdown, and workflow linters and builds the docs.
+# the YAML, Markdown, and workflow linters.
 jobs:
   labeler:
     name: Label PR
@@ -42,6 +42,8 @@ jobs:
         run: just fmt-check
       - name: Clippy
         run: just clippy
+      - name: Docs (rustdoc warnings as errors)
+        run: just doc
       - name: Deny check
         run: just deny
 

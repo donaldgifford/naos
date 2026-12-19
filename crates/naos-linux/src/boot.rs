@@ -120,7 +120,7 @@ pub fn set_cpuid(kvm: &Kvm, vcpu: &VcpuFd, apic_id: u32) -> Result<()> {
 /// guest's local APIC, which KVM emulates, uses the vCPU index instead. When
 /// the two differ, Linux logs "[Firmware Bug]: CPU 0: APIC ID mismatch".
 ///
-/// Intel SDM Vol. 2A, CPUID: leaf 01H EBX[31:24] is the initial APIC ID, and
+/// Intel SDM Vol. 2A, CPUID: leaf 01H `EBX[31:24]` is the initial APIC ID, and
 /// leaves 0BH and 1FH return the x2APIC ID in EDX for every subleaf. AMD APM
 /// Vol. 3, CPUID `Fn8000_001E`: EAX is the extended APIC ID.
 fn set_apic_id(entries: &mut [kvm_cpuid_entry2], apic_id: u32) {
