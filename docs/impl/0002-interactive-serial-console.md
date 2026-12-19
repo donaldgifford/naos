@@ -120,8 +120,9 @@ e2e in `crates/naos-linux/tests/boot_e2e.rs` asserts the kernel banner,
   stdin registered as a subscriber on the `event-manager` epoll loop, so that on
   readiness a handler reads stdin and calls `enqueue_raw_bytes` while the vCPU is
   blocked in `KVM_RUN` on its own thread. The receive interrupt is delivered by
-  writing the serial `EventFd`, which IMPL 0001's `irqfd` registration turns into
-  a guest IRQ. Phase 1 (raw terminal mode), Phase 3 (cmdline and initramfs), and
+  writing the serial `EventFd`, which an `irqfd` registration turns into a guest
+  IRQ. IMPL 0001 planned that registration helper and left it to this plan, its
+  first user (Phase 2 below). Phase 1 (raw terminal mode), Phase 3 (cmdline and initramfs), and
   Phase 4 (guest rootfs) do not touch the event loop and can land before IMPL
   0001; Phase 2 and the interactive e2e in Phase 5 must land after it.
 - **Guest kernel config.** The `tinyconfig`-derived kernel from
@@ -192,15 +193,17 @@ substrate and the `irqfd` delivery mechanism from
   output needs it too. A guest program's writes to the console stop after one
   16-byte FIFO without the "transmitter empty" interrupt.
 - [ ] Add an RX entry point in `serial.rs` wrapping
-  `Serial::enqueue_raw_bytes(&buf)` (taken under the shared `Arc<Mutex<...>>`
-  from IMPL 0001), which appends to the RX FIFO and pulses the trigger when the
+  `Serial::enqueue_raw_bytes(&buf)`, taken under a shared `Arc<Mutex<...>>`.
+  The serial device is owned by the vCPU thread today, so sharing it between
+  that thread and the event loop is part of this task. It appends to the RX FIFO and pulses the trigger when the
   guest has enabled the receive-data interrupt in IER.
 - [ ] Implement a `Ctrl-a x` escape state machine on the host RX read path: on
   `Ctrl-a` (0x01) enter a pending state; a following `x` requests shutdown
   (signal IMPL 0001's `exit_evt`), a following `Ctrl-a` forwards one literal
   0x01 to the guest, and any other byte forwards both.
-- [ ] Register stdin as a subscriber on IMPL 0001's `event-manager` loop whose
-  handler reads available bytes, feeds them through the escape state machine,
+- [ ] Register stdin as a subscriber on IMPL 0001's `event-manager` loop. The
+  loop has no way to add a subscriber from outside `event_loop.rs` yet, so add
+  that entry point here. The handler reads available bytes, feeds them through the escape state machine,
   and calls the RX entry point.
 - [ ] Thread the serial `irqfd` registration and stdin subscriber into
   `Vmm::new` (`crates/naos-linux/src/vmm.rs`) after the serial device is created,
