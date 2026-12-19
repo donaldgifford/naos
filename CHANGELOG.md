@@ -18,6 +18,10 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Hand the kernel a two-entry e820 map
 - Treat a guest reset request as a clean exit
 
+### Refactor
+
+- *(naos-linux)* Run the vCPU on its own thread
+
 ### Documentation
 
 - Record architecture decisions as ADRs (docz)
@@ -34,6 +38,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Resolve all IMPL open questions (all option a)
 - Add INV-0001 on what naos can learn from virtax
 - Fix the vCPU wakeup protocol before M2
+- Mark IMPL-0001 in progress
 
 ### Testing
 

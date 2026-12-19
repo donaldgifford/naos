@@ -2,27 +2,67 @@
 //
 // The vCPU run loop: the core of the VMM.
 //
-// This module is a single function: run the vCPU in a loop, dispatching
-// vmexits to the appropriate handler. The loop exits when the guest halts
-// or when we encounter an unexpected exit reason.
+// `run` runs the vCPU in a loop, dispatching vmexits to the appropriate
+// handler. It ends when the guest halts or when we encounter an unexpected
+// exit reason. `spawn` puts that loop on its own thread, and `join` collects
+// its result.
 //
-// For the MVP, this is a single-threaded blocking loop. The vCPU thread
-// and the I/O handling thread are the same thread. This is fine because:
-// - We have one vCPU (no SMP)
-// - Our only device (serial) does synchronous I/O (stdout writes)
-// - We don't need to poll for incoming I/O (no serial input)
-//
-// Adding a second device or serial input would force us to split into
-// a vCPU thread and an I/O thread with an event loop. That's MVP+1.
+// KVM_RUN blocks, so the loop has a thread to itself. Serial output is still
+// handled inline on that thread: it is a synchronous write to stdout. Anything
+// that has to wait for host I/O belongs on the event-loop thread, which is the
+// next phase of IMPL-0001.
 
 use std::io::Stdout;
+use std::sync::Arc;
+use std::thread::{self, JoinHandle};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use kvm_ioctls::VcpuFd;
+use vm_memory::GuestMemoryMmap;
 use vm_superio::serial::{NoEvents, Serial};
 
 use crate::serial;
 use crate::serial::EventFdTrigger;
+
+/// Start the vCPU on its own thread.
+///
+/// The thread owns the `VcpuFd`, so the fd closes when the thread ends. It also
+/// holds a reference to the guest memory, so the memory stays mapped for as
+/// long as the guest can run. The caller must keep the `VmFd` alive until it
+/// has joined the thread.
+pub fn spawn(
+    vcpu: VcpuFd,
+    serial_dev: Serial<EventFdTrigger, NoEvents, Stdout>,
+    guest_mem: Arc<GuestMemoryMmap>,
+) -> Result<JoinHandle<Result<()>>> {
+    thread::Builder::new()
+        .name("vcpu0".to_owned())
+        .spawn(move || {
+            // Locals drop in reverse order: the vCPU closes before the memory
+            // reference is released.
+            let _guest_mem = guest_mem;
+            let mut serial_dev = serial_dev;
+            let mut vcpu = vcpu;
+            run(&mut vcpu, &mut serial_dev)
+        })
+        .context("Failed to spawn the vCPU thread")
+}
+
+/// Wait for the vCPU thread and return its result.
+///
+/// A panic on that thread becomes an error here, so the caller can still clean
+/// up and exit non-zero.
+pub fn join(handle: JoinHandle<Result<()>>) -> Result<()> {
+    handle.join().unwrap_or_else(|payload| {
+        // `panic!` carries a &str or a String, depending on its arguments.
+        let message = payload
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or("unknown panic");
+        Err(anyhow!("vCPU thread panicked: {message}"))
+    })
+}
 
 /// Run the vCPU until the guest halts or an unhandled exit occurs.
 ///
@@ -119,7 +159,16 @@ fn is_reset_request(port: u16, data: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{KBD_CMD_PORT, KBD_RESET_CMD, PCI_RESET_BIT, PCI_RESET_PORT, is_reset_request};
+    use std::sync::Arc;
+    use std::thread;
+
+    use kvm_ioctls::{VcpuFd, VmFd};
+    use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
+
+    use super::{
+        KBD_CMD_PORT, KBD_RESET_CMD, PCI_RESET_BIT, PCI_RESET_PORT, is_reset_request, join, run,
+        spawn,
+    };
 
     /// The full-reset bit (cold vs warm) accompanies the system-reset bit on the
     /// PCI reset register; it must not, on its own, count as a reset request.
@@ -171,67 +220,89 @@ mod tests {
         assert!(!is_reset_request(PCI_RESET_PORT, &[]));
     }
 
-    // Exercises the real run loop to its terminal Hlt arm. Requires /dev/kvm;
-    // skips cleanly when unavailable. Run under sudo to exercise it.
-    #[test]
-    fn run_returns_when_the_guest_halts() {
-        use vm_memory::{Bytes, GuestAddress};
-
+    /// Build a VM whose guest starts at `code`. Returns `None`, so that the test
+    /// can skip, when `/dev/kvm` is not accessible.
+    fn guest(code: &[u8]) -> Option<(VmFd, Arc<GuestMemoryMmap>, VcpuFd)> {
         let Ok(kvm) = kvm_ioctls::Kvm::new() else {
             eprintln!("skipping run test: /dev/kvm not accessible");
-            return;
+            return None;
         };
         let vm = kvm.create_vm().unwrap();
         vm.set_tss_address(0xFFFB_D000).unwrap();
-        let mem = crate::memory::build(2).unwrap();
+        let mem = Arc::new(crate::memory::build(2).unwrap());
         crate::memory::register(&vm, &mem).unwrap();
 
-        // A single HLT (0xF4) at the entry point. With no in-kernel IRQ chip the
-        // guest's HLT exits to userspace, so run() takes its Hlt arm and returns.
         let entry = 0x10_0000;
-        mem.write_obj(0xF4_u8, GuestAddress(entry)).unwrap();
+        mem.write_slice(code, GuestAddress(entry)).unwrap();
 
-        let mut vcpu = vm.create_vcpu(0).unwrap();
+        let vcpu = vm.create_vcpu(0).unwrap();
         let cpuid = kvm
             .get_supported_cpuid(kvm_bindings::KVM_MAX_CPUID_ENTRIES)
             .unwrap();
         vcpu.set_cpuid2(&cpuid).unwrap();
         crate::boot::configure(&vcpu, &mem, entry).unwrap();
-
-        let mut serial = crate::serial::create().unwrap();
-        super::run(&mut vcpu, &mut serial).unwrap();
+        Some((vm, mem, vcpu))
     }
 
-    // Exercises the run loop's defensive arm: an exit reason we do not handle
-    // must surface as an error rather than being swallowed. Requires /dev/kvm.
-    #[test]
-    fn run_errors_on_an_unhandled_exit() {
-        use vm_memory::{Bytes, GuestAddress};
+    /// With no in-kernel IRQ chip, the guest's HLT exits to userspace.
+    const HLT: [u8; 1] = [0xF4];
 
-        let Ok(kvm) = kvm_ioctls::Kvm::new() else {
-            eprintln!("skipping run test: /dev/kvm not accessible");
+    /// `mov al, [0x200000]`: the page tables map 0x200000 but no memory slot
+    /// backs it (guest RAM is 2 MiB), so the read exits with MMIO, a reason
+    /// `run` does not handle.
+    const READ_UNBACKED: [u8; 9] = [0xA0, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00];
+
+    #[test]
+    fn run_returns_when_the_guest_halts() {
+        let Some((_vm, _mem, mut vcpu)) = guest(&HLT) else {
             return;
         };
-        let vm = kvm.create_vm().unwrap();
-        vm.set_tss_address(0xFFFB_D000).unwrap();
-        let mem = crate::memory::build(2).unwrap();
-        crate::memory::register(&vm, &mem).unwrap();
-
-        // `mov al, [0x200000]`: the page tables map 0x200000 but no memory slot
-        // backs it (guest RAM is 2 MiB), so the read exits with MMIO — a reason
-        // run() does not handle and must therefore turn into an error.
-        let entry = 0x10_0000;
-        let code = [0xA0_u8, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00];
-        mem.write_slice(&code, GuestAddress(entry)).unwrap();
-
-        let mut vcpu = vm.create_vcpu(0).unwrap();
-        let cpuid = kvm
-            .get_supported_cpuid(kvm_bindings::KVM_MAX_CPUID_ENTRIES)
-            .unwrap();
-        vcpu.set_cpuid2(&cpuid).unwrap();
-        crate::boot::configure(&vcpu, &mem, entry).unwrap();
-
         let mut serial = crate::serial::create().unwrap();
-        assert!(super::run(&mut vcpu, &mut serial).is_err());
+        run(&mut vcpu, &mut serial).unwrap();
+    }
+
+    #[test]
+    fn run_errors_on_an_unhandled_exit() {
+        let Some((_vm, _mem, mut vcpu)) = guest(&READ_UNBACKED) else {
+            return;
+        };
+        let mut serial = crate::serial::create().unwrap();
+        assert!(run(&mut vcpu, &mut serial).is_err());
+    }
+
+    #[test]
+    fn vcpu_thread_joins_ok_when_the_guest_halts() {
+        let Some((_vm, mem, vcpu)) = guest(&HLT) else {
+            return;
+        };
+        let serial = crate::serial::create().unwrap();
+        let handle = spawn(vcpu, serial, Arc::clone(&mem)).unwrap();
+        join(handle).unwrap();
+        // The thread released its reference to guest memory when it ended.
+        assert_eq!(Arc::strong_count(&mem), 1);
+    }
+
+    #[test]
+    fn vcpu_thread_error_reaches_the_supervisor() {
+        let Some((_vm, mem, vcpu)) = guest(&READ_UNBACKED) else {
+            return;
+        };
+        let serial = crate::serial::create().unwrap();
+        let error = join(spawn(vcpu, serial, mem).unwrap()).unwrap_err();
+        assert!(error.to_string().contains("Unexpected vCPU exit"));
+    }
+
+    #[test]
+    fn vcpu_thread_panic_becomes_an_error() {
+        for (handle, expected) in [
+            (thread::spawn(|| panic!("plain")), "plain"),
+            (thread::spawn(|| panic!("code {}", 7)), "code 7"),
+        ] {
+            let error = join(handle).unwrap_err();
+            assert_eq!(
+                error.to_string(),
+                format!("vCPU thread panicked: {expected}")
+            );
+        }
     }
 }

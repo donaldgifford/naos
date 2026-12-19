@@ -7,6 +7,7 @@
 
 use std::io::Stdout;
 use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use kvm_ioctls::{Kvm, VcpuFd, VmFd};
@@ -18,27 +19,27 @@ use crate::{boot, kernel, memory, serial, vcpu};
 
 /// The Vmm struct owns all resources for a single virtual machine.
 ///
-/// Ownership is important: the `VmFd` must outlive the `VcpuFd` (KVM enforces
-/// this at the kernel level), and the `GuestMemoryMmap` must outlive the `VmFd`
-/// (because KVM holds a reference to our mmap'd memory). Rust's ownership
-/// model enforces this naturally — fields are dropped in declaration order
-/// (last declared, first dropped), so we declare them in dependency order.
+/// Teardown order matters: the `VcpuFd` goes first, then the `VmFd`, then the
+/// guest memory that KVM maps into the VM. Rust drops struct fields in
+/// declaration order (first declared, first dropped), so they are declared in
+/// that order. `run` moves the vCPU to its own thread and joins that thread
+/// before the remaining fields drop, which keeps the same order.
 pub struct Vmm {
-    // The Kvm handle holds the /dev/kvm fd. Not used after init, but must
-    // stay alive for the lifetime of the VM.
-    _kvm: Kvm,
-
-    // The VM fd. Must outlive vCPU and memory.
-    _vm: VmFd,
-
-    // Guest memory. Must outlive the VM fd (KVM references it).
-    _guest_mem: GuestMemoryMmap,
-
-    // The vCPU fd. Used in the run loop.
+    // The vCPU fd. Moves to the vCPU thread in `run`.
     vcpu: VcpuFd,
 
-    // The serial device. Used in the run loop to handle I/O exits.
+    // The serial device. Moves to the vCPU thread, which handles I/O exits.
     serial: Serial<EventFdTrigger, NoEvents, Stdout>,
+
+    // The VM fd. Must outlive the vCPU.
+    _vm: VmFd,
+
+    // Guest memory. Must outlive the VM fd (KVM references it). Shared with the
+    // vCPU thread, and later with device backends.
+    guest_mem: Arc<GuestMemoryMmap>,
+
+    // The Kvm handle holds the /dev/kvm fd. Not used after init.
+    _kvm: Kvm,
 }
 
 impl Vmm {
@@ -95,7 +96,7 @@ impl Vmm {
             .context("Failed to create in-kernel PIT")?;
 
         // --- Step 5: Allocate and register guest memory ---
-        let guest_mem = memory::build(mem_mib)?;
+        let guest_mem = Arc::new(memory::build(mem_mib)?);
         memory::register(&vm, &guest_mem)?;
 
         // --- Step 6: Load the kernel ---
@@ -133,16 +134,23 @@ impl Vmm {
         boot::configure(&vcpu, &guest_mem, entry_addr.raw_value())?;
 
         Ok(Self {
-            _kvm: kvm,
-            _vm: vm,
-            _guest_mem: guest_mem,
             vcpu,
             serial: serial_dev,
+            _vm: vm,
+            guest_mem,
+            _kvm: kvm,
         })
     }
 
     /// Run the VM until the guest halts or an error occurs.
-    pub fn run(&mut self) -> Result<()> {
-        vcpu::run(&mut self.vcpu, &mut self.serial)
+    ///
+    /// The guest runs on its own thread; the calling thread supervises and
+    /// returns that thread's result. Takes `self` because the vCPU moves away
+    /// for good: a VM runs once.
+    pub fn run(self) -> Result<()> {
+        let handle = vcpu::spawn(self.vcpu, self.serial, Arc::clone(&self.guest_mem))?;
+        // Nothing may return between the spawn and this join, or the VM fd
+        // would drop while the vCPU is still running.
+        vcpu::join(handle)
     }
 }
