@@ -43,6 +43,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Add INV-0001 on what naos can learn from virtax
 - Fix the vCPU wakeup protocol before M2
 - Mark IMPL-0001 in progress
+- Complete IMPL-0001 and move Phase 4 to its first users
 
 ### Testing
 

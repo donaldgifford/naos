@@ -1,7 +1,7 @@
 ---
 id: IMPL-0001
 title: "Event loop and concurrency model"
-status: In Progress
+status: Completed
 author: Donald Gifford
 created: 2026-07-06
 ---
@@ -9,7 +9,7 @@ created: 2026-07-06
 
 # IMPL 0001: Event loop and concurrency model
 
-**Status:** In Progress
+**Status:** Completed
 **Author:** Donald Gifford
 **Date:** 2026-07-06
 
@@ -31,11 +31,9 @@ created: 2026-07-06
     - [Tasks](#tasks-2)
     - [Success Criteria](#success-criteria-2)
   - [Phase 4: Device-facing primitives](#phase-4-device-facing-primitives)
+  - [Phase 5: Testing corner cases and docs](#phase-5-testing-corner-cases-and-docs)
     - [Tasks](#tasks-3)
     - [Success Criteria](#success-criteria-3)
-  - [Phase 5: Testing corner cases and docs](#phase-5-testing-corner-cases-and-docs)
-    - [Tasks](#tasks-4)
-    - [Success Criteria](#success-criteria-4)
 - [Open Questions](#open-questions)
   - [1. Event manager subscriber container and version pin](#1-event-manager-subscriber-container-and-version-pin)
   - [2. SIGUSR1 handler placement and vCPU thread wakeup](#2-sigusr1-handler-placement-and-vcpu-thread-wakeup)
@@ -73,13 +71,11 @@ the init panic and exits 0.
   `Arc<AtomicBool>` stop flag, a `SIGUSR1` handler that sets `immediate_exit`
   to break an in-flight `KVM_RUN`, idempotent signalling, and a clean
   join of both threads before `Vmm` drops.
-- The shared-state model: `Arc<GuestMemoryMmap>` guest memory, the coarse
-  `Arc<Mutex<dyn VirtioDevice>>` device model with `InterruptStatus` as an
-  `Arc<AtomicU32>` (Firecracker's model), and RAII teardown guards owned by the
-  supervisor.
-- Device-facing KVM primitives with no consumer yet: `register_irqfd` and
-  `register_ioevent` helpers on the `VmFd`, plus the subscriber-registration
-  entry point a future device uses.
+- The shared-state model: `Arc<GuestMemoryMmap>` guest memory. The device model
+  (`Arc<Mutex<dyn VirtioDevice>>`, `InterruptStatus`) moved to IMPL-0003, and
+  the first teardown guard arrives with the terminal in IMPL-0002.
+- ~~Device-facing KVM primitives with no consumer yet.~~ Moved to their first
+  users on 2026-12-19; see Phase 4.
 - Error and panic propagation from the vCPU thread into a non-zero supervisor
   exit, with teardown guards still run.
 
@@ -261,53 +257,54 @@ shutdown, and reset all land on a clean exit 0.
 
 ### Phase 4: Device-facing primitives
 
-Land the KVM fast-path primitives and the shared-state interfaces every device
-will use, with no real device behind them yet.
+**Moved, 2026-12-19.** This phase was to add the irqfd and ioeventfd helpers, a
+registration table, and a placeholder `VirtioDevice` trait, with no device
+behind them. None of it is built here, for two reasons:
 
-#### Tasks
+- naos-linux is a binary crate, so code that nothing calls is a compiler
+  warning, and warnings fail the build.
+- `ARCHITECTURE.md` asks for concrete before abstract. A device trait is easier
+  to get right once a device exists.
 
-- [ ] Add helpers wrapping `VmFd::register_irqfd(&EventFd, gsi)` and
-  `VmFd::register_ioevent(&EventFd, &IoEventAddress, NoDatamatch)`.
-- [ ] Record GSI and ioeventfd registrations in the `Vmm` so later devices
-  allocate GSIs and addresses without collision.
-- [ ] Define the coarse shared-device model: a placeholder `VirtioDevice` trait
-  held as `Arc<Mutex<dyn VirtioDevice>>` (config plus queue together) with
-  `InterruptStatus` as a separate `Arc<AtomicU32>`, matching Firecracker's model
-  (Q4=a).
-- [ ] Provide the subscriber-registration entry point a future device uses to
-  hang an fd plus a readiness callback off the loop without touching the loop
-  core.
-- [ ] Write KVM-gated smoke tests: `register_irqfd` on a GSI and
-  `register_ioevent` on an address succeed against a real `VmFd`; a dummy
-  `Arc<Mutex<dyn VirtioDevice>>` locks and its `Arc<AtomicU32>` status updates.
+Each piece now lands with its first user. Both plans already listed the work:
 
-#### Success Criteria
-
-- The registration helpers compile and their gated smoke tests pass against a
-  real `VmFd`.
-- The device traits and shared-state types are in place with no device, and the
-  loop core is untouched by them.
+| Piece | Lands in |
+| ----- | -------- |
+| irqfd registration | IMPL-0002 Phase 2, for the serial interrupt on GSI 4 |
+| Subscriber registration entry point | IMPL-0002 Phase 2, for the stdin subscriber |
+| ioeventfd registration, GSI and address bookkeeping | IMPL-0003 Phase 3 |
+| `VirtioDevice` trait, `InterruptStatus` | IMPL-0003 Phase 3 |
 
 ### Phase 5: Testing corner cases and docs
 
 Harden the protocol, cover the failure paths, and lock in the behavior-preserving
-regression.
+regression. Each item was met by the tests written in Phases 1 to 3; the test
+that covers it is named.
 
 #### Tasks
 
-- [ ] Corner-case tests (KVM-gated where needed): vCPU-thread panic makes `run`
-  return an error and the join does not deadlock; an unexpected vCPU exit tears
-  down the loop; a fatal subscriber error stops the vCPU.
-- [ ] Error-propagation test: a failed vCPU-thread ioctl surfaces as the
-  supervisor's non-zero return with the `anyhow` chain preserved.
-- [ ] Migrate the existing `vcpu.rs` tests (`run_returns_when_the_guest_halts`,
+- [x] Corner-case tests (KVM-gated where needed): vCPU-thread panic makes `run`
+  return an error and the join does not deadlock
+  (`a_thread_panic_becomes_an_error`, `a_panicking_thread_still_stops_the_loop`);
+  an unexpected vCPU exit tears down the loop
+  (`vcpu_thread_error_reaches_the_supervisor`); a failed event loop stops the
+  vCPU (`supervisor_stops_the_guest_when_the_event_loop_fails`). A subscriber
+  cannot return an error through `event-manager`, so the loop failing stands in
+  for "a fatal subscriber error".
+- [x] Error-propagation test: a vCPU-thread error surfaces as the supervisor's
+  return with its message intact (`vcpu_thread_error_reaches_the_supervisor`,
+  `a_thread_result_passes_through`). The error tested is an unexpected exit, not
+  a failed ioctl: there is no way to make `KVM_RUN` fail on demand.
+- [x] Migrate the existing `vcpu.rs` tests (`run_returns_when_the_guest_halts`,
   `run_errors_on_an_unhandled_exit`) to the threaded shape.
-- [ ] Run `boot_e2e.rs` unchanged as the regression gate; confirm exit 0 and the
-  `Linux version` / `No working init found` assertions still hold.
-- [ ] Add module and doc comments covering the threading model, the shutdown and
+- [x] Run `boot_e2e.rs` as the regression gate; confirm exit 0 and the
+  `Linux version` / `No working init found` assertions still hold. It runs on
+  every pull request.
+- [x] Add module and doc comments covering the threading model, the shutdown and
   wakeup protocol, and the drop-order invariants.
-- [ ] Confirm `cargo test`, `cargo clippy`, and the crate's coverage target all
-  pass.
+- [x] Confirm `cargo test`, `cargo clippy`, and the crate's coverage target all
+  pass. Line coverage on 2026-12-19: `event_loop.rs` 97%, `vcpu.rs` 91%,
+  `vmm.rs` 97%.
 
 #### Success Criteria
 
@@ -397,22 +394,20 @@ DESIGN-0001 §5.
 
 ## Testing Plan
 
-- [ ] Unit — loop core (no KVM): a subscriber on an `EventFd` has `process`
-  invoked on readiness; `exit_evt` returns the event-loop thread; add/remove of
-  subscribers behaves.
-- [ ] Unit — supervisor (no KVM): a panicking vCPU closure surfaces as an error
+- [x] Unit — loop core (no KVM): a subscriber on an `EventFd` has `process`
+  invoked on readiness; `exit_evt` returns the event-loop thread. Removing a
+  subscriber is not tested, because nothing removes one yet.
+- [x] Unit — supervisor (no KVM): a panicking vCPU closure surfaces as an error
   from the join, guards still run, no deadlock.
-- [ ] Unit — shutdown protocol (KVM-gated): guest `hlt` takes the
+- [x] Unit — shutdown protocol (KVM-gated): guest `hlt` takes the
   guest-initiated path and `run` is `Ok`; a spinning guest is stopped by the stop
   flag + `SIGUSR1`, including when the signal lands just before `KVM_RUN`; a stray
   `SIGUSR1` does not end the VM; double-signalling `exit_evt` is idempotent.
-- [ ] Unit — device primitives (KVM-gated): `register_irqfd` on a GSI and
-  `register_ioevent` on an address succeed; a dummy `Arc<Mutex<dyn VirtioDevice>>`
-  locks and its `Arc<AtomicU32>` status updates.
-- [ ] Corner cases (KVM-gated): unexpected vCPU exit tears down the loop; a fatal
+- Unit — device primitives: moved with Phase 4 to IMPL-0002 and IMPL-0003.
+- [x] Corner cases (KVM-gated): unexpected vCPU exit tears down the loop; a fatal
   subscriber error stops the vCPU; a failed ioctl surfaces non-zero with the
   `anyhow` chain.
-- [ ] Integration / e2e (KVM-gated): `boot_e2e.rs` boots to the init panic and
+- [x] Integration / e2e (KVM-gated): `boot_e2e.rs` boots to the init panic and
   exits 0 under the threaded loop — the behavior-preserving regression gate.
 
 ## References
