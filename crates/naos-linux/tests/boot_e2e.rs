@@ -60,6 +60,12 @@ fn boots_to_init_panic_and_exits_zero() {
         stdout.contains("Linux version"),
         "kernel banner missing from output"
     );
+    // The kernel compares the APIC ID in CPUID with the one in the local APIC.
+    // They differ if naos passes the host CPU's ID through to the guest.
+    assert!(
+        !stdout.contains("APIC ID mismatch"),
+        "guest CPUID reports the wrong APIC ID\n--- stdout ---\n{stdout}"
+    );
     assert!(
         stdout.contains("No working init found"),
         "kernel did not reach the init-panic success signal"

@@ -13,8 +13,8 @@
 // 4. CPU registers (control registers, segment registers, general registers)
 
 use anyhow::{Context, Result};
-use kvm_bindings::{kvm_regs, kvm_segment};
-use kvm_ioctls::VcpuFd;
+use kvm_bindings::{kvm_cpuid_entry2, kvm_regs, kvm_segment};
+use kvm_ioctls::{Kvm, VcpuFd};
 use vm_memory::{ByteValued, Bytes, GuestAddress, GuestMemoryMmap};
 
 // ---------------------------------------------------------------------------
@@ -100,6 +100,41 @@ const LOW_RAM_END: u64 = 0x000A_0000;
 /// Base of extended memory (1 MiB). The 640 KiB-1 MiB gap is the legacy
 /// VGA/BIOS hole and is intentionally left unmapped.
 const EXT_RAM_START: u64 = 0x0010_0000;
+
+/// Give the vCPU its CPUID table: what KVM supports on this host, with the
+/// APIC ID set to `apic_id`.
+///
+/// Must run before `configure`. KVM checks the special registers against the
+/// guest's CPUID.
+pub fn set_cpuid(kvm: &Kvm, vcpu: &VcpuFd, apic_id: u32) -> Result<()> {
+    let mut cpuid = kvm
+        .get_supported_cpuid(kvm_bindings::KVM_MAX_CPUID_ENTRIES)
+        .context("Failed to query KVM-supported CPUID")?;
+    set_apic_id(cpuid.as_mut_slice(), apic_id);
+    vcpu.set_cpuid2(&cpuid).context("Failed to set guest CPUID")
+}
+
+/// Make every CPUID leaf that reports this CPU's APIC ID report `apic_id`.
+///
+/// KVM fills those leaves with the ID of the host CPU the query ran on. The
+/// guest's local APIC, which KVM emulates, uses the vCPU index instead. When
+/// the two differ, Linux logs "[Firmware Bug]: CPU 0: APIC ID mismatch".
+///
+/// Intel SDM Vol. 2A, CPUID: leaf 01H `EBX[31:24]` is the initial APIC ID, and
+/// leaves 0BH and 1FH return the x2APIC ID in EDX for every subleaf. AMD APM
+/// Vol. 3, CPUID `Fn8000_001E`: EAX is the extended APIC ID.
+fn set_apic_id(entries: &mut [kvm_cpuid_entry2], apic_id: u32) {
+    for entry in entries {
+        match entry.function {
+            // The initial APIC ID has only eight bits; x2APIC IDs above 255
+            // are reported in full by the other leaves.
+            0x1 => entry.ebx = (entry.ebx & 0x00FF_FFFF) | ((apic_id & 0xFF) << 24),
+            0xB | 0x1F => entry.edx = apic_id,
+            0x8000_001E => entry.eax = apic_id,
+            _ => {}
+        }
+    }
+}
 
 /// Write the kernel command line into guest memory.
 ///
@@ -358,11 +393,14 @@ pub fn configure(vcpu: &VcpuFd, guest_mem: &GuestMemoryMmap, entry_addr: u64) ->
 
 #[cfg(test)]
 mod tests {
+    use kvm_bindings::kvm_cpuid_entry2;
+
     use super::{
         BOOT_PARAMS_ADDR, CMDLINE_ADDR, CODE_SEL, CR0_PE, CR0_PG, CR4_PAE, DATA_SEL, E820_RAM,
         EFER_LME, EXT_RAM_START, GDT_ADDR, GDT_CODE, GDT_DATA, GDT_NULL, LOW_RAM_END, PD_ADDR,
         PDPT_ADDR, PML4_ADDR, PTE_PRESENT, PTE_PS, PTE_RW, configure, make_code_segment,
-        make_data_segment, write_boot_params, write_cmdline, write_gdt, write_page_tables,
+        make_data_segment, set_apic_id, set_cpuid, write_boot_params, write_cmdline, write_gdt,
+        write_page_tables,
     };
     use linux_loader::bootparam::{boot_e820_entry, boot_params};
     use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
@@ -538,6 +576,70 @@ mod tests {
     // --- configure (requires /dev/kvm; skips cleanly when unavailable) ---
 
     #[test]
+    fn set_apic_id_rewrites_only_the_apic_id_fields() {
+        let entry = |function, index| kvm_cpuid_entry2 {
+            function,
+            index,
+            eax: 0xAAAA_AAAA,
+            ebx: 0xBBBB_BBBB,
+            ecx: 0xCCCC_CCCC,
+            edx: 0xDDDD_DDDD,
+            ..Default::default()
+        };
+        let mut entries = [
+            entry(0x0, 0),
+            entry(0x1, 0),
+            entry(0xB, 0),
+            entry(0xB, 1),
+            entry(0x1F, 0),
+            entry(0x8000_001E, 0),
+        ];
+
+        set_apic_id(&mut entries, 3);
+
+        // Untouched leaf.
+        assert_eq!(entries[0], entry(0x0, 0));
+        // Leaf 1: only the top byte of EBX changes.
+        assert_eq!(entries[1].ebx, 0x03BB_BBBB);
+        assert_eq!(entries[1].eax, 0xAAAA_AAAA);
+        assert_eq!(entries[1].edx, 0xDDDD_DDDD);
+        // Leaves 0xB and 0x1F: EDX, in every subleaf.
+        for topology in &entries[2..5] {
+            assert_eq!(topology.edx, 3);
+            assert_eq!(topology.ebx, 0xBBBB_BBBB);
+        }
+        // AMD's extended APIC ID leaf: EAX.
+        assert_eq!(entries[5].eax, 3);
+        assert_eq!(entries[5].ebx, 0xBBBB_BBBB);
+    }
+
+    // Without the fix this passes only when the test happens to run on host
+    // CPU 0, the one CPU whose own APIC ID is the right answer.
+    #[test]
+    fn set_cpuid_gives_the_vcpu_its_own_apic_id() {
+        let Ok(kvm) = kvm_ioctls::Kvm::new() else {
+            eprintln!("skipping set_cpuid test: /dev/kvm not accessible");
+            return;
+        };
+        let vm = kvm.create_vm().unwrap();
+        let vcpu = vm.create_vcpu(0).unwrap();
+
+        set_cpuid(&kvm, &vcpu, 0).unwrap();
+
+        let cpuid = vcpu
+            .get_cpuid2(kvm_bindings::KVM_MAX_CPUID_ENTRIES)
+            .unwrap();
+        for entry in cpuid.as_slice() {
+            match entry.function {
+                0x1 => assert_eq!(entry.ebx >> 24, 0),
+                0xB | 0x1F => assert_eq!(entry.edx, 0),
+                0x8000_001E => assert_eq!(entry.eax, 0),
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
     fn configure_puts_vcpu_in_long_mode() {
         let Ok(kvm) = kvm_ioctls::Kvm::new() else {
             eprintln!("skipping configure test: /dev/kvm not accessible");
@@ -549,10 +651,7 @@ mod tests {
         // Seed CPUID first, as Vmm::new does (step 9b). KVM checks sregs against
         // the guest's CPUID, and recent kernels reject these with EINVAL while
         // the table is still empty.
-        let cpuid = kvm
-            .get_supported_cpuid(kvm_bindings::KVM_MAX_CPUID_ENTRIES)
-            .unwrap();
-        vcpu.set_cpuid2(&cpuid).unwrap();
+        set_cpuid(&kvm, &vcpu, 0).unwrap();
         let entry = 0x10_0000;
 
         configure(&vcpu, &mem, entry).unwrap();

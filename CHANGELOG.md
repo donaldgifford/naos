@@ -19,6 +19,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Create in-kernel PIT so timer calibration completes
 - Hand the kernel a two-entry e820 map
 - Treat a guest reset request as a clean exit
+- *(naos-linux)* Report the vCPU's own APIC ID in CPUID
 
 ### Refactor
 
@@ -54,4 +55,5 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Align repo tooling with the rust/std forge blueprint
 - Run the KVM tests on GitHub-hosted runners
 - Boot a pinned test kernel on every pull request
+- Build the docs in the lint job
 

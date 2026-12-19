@@ -338,10 +338,7 @@ mod tests {
         mem.write_slice(code, GuestAddress(entry)).unwrap();
 
         let vcpu = vm.create_vcpu(0).unwrap();
-        let cpuid = kvm
-            .get_supported_cpuid(kvm_bindings::KVM_MAX_CPUID_ENTRIES)
-            .unwrap();
-        vcpu.set_cpuid2(&cpuid).unwrap();
+        crate::boot::set_cpuid(&kvm, &vcpu, 0).unwrap();
         crate::boot::configure(&vcpu, &mem, entry).unwrap();
         Some((vm, mem, vcpu))
     }
