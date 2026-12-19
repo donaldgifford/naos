@@ -21,6 +21,11 @@ fn kernel_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testdata/vmlinux")
 }
 
+/// How long a guest may run. A boot takes two or three seconds. This must stay
+/// below the limit in `.config/nextest.toml`: when nextest kills a test, the
+/// guest's output is lost, and that output is what explains a hang.
+const GUEST_TIMEOUT_SECS: &str = "30";
+
 /// Whether this process can actually open `/dev/kvm`.
 fn kvm_accessible() -> bool {
     std::fs::OpenOptions::new()
@@ -41,10 +46,10 @@ fn boots_to_init_panic_and_exits_zero() {
         return;
     }
 
-    // Wrap in `timeout` so a future regression that hangs the guest fails the
-    // test (exit 124) instead of blocking the suite forever.
+    // Wrap in `timeout` so a regression that hangs the guest fails the test
+    // (exit 124) with the guest's output, instead of blocking the suite.
     let output = Command::new("timeout")
-        .arg("60")
+        .arg(GUEST_TIMEOUT_SECS)
         .arg(env!("CARGO_BIN_EXE_naos-linux"))
         .args(["--kernel", kernel.to_str().unwrap(), "--mem", "256"])
         .output()
@@ -189,7 +194,7 @@ fn boots_an_initramfs_and_runs_its_init() {
     std::fs::write(&initramfs, cpio_with_one_file("init", &init)).unwrap();
 
     let output = Command::new("timeout")
-        .arg("60")
+        .arg(GUEST_TIMEOUT_SECS)
         .arg(env!("CARGO_BIN_EXE_naos-linux"))
         .args(["--kernel", kernel.to_str().unwrap()])
         .args(["--initramfs", initramfs.to_str().unwrap()])
@@ -244,7 +249,7 @@ fn busybox_initramfs_runs_commands() {
     let cmdline = format!("console=ttyS0 reboot=k pci=off rdinit=/bin/sh -- -c \"{script}\"");
 
     let output = Command::new("timeout")
-        .arg("60")
+        .arg(GUEST_TIMEOUT_SECS)
         .arg(env!("CARGO_BIN_EXE_naos-linux"))
         .args(["--kernel", kernel.to_str().unwrap()])
         .args(["--initramfs", initramfs.to_str().unwrap()])

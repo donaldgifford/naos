@@ -49,6 +49,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 ### Testing
 
 - Add unit + integration test suite for naos-linux
+- Fail a hung guest before nextest kills the test
 
 ### Miscellaneous Tasks
 
