@@ -8,13 +8,31 @@
 // We wrap it to provide naos-specific error context and to isolate the
 // linux-loader API surface so the rest of the VMM doesn't depend on it.
 
-use std::fs::File;
+use std::fs::{self, File};
 use std::path::Path;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use linux_loader::loader::KernelLoader;
 use linux_loader::loader::elf::Elf as ElfLoader;
-use vm_memory::{GuestAddress, GuestMemoryMmap};
+use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
+
+/// Where the kernel was loaded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LoadedKernel {
+    /// The ELF entry point: the guest physical address RIP starts at.
+    pub entry: GuestAddress,
+    /// The first guest physical address after the loaded image.
+    pub end: u64,
+}
+
+/// Where an initramfs was loaded.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Initramfs {
+    /// Guest physical address of the first byte.
+    pub addr: u64,
+    /// Size in bytes.
+    pub size: u64,
+}
 
 /// Load a vmlinux ELF binary into guest memory.
 ///
@@ -25,7 +43,7 @@ use vm_memory::{GuestAddress, GuestMemoryMmap};
 /// The kernel is loaded wherever the ELF says — we do not choose the
 /// address. A typical tinyconfig vmlinux loads at 0x1000000 (16 MiB),
 /// but this is determined by the kernel's linker script, not by us.
-pub fn load(guest_mem: &GuestMemoryMmap, kernel_path: &Path) -> Result<GuestAddress> {
+pub fn load(guest_mem: &GuestMemoryMmap, kernel_path: &Path) -> Result<LoadedKernel> {
     let mut kernel_file = File::open(kernel_path).context("Failed to open kernel file")?;
 
     // ElfLoader::load arguments:
@@ -40,14 +58,62 @@ pub fn load(guest_mem: &GuestMemoryMmap, kernel_path: &Path) -> Result<GuestAddr
 
     // loader_result.kernel_load is the ELF entry point (e_entry).
     // This is the guest physical address where we point RIP.
-    Ok(loader_result.kernel_load)
+    Ok(LoadedKernel {
+        entry: loader_result.kernel_load,
+        end: loader_result.kernel_end,
+    })
+}
+
+/// Guest page size. The kernel expects the initramfs to start on a page.
+const PAGE_SIZE: u64 = 4096;
+
+/// Load an initramfs image into guest memory and return where it went.
+///
+/// The image is copied as it is: the kernel recognizes a cpio archive, plain
+/// or compressed, and unpacks it itself. `kernel_end` is the address
+/// [`load`] returned, and `mem_size` is the size of guest RAM in bytes.
+pub fn load_initramfs(
+    guest_mem: &GuestMemoryMmap,
+    path: &Path,
+    kernel_end: u64,
+    mem_size: u64,
+) -> Result<Initramfs> {
+    let image = fs::read(path).context("Failed to read initramfs file")?;
+    let size = image.len() as u64;
+    let addr = initramfs_addr(mem_size, kernel_end, size)?;
+    guest_mem
+        .write_slice(&image, GuestAddress(addr))
+        .context("Failed to write the initramfs to guest memory")?;
+    Ok(Initramfs { addr, size })
+}
+
+/// Choose the guest physical address for an initramfs of `size` bytes.
+///
+/// It goes at the top of guest RAM, rounded down to a page boundary: as far
+/// from the kernel image as possible. The loaded ELF ends at `kernel_end`, but
+/// the kernel then grows upward from there while it boots (its early page
+/// tables and allocations), so "does not overlap the file" would be too weak a
+/// test. Fail if the image would start below the first page boundary at or
+/// after `kernel_end`.
+fn initramfs_addr(mem_size: u64, kernel_end: u64, size: u64) -> Result<u64> {
+    ensure!(size > 0, "The initramfs file is empty");
+    let addr = mem_size.checked_sub(size).with_context(|| {
+        format!("The initramfs ({size} bytes) is larger than guest RAM ({mem_size} bytes)")
+    })? & !(PAGE_SIZE - 1);
+    let lowest = kernel_end.next_multiple_of(PAGE_SIZE);
+    ensure!(
+        addr >= lowest,
+        "The initramfs ({size} bytes) does not fit in guest RAM above the kernel, \
+         which ends at {kernel_end:#x}; give the guest more memory with --mem"
+    );
+    Ok(addr)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::load;
+    use super::{initramfs_addr, load, load_initramfs};
     use std::path::PathBuf;
-    use vm_memory::{Address, GuestAddress, GuestMemoryMmap};
+    use vm_memory::{Address, Bytes, GuestAddress, GuestMemoryMmap};
 
     const ELF_HEADER_LEN: u64 = 64;
     const PROGRAM_HEADER_LEN: u64 = 56;
@@ -125,6 +191,86 @@ mod tests {
         std::fs::write(&path, minimal_elf64(entry)).unwrap();
         let result = load(&guest_mem(), &path);
         let _ = std::fs::remove_file(&path);
-        assert_eq!(result.unwrap().raw_value(), entry);
+        let kernel = result.unwrap();
+        assert_eq!(kernel.entry.raw_value(), entry);
+        // The 16-byte segment is loaded at the entry address.
+        assert_eq!(kernel.end, entry + 16);
+    }
+
+    const MIB: u64 = 1024 * 1024;
+
+    #[test]
+    fn initramfs_goes_at_the_top_of_ram_on_a_page_boundary() {
+        // Exactly one page: it occupies the last page.
+        assert_eq!(
+            initramfs_addr(256 * MIB, 20 * MIB, 4096).unwrap(),
+            256 * MIB - 4096
+        );
+        // One byte still takes a whole page, and one byte more than a page
+        // takes two.
+        assert_eq!(
+            initramfs_addr(256 * MIB, 20 * MIB, 1).unwrap(),
+            256 * MIB - 4096
+        );
+        assert_eq!(
+            initramfs_addr(256 * MIB, 20 * MIB, 4097).unwrap(),
+            256 * MIB - 8192
+        );
+    }
+
+    #[test]
+    fn initramfs_may_start_right_after_the_kernel_but_not_inside_it() {
+        // Kernel ends mid-page at 16 MiB + 1; the first usable page is the next.
+        let kernel_end = 16 * MIB + 1;
+        let mem_size = 32 * MIB;
+        let room = mem_size - (16 * MIB + 4096);
+        assert_eq!(
+            initramfs_addr(mem_size, kernel_end, room).unwrap(),
+            16 * MIB + 4096
+        );
+        let err = initramfs_addr(mem_size, kernel_end, room + 1).unwrap_err();
+        assert!(err.to_string().contains("does not fit"), "{err}");
+    }
+
+    #[test]
+    fn initramfs_larger_than_ram_is_rejected() {
+        let err = initramfs_addr(32 * MIB, 16 * MIB, 32 * MIB + 1).unwrap_err();
+        assert!(err.to_string().contains("larger than guest RAM"), "{err}");
+    }
+
+    #[test]
+    fn empty_initramfs_is_rejected() {
+        let err = initramfs_addr(32 * MIB, 16 * MIB, 0).unwrap_err();
+        assert!(err.to_string().contains("empty"), "{err}");
+    }
+
+    #[test]
+    fn load_initramfs_copies_the_image_into_guest_memory() {
+        let path = temp_path("initramfs");
+        let image: Vec<u8> = (0..5000_u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &image).unwrap();
+        let mem = guest_mem(); // 32 MiB
+        let result = load_initramfs(&mem, &path, 16 * MIB, 32 * MIB);
+        let _ = std::fs::remove_file(&path);
+
+        let initramfs = result.unwrap();
+        assert_eq!(initramfs.size, 5000);
+        assert_eq!(initramfs.addr, 32 * MIB - 8192);
+        let mut copied = vec![0_u8; image.len()];
+        mem.read_slice(&mut copied, GuestAddress(initramfs.addr))
+            .unwrap();
+        assert_eq!(copied, image);
+    }
+
+    #[test]
+    fn load_initramfs_fails_on_missing_file() {
+        let err = load_initramfs(
+            &guest_mem(),
+            &PathBuf::from("/nonexistent/naos/initramfs"),
+            16 * MIB,
+            32 * MIB,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("Failed to read initramfs file"));
     }
 }

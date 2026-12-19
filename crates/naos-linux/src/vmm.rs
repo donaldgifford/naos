@@ -53,7 +53,12 @@ impl Vmm {
     ///
     /// After this returns, the vCPU is configured and ready to run.
     /// Call `self.run()` to start executing guest code.
-    pub fn new(kernel_path: &Path, mem_mib: u64, cmdline: &str) -> Result<Self> {
+    pub fn new(
+        kernel_path: &Path,
+        initramfs_path: Option<&Path>,
+        mem_mib: u64,
+        cmdline: &str,
+    ) -> Result<Self> {
         let mem_bytes = mem_mib * 1024 * 1024;
 
         // --- Step 1: Open /dev/kvm ---
@@ -107,14 +112,23 @@ impl Vmm {
 
         // --- Step 6: Load the kernel ---
         // Copies ELF segments into guest memory and returns the entry point.
-        let entry_addr = kernel::load(&guest_mem, kernel_path)?;
+        let kernel = kernel::load(&guest_mem, kernel_path)?;
+
+        // --- Step 6b: Load the initramfs, if there is one ---
+        // Copied to the top of guest RAM, away from the kernel. The kernel
+        // finds it through boot_params (step 7) and unpacks it as its first
+        // root filesystem.
+        let initramfs = initramfs_path
+            .map(|path| kernel::load_initramfs(&guest_mem, path, kernel.end, mem_bytes))
+            .transpose()?;
 
         // --- Step 7: Write boot parameters and command line ---
         boot::write_cmdline(&guest_mem, cmdline)?;
-        boot::write_boot_params(&guest_mem, cmdline, mem_bytes)?;
+        boot::write_boot_params(&guest_mem, cmdline, mem_bytes, initramfs)?;
 
         // --- Step 8: Create the serial device ---
         let serial_dev = serial::create().context("Failed to create serial device")?;
+        serial::register_irq(&vm, &serial_dev)?;
 
         // --- Step 9: Create and configure the vCPU ---
         // create_vcpu takes the vCPU index, which is also the APIC ID that KVM
@@ -137,7 +151,7 @@ impl Vmm {
 
         // Configure CPU registers: GDT, page tables, control registers,
         // segment registers, RIP, RSI, RFLAGS.
-        boot::configure(&vcpu, &guest_mem, entry_addr.raw_value())?;
+        boot::configure(&vcpu, &guest_mem, kernel.entry.raw_value())?;
 
         Ok(Self {
             vcpu,

@@ -17,11 +17,22 @@ mod serial;
 mod vcpu;
 mod vmm;
 
+/// Kernel command line when there is no initramfs. The kernel finds no init
+/// and panics; `panic=1 reboot=k` turns that into a reset, which ends the VM.
+const CMDLINE: &str = "console=ttyS0 reboot=k panic=1 pci=off";
+
+/// Kernel command line with an initramfs. `rdinit=/init` names the program to
+/// run from it. `panic=1` is gone, so a failing init leaves its error on the
+/// console instead of resetting. `reboot=k` stays: it is how a guest's
+/// `reboot` or `poweroff` ends the VM.
+const CMDLINE_WITH_INITRAMFS: &str = "console=ttyS0 reboot=k pci=off rdinit=/init";
+
 /// naos-linux: minimum viable KVM-based hypervisor.
 ///
 /// Boots a vmlinux ELF kernel under KVM and prints its output to stdout.
-/// The kernel will panic when it cannot find an init process — that panic
-/// is the success signal. See DESIGN-naos-linux for the full rationale.
+/// Without an initramfs the kernel panics when it cannot find an init
+/// process, and that panic is the success signal. See DESIGN-naos-linux for
+/// the full rationale.
 #[derive(Parser, Debug)]
 #[command(name = "naos-linux")]
 struct Args {
@@ -33,15 +44,39 @@ struct Args {
     #[arg(long, default_value_t = 256)]
     mem: u64,
 
-    /// Kernel command line.
-    #[arg(long, default_value = "console=ttyS0 reboot=k panic=1 pci=off")]
-    cmdline: String,
+    /// Path to an initramfs: a cpio archive, optionally compressed. The kernel
+    /// unpacks it and runs /init from it.
+    #[arg(long)]
+    initramfs: Option<PathBuf>,
+
+    /// Kernel command line. The default depends on --initramfs:
+    /// "console=ttyS0 reboot=k panic=1 pci=off" without one, and
+    /// "console=ttyS0 reboot=k pci=off rdinit=/init" with one.
+    #[arg(long)]
+    cmdline: Option<String>,
+}
+
+impl Args {
+    /// The command line to boot with: the user's, or the default for this
+    /// kind of boot.
+    fn cmdline(&self) -> &str {
+        match (&self.cmdline, &self.initramfs) {
+            (Some(cmdline), _) => cmdline,
+            (None, Some(_)) => CMDLINE_WITH_INITRAMFS,
+            (None, None) => CMDLINE,
+        }
+    }
 }
 
 fn main() -> Result<()> {
     let args = Args::parse();
 
-    let vmm = vmm::Vmm::new(&args.kernel, args.mem, &args.cmdline)?;
+    let vmm = vmm::Vmm::new(
+        &args.kernel,
+        args.initramfs.as_deref(),
+        args.mem,
+        args.cmdline(),
+    )?;
 
     vmm.run()
 }
@@ -57,7 +92,29 @@ mod tests {
         let args = Args::try_parse_from(["naos-linux", "--kernel", "/k"]).unwrap();
         assert_eq!(args.kernel, PathBuf::from("/k"));
         assert_eq!(args.mem, 256);
-        assert_eq!(args.cmdline, "console=ttyS0 reboot=k panic=1 pci=off");
+        assert_eq!(args.initramfs, None);
+        // Byte for byte what it was before --initramfs existed.
+        assert_eq!(args.cmdline(), "console=ttyS0 reboot=k panic=1 pci=off");
+    }
+
+    #[test]
+    fn an_initramfs_changes_the_default_cmdline() {
+        let args =
+            Args::try_parse_from(["naos-linux", "--kernel", "/k", "--initramfs", "/i"]).unwrap();
+        assert_eq!(args.initramfs, Some(PathBuf::from("/i")));
+        assert_eq!(
+            args.cmdline(),
+            "console=ttyS0 reboot=k pci=off rdinit=/init"
+        );
+    }
+
+    #[test]
+    fn an_explicit_cmdline_wins_over_both_defaults() {
+        for extra in [&[][..], &["--initramfs", "/i"][..]] {
+            let mut argv = vec!["naos-linux", "--kernel", "/k", "--cmdline", "quiet"];
+            argv.extend_from_slice(extra);
+            assert_eq!(Args::try_parse_from(argv).unwrap().cmdline(), "quiet");
+        }
     }
 
     #[test]
@@ -73,7 +130,7 @@ mod tests {
         ])
         .unwrap();
         assert_eq!(args.mem, 512);
-        assert_eq!(args.cmdline, "quiet");
+        assert_eq!(args.cmdline(), "quiet");
     }
 
     #[test]

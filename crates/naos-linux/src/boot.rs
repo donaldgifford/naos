@@ -17,6 +17,8 @@ use kvm_bindings::{kvm_cpuid_entry2, kvm_regs, kvm_segment};
 use kvm_ioctls::{Kvm, VcpuFd};
 use vm_memory::{ByteValued, Bytes, GuestAddress, GuestMemoryMmap};
 
+use crate::kernel::Initramfs;
+
 // ---------------------------------------------------------------------------
 // Guest physical addresses. See "The guest physical memory map" in the
 // walkthrough document for the full layout and rationale for each address.
@@ -177,7 +179,12 @@ unsafe impl ByteValued for BootParamsWrapper {}
 /// This provides the kernel with its memory map and command line pointer.
 /// Without this, the kernel has no idea how much RAM exists and cannot
 /// configure the serial console.
-pub fn write_boot_params(guest_mem: &GuestMemoryMmap, cmdline: &str, mem_size: u64) -> Result<()> {
+pub fn write_boot_params(
+    guest_mem: &GuestMemoryMmap,
+    cmdline: &str,
+    mem_size: u64,
+    initramfs: Option<Initramfs>,
+) -> Result<()> {
     // Start with a zeroed boot_params struct. linux-loader provides the
     // Rust definition of this struct, matching the kernel's bootparam.h.
     let mut params = linux_loader::bootparam::boot_params::default();
@@ -194,6 +201,24 @@ pub fn write_boot_params(guest_mem: &GuestMemoryMmap, cmdline: &str, mem_size: u
     // checks this to decide whether boot_params is trustworthy.
     // 0xFF = "undefined" bootloader, which is fine for our purposes.
     params.hdr.type_of_loader = 0xFF;
+
+    // --- initramfs ---
+    // Where the image is and how big. Each value is split in two: the original
+    // 32-bit fields in the setup header, and the high halves that boot
+    // protocol 2.12 added (Documentation/arch/x86/boot.rst, "ext_ramdisk_image").
+    // All four stay zero without an initramfs, which is how the kernel knows
+    // there is none.
+    if let Some(Initramfs { addr, size }) = initramfs {
+        // The casts keep the low 32 bits on purpose; the shifts leave values
+        // that fit in 32.
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            params.hdr.ramdisk_image = addr as u32;
+            params.hdr.ramdisk_size = size as u32;
+            params.ext_ramdisk_image = (addr >> 32) as u32;
+            params.ext_ramdisk_size = (size >> 32) as u32;
+        }
+    }
 
     // --- e820 memory map ---
     // The kernel REJECTS the whole e820 table if it has fewer than two entries:
@@ -395,6 +420,8 @@ pub fn configure(vcpu: &VcpuFd, guest_mem: &GuestMemoryMmap, entry_addr: u64) ->
 mod tests {
     use kvm_bindings::kvm_cpuid_entry2;
 
+    use crate::kernel::Initramfs;
+
     use super::{
         BOOT_PARAMS_ADDR, CMDLINE_ADDR, CODE_SEL, CR0_PE, CR0_PG, CR4_PAE, DATA_SEL, E820_RAM,
         EFER_LME, EXT_RAM_START, GDT_ADDR, GDT_CODE, GDT_DATA, GDT_NULL, LOW_RAM_END, PD_ADDR,
@@ -501,7 +528,7 @@ mod tests {
     fn boot_params_describe_two_ram_regions() {
         let mem = guest_mem(0x8000);
         let mem_size = 256 * TWO_MIB; // 512 MiB
-        write_boot_params(&mem, "console=ttyS0", mem_size).unwrap();
+        write_boot_params(&mem, "console=ttyS0", mem_size, None).unwrap();
 
         // The kernel discards e820 tables with fewer than two entries, so the
         // count must be exactly the two regions we wrote.
@@ -531,10 +558,52 @@ mod tests {
         assert_eq!(ext_size, mem_size - EXT_RAM_START);
     }
 
+    /// Read the four ramdisk fields: (image, size, ext image, ext size).
+    fn ramdisk_fields(mem: &GuestMemoryMmap) -> (u32, u32, u32, u32) {
+        let field = |offset| mem.read_obj::<u32>(boot_param_field(offset)).unwrap();
+        (
+            field(std::mem::offset_of!(boot_params, hdr.ramdisk_image)),
+            field(std::mem::offset_of!(boot_params, hdr.ramdisk_size)),
+            field(std::mem::offset_of!(boot_params, ext_ramdisk_image)),
+            field(std::mem::offset_of!(boot_params, ext_ramdisk_size)),
+        )
+    }
+
+    // Regression guard for the boot-to-panic path: the kernel treats any
+    // non-zero ramdisk field as "there is an initramfs".
+    #[test]
+    fn boot_params_have_no_ramdisk_without_an_initramfs() {
+        let mem = guest_mem(0x8000);
+        write_boot_params(&mem, "x", 64 * TWO_MIB, None).unwrap();
+        assert_eq!(ramdisk_fields(&mem), (0, 0, 0, 0));
+    }
+
+    #[test]
+    fn boot_params_record_the_initramfs() {
+        let mem = guest_mem(0x8000);
+        let initramfs = Initramfs {
+            addr: 0x0FF0_0000,
+            size: 0x12_3456,
+        };
+        write_boot_params(&mem, "x", 256 * TWO_MIB, Some(initramfs)).unwrap();
+        assert_eq!(ramdisk_fields(&mem), (0x0FF0_0000, 0x12_3456, 0, 0));
+    }
+
+    #[test]
+    fn boot_params_split_an_initramfs_above_4_gib() {
+        let mem = guest_mem(0x8000);
+        let initramfs = Initramfs {
+            addr: 0x0000_0002_8000_1000,
+            size: 0x0000_0001_0000_0010,
+        };
+        write_boot_params(&mem, "x", 256 * TWO_MIB, Some(initramfs)).unwrap();
+        assert_eq!(ramdisk_fields(&mem), (0x8000_1000, 0x10, 2, 1));
+    }
+
     #[test]
     fn boot_params_record_cmdline_pointer_and_loader_type() {
         let mem = guest_mem(0x8000);
-        write_boot_params(&mem, "x", 64 * TWO_MIB).unwrap();
+        write_boot_params(&mem, "x", 64 * TWO_MIB, None).unwrap();
 
         let cmd_ptr: u32 = mem
             .read_obj(boot_param_field(std::mem::offset_of!(

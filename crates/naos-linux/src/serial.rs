@@ -7,14 +7,21 @@
 // The kernel also reads status registers (especially LSR at offset 5) to
 // check if the transmit buffer is ready; vm-superio handles this state.
 //
-// Serial input (host stdin → guest) is not wired for the MVP. The kernel
-// will not try to read from the serial port before it panics, so there is
-// nothing to send. Adding input would require an event loop to poll stdin,
-// which is deferred until we have a second I/O source that forces one.
+// The UART raises IRQ 4. The device signals an interrupt by writing its
+// `EventFd`, and `register_irq` binds that eventfd to the guest's IRQ line
+// with a KVM irqfd, so the write becomes a guest interrupt with no further
+// work here. Output needs this as much as input does: the kernel's own
+// messages are written by polling, but a guest program writing to the console
+// goes through the tty layer, which sends one FIFO of bytes and then waits for
+// the "transmitter empty" interrupt before sending more.
+//
+// Serial input (host stdin → guest) is not wired yet: IMPL-0002 Phase 2.
 
 use std::io::{self, Stdout, Write};
 use std::ops::Deref;
 
+use anyhow::{Context, Result};
+use kvm_ioctls::VmFd;
 use vm_superio::Trigger;
 use vm_superio::serial::{NoEvents, Serial};
 use vmm_sys_util::eventfd::EventFd;
@@ -65,16 +72,26 @@ pub fn is_serial_port(port: u16) -> bool {
     (COM1_PORT_BASE..COM1_PORT_BASE + COM1_PORT_COUNT).contains(&port)
 }
 
+/// The interrupt line COM1 uses on a PC. With the in-kernel IRQ chip, GSI 4
+/// is IRQ 4 on the PIC and pin 4 on the IOAPIC.
+pub const SERIAL_GSI: u32 = 4;
+
+/// Deliver the serial device's interrupts to the guest on [`SERIAL_GSI`].
+///
+/// Needs the in-kernel IRQ chip, so call it after `VmFd::create_irq_chip`.
+pub fn register_irq(vm: &VmFd, serial: &Serial<EventFdTrigger, NoEvents, Stdout>) -> Result<()> {
+    vm.register_irqfd(serial.interrupt_evt(), SERIAL_GSI)
+        .context("Failed to register the serial irqfd")
+}
+
 /// Create a new serial device with stdout as the output sink.
 ///
-/// The `EventFd` is the interrupt trigger — when the serial device wants to
-/// raise an interrupt (e.g., "received a byte"), it writes to this fd.
-/// For the MVP, we never poll this fd because we don't deliver serial
-/// interrupts to the guest. The fd exists because vm-superio's Serial
-/// requires a Trigger, but it's effectively unused.
+/// The `EventFd` is the interrupt trigger: when the serial device wants to
+/// raise an interrupt (for example "transmitter empty"), it writes to this
+/// fd. [`register_irq`] turns that write into a guest interrupt.
 pub fn create() -> io::Result<Serial<EventFdTrigger, NoEvents, Stdout>> {
     // EFD_NONBLOCK: reads from the eventfd return immediately with EAGAIN
-    // instead of blocking. We never read it, but nonblocking is safer.
+    // instead of blocking. KVM consumes it, not us, but nonblocking is safer.
     let interrupt_evt = EventFdTrigger::new(libc::EFD_NONBLOCK)?;
 
     // Serial::new wires the trigger to a NoEvents (no-op) event handler and
@@ -125,7 +142,7 @@ pub fn handle_read(
 mod tests {
     use super::{
         COM1_PORT_BASE, COM1_PORT_COUNT, EventFdTrigger, create, handle_read, handle_write,
-        is_serial_port,
+        is_serial_port, register_irq,
     };
     use vm_superio::Trigger;
 
@@ -160,6 +177,21 @@ mod tests {
         // `try_clone` exists only on the inner EventFd, so calling it through
         // the wrapper goes via the Deref impl.
         trigger.try_clone().unwrap();
+    }
+
+    #[test]
+    fn register_irq_binds_the_serial_interrupt() {
+        let Ok(kvm) = kvm_ioctls::Kvm::new() else {
+            eprintln!("skipping register_irq test: /dev/kvm not accessible");
+            return;
+        };
+        let vm = kvm.create_vm().unwrap();
+        let serial = create().unwrap();
+
+        // An irqfd needs the in-kernel IRQ chip to deliver to.
+        assert!(register_irq(&vm, &serial).is_err());
+        vm.create_irq_chip().unwrap();
+        register_irq(&vm, &serial).unwrap();
     }
 
     #[test]

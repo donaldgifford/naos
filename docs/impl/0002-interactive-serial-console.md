@@ -1,7 +1,7 @@
 ---
 id: IMPL-0002
 title: "Interactive serial console"
-status: Draft
+status: In Progress
 author: Donald Gifford
 created: 2026-07-06
 ---
@@ -9,7 +9,7 @@ created: 2026-07-06
 
 # IMPL 0002: Interactive serial console
 
-**Status:** Draft
+**Status:** In Progress
 **Author:** Donald Gifford
 **Date:** 2026-07-06
 
@@ -141,7 +141,9 @@ e2e in `crates/naos-linux/tests/boot_e2e.rs` asserts the kernel banner,
 ## Implementation Phases
 
 Each phase keeps the build green and preserves the no-initramfs boot-to-panic
-path. Phases 1, 3, and 4 are independent of IMPL 0001; Phase 2 (and the
+path. The phases are built in the order 3, 4, 1 and 2 together, then 5. Input
+cannot be checked end to end until a guest has a shell to type into, and raw
+mode by itself would take Ctrl-C away with no other way to quit. Phases 1, 3, and 4 are independent of IMPL 0001; Phase 2 (and the
 interactive e2e in Phase 5) require it.
 
 ### Phase 1: Raw terminal mode
@@ -183,10 +185,12 @@ substrate and the `irqfd` delivery mechanism from
 
 #### Tasks
 
-- [ ] Add `SERIAL_GSI: u32 = 4` and a serial `irqfd` registration helper in
-  `crates/naos-linux/src/serial.rs` that `try_clone`s the trigger's inner
-  `EventFd` and calls `VmFd::register_irqfd(&event_fd, SERIAL_GSI)`, so
-  vm-superio pulsing the trigger injects IRQ 4.
+- [x] Add `SERIAL_GSI: u32 = 4` and a serial `irqfd` registration helper in
+  `crates/naos-linux/src/serial.rs` that calls
+  `VmFd::register_irqfd(&event_fd, SERIAL_GSI)`, so vm-superio pulsing the
+  trigger injects IRQ 4. Done with Phase 3, ahead of the rest of this phase:
+  output needs it too. A guest program's writes to the console stop after one
+  16-byte FIFO without the "transmitter empty" interrupt.
 - [ ] Add an RX entry point in `serial.rs` wrapping
   `Serial::enqueue_raw_bytes(&buf)` (taken under the shared `Arc<Mutex<...>>`
   from IMPL 0001), which appends to the RX FIFO and pulses the trigger when the
@@ -221,24 +225,28 @@ initramfs into guest RAM with `boot_params` wiring. Independent of IMPL 0001.
 
 #### Tasks
 
-- [ ] Add `initramfs: Option<PathBuf>` to `Args` in
+- [x] Add `initramfs: Option<PathBuf>` to `Args` in
   `crates/naos-linux/src/main.rs` and pass it to `Vmm::new` (new
   `initramfs: Option<&Path>` parameter).
-- [ ] Derive the interactive cmdline default when `--initramfs` is set and
+- [x] Derive the interactive cmdline default when `--initramfs` is set and
   `--cmdline` is not overridden: append `rdinit=/init`, drop `panic=1`, keep
   `reboot=k` (for example `console=ttyS0 reboot=k pci=off rdinit=/init`);
   otherwise keep the existing default so the boot-to-panic path is unchanged.
-- [ ] Add an initramfs loader in `crates/naos-linux/src/kernel.rs` that reads the
+- [x] Add an initramfs loader in `crates/naos-linux/src/kernel.rs` that reads the
   `.cpio.gz` and copies it into guest RAM top-down and page-aligned, returning
   `(GuestAddress, size)`, with a guard rejecting an image that overlaps the
   kernel or exceeds guest RAM.
-- [ ] Extend `boot::write_boot_params` in `crates/naos-linux/src/boot.rs` to take
+- [x] Add an end-to-end test that boots an initramfs. Not in the original plan,
+  which left this to Phase 5 and a busybox image. `boot_e2e.rs` builds a cpio
+  archive in memory holding a 70-byte static `/init` that prints a line and
+  reboots, so the test needs no build tools and runs in CI.
+- [x] Extend `boot::write_boot_params` in `crates/naos-linux/src/boot.rs` to take
   the optional `(addr, size)` and write `hdr.ramdisk_image` / `hdr.ramdisk_size`
   (low 32 bits) and `ext_ramdisk_image` / `ext_ramdisk_size` (high 32 bits);
   leave all four zero when no initramfs is given.
-- [ ] Call the loader in `Vmm::new` after `kernel::load` and pass the result into
+- [x] Call the loader in `Vmm::new` after `kernel::load` and pass the result into
   `write_boot_params`.
-- [ ] Add unit tests: with an initramfs the ramdisk fields hold the expected
+- [x] Add unit tests: with an initramfs the ramdisk fields hold the expected
   low/high split (including `ext_*` for a synthetic address above 4 GiB); with no
   initramfs all four ramdisk fields are zero (a boot-to-panic regression guard);
   the placement guard rejects an oversize or overlapping image.
@@ -264,10 +272,10 @@ hand control to. Independent of IMPL 0001.
 - [ ] Include a minimal `/init` shell script that mounts `proc` and `sysfs` and
   execs `sh` on the console, plus a baked `/dev/console` node as a devtmpfs
   fallback.
-- [ ] Extend the `./scripts/config` block in
-  `scripts/build-test-kernel-x86_64.sh` with `CONFIG_BLK_DEV_INITRD`,
-  `CONFIG_RD_GZIP`, `CONFIG_DEVTMPFS`, `CONFIG_DEVTMPFS_MOUNT`, `CONFIG_PROC_FS`,
-  and `CONFIG_SYSFS`.
+- [ ] Extend the kernel options in `scripts/build-test-kernel-x86_64.sh` with
+  `CONFIG_DEVTMPFS`, `CONFIG_DEVTMPFS_MOUNT`, `CONFIG_PROC_FS`, and
+  `CONFIG_SYSFS`. `CONFIG_BLK_DEV_INITRD` and `CONFIG_RD_GZIP` were added with
+  Phase 3. A shell script as `/init` also needs `CONFIG_BINFMT_SCRIPT`.
 - [ ] Add a `just initramfs` recipe (and document it in `DEVELOPMENT.md`
   alongside the kernel-build instructions), keeping `testdata/initramfs.cpio.gz`
   a generated, not committed, artifact.
