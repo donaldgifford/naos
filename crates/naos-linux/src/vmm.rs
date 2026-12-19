@@ -20,6 +20,9 @@ use crate::event_loop::ExitNotifier;
 use crate::serial::EventFdTrigger;
 use crate::{boot, event_loop, kernel, memory, serial, vcpu};
 
+/// Index of the first and only vCPU.
+const VCPU_INDEX: u8 = 0;
+
 /// The Vmm struct owns all resources for a single virtual machine.
 ///
 /// Teardown order matters: the `VcpuFd` goes first, then the `VmFd`, then the
@@ -114,8 +117,11 @@ impl Vmm {
         let serial_dev = serial::create().context("Failed to create serial device")?;
 
         // --- Step 9: Create and configure the vCPU ---
-        // create_vcpu takes the vCPU index (0 for the first and only vCPU).
-        let vcpu = vm.create_vcpu(0).context("Failed to create vCPU")?;
+        // create_vcpu takes the vCPU index, which is also the APIC ID that KVM
+        // gives the vCPU's local APIC.
+        let vcpu = vm
+            .create_vcpu(VCPU_INDEX.into())
+            .context("Failed to create vCPU")?;
 
         // --- Step 9b: Seed the guest CPUID ---
         // KVM gives a freshly created vCPU an *empty* CPUID table. The kernel
@@ -126,11 +132,8 @@ impl Vmm {
         // real IDT exists) cascades into a triple fault — the guest halts via
         // KVM_EXIT_SHUTDOWN before printing a single byte. Copying the host's
         // KVM-supported CPUID into the vCPU is what every KVM VMM does here.
-        let kvm_cpuid = kvm
-            .get_supported_cpuid(kvm_bindings::KVM_MAX_CPUID_ENTRIES)
-            .context("Failed to query KVM-supported CPUID")?;
-        vcpu.set_cpuid2(&kvm_cpuid)
-            .context("Failed to set guest CPUID")?;
+        // The APIC ID is the one field that must be the vCPU's own.
+        boot::set_cpuid(&kvm, &vcpu, VCPU_INDEX.into())?;
 
         // Configure CPU registers: GDT, page tables, control registers,
         // segment registers, RIP, RSI, RFLAGS.
