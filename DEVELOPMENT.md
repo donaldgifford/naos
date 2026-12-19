@@ -127,8 +127,11 @@ an option without a reason:
 - **TTY / SERIAL_8250 / SERIAL_8250_CONSOLE** — drives the 16550 UART that
   naos-linux emulates. Without these the kernel boots but never writes to our
   serial port.
-- **BINFMT_ELF** — strictly speaking only needed once we have userspace, but
-  tinyconfig disables it and re-enabling now avoids surprise later.
+- **BINFMT_ELF** — lets the kernel run an ELF program, which is what `/init` in
+  an initramfs is.
+- **BLK_DEV_INITRD** — initramfs support. Without it the kernel ignores the
+  image naos loads for `--initramfs`.
+- **RD_GZIP** — lets that image be gzip-compressed, the usual form.
 
 ### Upgrading the kernel
 
@@ -169,6 +172,24 @@ A minimal expected trace looks roughly like:
 ```
 
 If you see those lines, the MVP works.
+
+### Booting with an initramfs
+
+Pass `--initramfs` to give the kernel a root filesystem to start from. It takes
+a cpio archive in the "newc" format, plain or gzip-compressed:
+
+```bash
+just run --kernel testdata/vmlinux --initramfs path/to/initramfs.cpio.gz
+```
+
+naos copies the image to the top of guest RAM and tells the kernel where it is.
+The kernel unpacks it and runs `/init`. The default command line changes to
+`console=ttyS0 reboot=k pci=off rdinit=/init`; pass `--cmdline` to replace it.
+naos exits 0 when the guest reboots or powers off.
+
+There is no script yet that builds a useful initramfs: that is IMPL-0002
+Phase 4. The boot test builds a tiny one in memory, with an init that prints a
+line and reboots. Keyboard input does not reach the guest yet either.
 
 ## When it doesn't work
 
