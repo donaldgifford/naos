@@ -132,6 +132,10 @@ an option without a reason:
 - **BLK_DEV_INITRD** — initramfs support. Without it the kernel ignores the
   image naos loads for `--initramfs`.
 - **RD_GZIP** — lets that image be gzip-compressed, the usual form.
+- **BINFMT_SCRIPT** — lets the kernel run a `#!` script, which is what `/init`
+  in the busybox image is.
+- **PROC_FS / SYSFS / DEVTMPFS** — the three filesystems that `/init` mounts.
+  `ps` and `free` read `/proc`, and devtmpfs fills `/dev` with device nodes.
 
 ### Upgrading the kernel
 
@@ -176,20 +180,63 @@ If you see those lines, the MVP works.
 ### Booting with an initramfs
 
 Pass `--initramfs` to give the kernel a root filesystem to start from. It takes
-a cpio archive in the "newc" format, plain or gzip-compressed:
-
-```bash
-just run --kernel testdata/vmlinux --initramfs path/to/initramfs.cpio.gz
-```
+a cpio archive in the "newc" format, plain or gzip-compressed.
 
 naos copies the image to the top of guest RAM and tells the kernel where it is.
 The kernel unpacks it and runs `/init`. The default command line changes to
 `console=ttyS0 reboot=k pci=off rdinit=/init`; pass `--cmdline` to replace it.
-naos exits 0 when the guest reboots or powers off.
 
-There is no script yet that builds a useful initramfs: that is IMPL-0002
-Phase 4. The boot test builds a tiny one in memory, with an init that prints a
-line and reboots. Keyboard input does not reach the guest yet either.
+### The busybox guest image
+
+`just initramfs` builds a small root filesystem to boot: a static
+[busybox](https://busybox.net/) with a shell and a dozen commands, and an
+`/init` that mounts `/proc`, `/sys` and `/dev` and starts the shell. The script
+downloads a pinned busybox into `target/initramfs/`, checks its SHA-256, and
+writes `testdata/initramfs.cpio.gz` (about 120 KB).
+
+On Debian/Ubuntu:
+
+```bash
+sudo apt install build-essential bzip2 cpio
+just initramfs
+```
+
+On NixOS, the static C library has to come from a separate compiler, or it
+breaks the tools the build runs on the host:
+
+```bash
+nix-shell -p gcc gnumake pkgsStatic.stdenv.cc curl bzip2 cpio gzip \
+  --run 'CROSS_COMPILE=x86_64-unknown-linux-musl- ./scripts/build-initramfs.sh'
+```
+
+Then boot it:
+
+```bash
+just run --kernel testdata/vmlinux --initramfs testdata/initramfs.cpio.gz
+```
+
+You get a `#` prompt, but **keyboard input does not reach the guest yet**
+(IMPL-0002 Phases 1 and 2), so the shell waits forever. Stop naos from another
+terminal with `pkill naos-linux`. Until input works, run commands by passing
+them to the shell on the kernel command line. Everything after `--` goes to init
+as arguments:
+
+```bash
+just run --kernel testdata/vmlinux --initramfs testdata/initramfs.cpio.gz \
+  --cmdline 'console=ttyS0 reboot=k pci=off rdinit=/bin/sh -- -c "uname -a; ls /; reboot -f"'
+```
+
+How a guest stops naos:
+
+- `reboot -f` resets the machine, and naos exits 0. Leaving the shell that
+  `/init` started does the same.
+- `poweroff -f` and `halt -f` do **not** stop naos. The guest has no way to
+  power off, so the kernel halts the CPU and naos keeps waiting.
+- So does a kernel panic, because the default command line with an initramfs has
+  no `panic=1`.
+
+To change what is in the image, edit `BUSYBOX_OPTIONS` or the `/init` text in
+`scripts/build-initramfs.sh`.
 
 ## When it doesn't work
 

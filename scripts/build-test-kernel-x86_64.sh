@@ -32,6 +32,10 @@ readonly KERNEL_OPTIONS=(
   BINFMT_ELF
   BLK_DEV_INITRD
   RD_GZIP
+  BINFMT_SCRIPT
+  PROC_FS
+  SYSFS
+  DEVTMPFS
 )
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

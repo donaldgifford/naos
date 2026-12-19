@@ -66,9 +66,28 @@ jobs:
           sudo apt-get install -y build-essential flex bison bc libelf-dev libssl-dev
           ./scripts/build-test-kernel-x86_64.sh
 
+  # Builds the busybox guest image the same way. It also checks that the build
+  # script works on Ubuntu, with glibc; the other supported host is NixOS.
+  initramfs:
+    name: Test initramfs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/cache@v6
+        id: cache
+        with:
+          path: testdata/initramfs.cpio.gz
+          key: test-initramfs-${{ hashFiles('scripts/build-initramfs.sh') }}
+      - name: Build the initramfs
+        if: steps.cache.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential bzip2 cpio
+          ./scripts/build-initramfs.sh
+
   test:
     name: Test
-    needs: kernel
+    needs: [kernel, initramfs]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -84,19 +103,25 @@ jobs:
           grep -m1 'model name' /proc/cpuinfo
           sudo chmod 666 /dev/kvm
           : <> /dev/kvm
-      # Without this file the boot e2e test would skip and still pass.
+      # Without these files the boot e2e tests would skip and still pass.
       - name: Restore the test kernel
         uses: actions/cache/restore@v6
         with:
           path: testdata/vmlinux
           key: test-kernel-${{ hashFiles('scripts/build-test-kernel-x86_64.sh') }}
           fail-on-cache-miss: true
+      - name: Restore the test initramfs
+        uses: actions/cache/restore@v6
+        with:
+          path: testdata/initramfs.cpio.gz
+          key: test-initramfs-${{ hashFiles('scripts/build-initramfs.sh') }}
+          fail-on-cache-miss: true
       - name: Run tests
         run: just test
 
   coverage:
     name: Coverage
-    needs: kernel
+    needs: [kernel, initramfs]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -112,12 +137,18 @@ jobs:
           grep -m1 'model name' /proc/cpuinfo
           sudo chmod 666 /dev/kvm
           : <> /dev/kvm
-      # Without this file the boot e2e test would skip and still pass.
+      # Without these files the boot e2e tests would skip and still pass.
       - name: Restore the test kernel
         uses: actions/cache/restore@v6
         with:
           path: testdata/vmlinux
           key: test-kernel-${{ hashFiles('scripts/build-test-kernel-x86_64.sh') }}
+          fail-on-cache-miss: true
+      - name: Restore the test initramfs
+        uses: actions/cache/restore@v6
+        with:
+          path: testdata/initramfs.cpio.gz
+          key: test-initramfs-${{ hashFiles('scripts/build-initramfs.sh') }}
           fail-on-cache-miss: true
       - name: Generate coverage
         run: just coverage

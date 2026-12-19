@@ -21,6 +21,11 @@ fn kernel_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testdata/vmlinux")
 }
 
+/// How long a guest may run. A boot takes two or three seconds. This must stay
+/// below the limit in `.config/nextest.toml`: when nextest kills a test, the
+/// guest's output is lost, and that output is what explains a hang.
+const GUEST_TIMEOUT_SECS: &str = "30";
+
 /// Whether this process can actually open `/dev/kvm`.
 fn kvm_accessible() -> bool {
     std::fs::OpenOptions::new()
@@ -41,10 +46,10 @@ fn boots_to_init_panic_and_exits_zero() {
         return;
     }
 
-    // Wrap in `timeout` so a future regression that hangs the guest fails the
-    // test (exit 124) instead of blocking the suite forever.
+    // Wrap in `timeout` so a regression that hangs the guest fails the test
+    // (exit 124) with the guest's output, instead of blocking the suite.
     let output = Command::new("timeout")
-        .arg("60")
+        .arg(GUEST_TIMEOUT_SECS)
         .arg(env!("CARGO_BIN_EXE_naos-linux"))
         .args(["--kernel", kernel.to_str().unwrap(), "--mem", "256"])
         .output()
@@ -189,7 +194,7 @@ fn boots_an_initramfs_and_runs_its_init() {
     std::fs::write(&initramfs, cpio_with_one_file("init", &init)).unwrap();
 
     let output = Command::new("timeout")
-        .arg("60")
+        .arg(GUEST_TIMEOUT_SECS)
         .arg(env!("CARGO_BIN_EXE_naos-linux"))
         .args(["--kernel", kernel.to_str().unwrap()])
         .args(["--initramfs", initramfs.to_str().unwrap()])
@@ -207,6 +212,61 @@ fn boots_an_initramfs_and_runs_its_init() {
         "the kernel did not find /init in the initramfs"
     );
     // init asked the kernel to reboot, which naos treats as a clean stop.
+    assert!(
+        output.status.success(),
+        "expected a clean exit, got {:?}\n--- stdout ---\n{stdout}",
+        output.status
+    );
+}
+
+/// `testdata/initramfs.cpio.gz`: the busybox image from `just initramfs`.
+fn busybox_initramfs_path() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testdata/initramfs.cpio.gz")
+}
+
+// The busybox image is meant for interactive use, and naos does not pass
+// keyboard input to the guest yet. Everything after `--` on a kernel command
+// line is handed to init as arguments, so this runs a shell script in the
+// guest without typing anything.
+#[test]
+fn busybox_initramfs_runs_commands() {
+    let kernel = kernel_path();
+    let initramfs = busybox_initramfs_path();
+    if !kvm_accessible() || !kernel.exists() || !initramfs.exists() {
+        eprintln!(
+            "skipping boot_e2e: needs /dev/kvm access, a kernel at {}, and an initramfs at {}",
+            kernel.display(),
+            initramfs.display()
+        );
+        return;
+    }
+
+    // /init would start an interactive shell, so run the same mounts here.
+    let script = "mount -t proc proc /proc && mount -t sysfs sysfs /sys \
+                  && mount -t devtmpfs devtmpfs /dev \
+                  && echo kernel=$(uname -r) && cat /proc/cmdline \
+                  && ls -d /sys/class /dev/ttyS0 /init && echo guest-ok; reboot -f";
+    let cmdline = format!("console=ttyS0 reboot=k pci=off rdinit=/bin/sh -- -c \"{script}\"");
+
+    let output = Command::new("timeout")
+        .arg(GUEST_TIMEOUT_SECS)
+        .arg(env!("CARGO_BIN_EXE_naos-linux"))
+        .args(["--kernel", kernel.to_str().unwrap()])
+        .args(["--initramfs", initramfs.to_str().unwrap()])
+        .args(["--cmdline", &cmdline])
+        .output()
+        .expect("failed to spawn naos-linux");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    // The shell ran and every command before `echo guest-ok` succeeded: all
+    // three filesystems mounted, and the paths that prove it exist.
+    for expected in ["kernel=6.", "/sys/class", "/dev/ttyS0", "guest-ok"] {
+        assert!(
+            stdout.lines().any(|line| line.contains(expected)),
+            "missing {expected:?} in guest output\n--- stdout ---\n{stdout}"
+        );
+    }
+    // `reboot -f` is how a guest stops naos.
     assert!(
         output.status.success(),
         "expected a clean exit, got {:?}\n--- stdout ---\n{stdout}",

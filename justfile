@@ -107,6 +107,11 @@ coverage-html:
 kernel-linux:
     ./scripts/build-test-kernel-x86_64.sh
 
+# Build the busybox guest image, testdata/initramfs.cpio.gz
+[group('kernel')]
+initramfs:
+    ./scripts/build-initramfs.sh
+
 # Build the aarch64 Image for naos-macos tests (placeholder until stage 2)
 [group('kernel')]
 kernel-macos:
