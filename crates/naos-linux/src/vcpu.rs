@@ -4,26 +4,108 @@
 //
 // `run` runs the vCPU in a loop, dispatching vmexits to the appropriate
 // handler. It ends when the guest halts or when we encounter an unexpected
-// exit reason. `spawn` puts that loop on its own thread, and `join` collects
-// its result.
+// exit reason, or when the host asks it to stop. `spawn` puts that loop on its
+// own thread.
 //
 // KVM_RUN blocks, so the loop has a thread to itself. Serial output is still
 // handled inline on that thread: it is a synchronous write to stdout. Anything
-// that has to wait for host I/O belongs on the event-loop thread, which is the
-// next phase of IMPL-0001.
+// that has to wait for host I/O belongs on the event-loop thread.
+//
+// Stopping a running vCPU from the host
+// -------------------------------------
+// The guest may sit inside KVM_RUN indefinitely, so the host needs a way to
+// pull it out. `stop` does it in two steps, in this order:
+//
+//   1. Set the shared stop flag.
+//   2. Send KICK_SIGNAL to the vCPU thread.
+//
+// The signal handler runs on the vCPU thread and sets `immediate_exit` in that
+// vCPU's `kvm_run` page, which makes KVM_RUN return EINTR: at once if the
+// guest is running, or on entry if the signal arrived first. The loop checks
+// the stop flag before every KVM_RUN, so wherever the signal lands, the loop
+// sees the flag before it can block again. One signal is always enough.
+//
+// The handler finds the page through a thread-local pointer, because no other
+// thread can reach the `VcpuFd`. See DESIGN-0001 section 5.
 
+use std::cell::Cell;
 use std::io::Stdout;
+use std::ptr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::{self, JoinHandle};
 
 use anyhow::{Context, Result, bail};
+use kvm_bindings::kvm_run;
 use kvm_ioctls::VcpuFd;
+use libc::{c_int, c_void, siginfo_t};
 use vm_memory::GuestMemoryMmap;
 use vm_superio::serial::{NoEvents, Serial};
+use vmm_sys_util::signal::{Killable, register_signal_handler};
 
 use crate::event_loop::ExitNotifier;
 use crate::serial;
 use crate::serial::EventFdTrigger;
+
+/// The signal that pulls a vCPU thread out of `KVM_RUN`.
+const KICK_SIGNAL: c_int = libc::SIGUSR1;
+
+thread_local! {
+    /// This thread's `kvm_run` page while it runs a vCPU, null otherwise.
+    ///
+    /// Const-initialized and without a destructor, so reading it is a plain
+    /// thread-local load. That is what makes it usable from a signal handler.
+    static KVM_RUN: Cell<*mut kvm_run> = const { Cell::new(ptr::null_mut()) };
+}
+
+/// Handler for `KICK_SIGNAL`: make this thread's next `KVM_RUN` return.
+///
+/// Does nothing on a thread that is not running a vCPU.
+extern "C" fn handle_kick(_num: c_int, _info: *mut siginfo_t, _unused: *mut c_void) {
+    let run = KVM_RUN.get();
+    if !run.is_null() {
+        // SAFETY: A non-null pointer was stored by `KickTarget::register` on
+        // this same thread and points into the `kvm_run` page of a `VcpuFd`
+        // that is still alive: `KickTarget` resets the pointer to null before
+        // that `VcpuFd` can drop. The write goes through a raw pointer to one
+        // byte-sized field and creates no reference. KVM documents
+        // `immediate_exit` as a field for signal handlers to set, and reads
+        // it on every entry to `KVM_RUN`.
+        unsafe { (&raw mut (*run).immediate_exit).write_volatile(1) };
+    }
+}
+
+/// Marks the current thread as the one running `vcpu`, until dropped.
+///
+/// While this exists, `KICK_SIGNAL` delivered to this thread interrupts the
+/// vCPU. It must be dropped before the `VcpuFd` is.
+struct KickTarget;
+
+impl KickTarget {
+    fn register(vcpu: &mut VcpuFd) -> Self {
+        KVM_RUN.set(ptr::from_mut(vcpu.get_kvm_run()));
+        Self
+    }
+}
+
+impl Drop for KickTarget {
+    fn drop(&mut self) {
+        KVM_RUN.set(ptr::null_mut());
+    }
+}
+
+/// Ask the vCPU thread to stop, whatever the guest is doing.
+///
+/// Safe to call more than once, and on a thread that has already ended. Must
+/// not be called after the thread has been joined, which the borrow of
+/// `handle` enforces.
+pub fn stop(handle: &JoinHandle<Result<()>>, stop_flag: &AtomicBool) {
+    // The flag first: the vCPU loop relies on seeing it once the signal has
+    // interrupted it.
+    stop_flag.store(true, Ordering::Release);
+    // This fails only if the thread is already gone, which is the goal.
+    let _ = handle.kill(KICK_SIGNAL);
+}
 
 /// Start the vCPU on its own thread.
 ///
@@ -32,43 +114,67 @@ use crate::serial::EventFdTrigger;
 /// long as the guest can run. The caller must keep the `VmFd` alive until it
 /// has joined the thread.
 ///
-/// `exit` is dropped when the thread ends, which stops the event loop.
+/// `exit` is dropped when the thread ends, which stops the event loop. Setting
+/// `stop_flag` through [`stop`] ends the thread from the host side.
 pub fn spawn(
     vcpu: VcpuFd,
     serial_dev: Serial<EventFdTrigger, NoEvents, Stdout>,
     guest_mem: Arc<GuestMemoryMmap>,
     exit: ExitNotifier,
+    stop_flag: Arc<AtomicBool>,
 ) -> Result<JoinHandle<Result<()>>> {
+    // Install the handler before the thread exists. `KICK_SIGNAL` would
+    // otherwise keep its default action, which is to kill the process.
+    // Installing it again for another vCPU is harmless.
+    register_signal_handler(KICK_SIGNAL, handle_kick)
+        .context("Failed to install the vCPU kick signal handler")?;
+
     thread::Builder::new()
         .name("vcpu0".to_owned())
         .spawn(move || {
-            // Locals drop in reverse order: the vCPU closes, the memory
-            // reference is released, and then the event loop is told. That
-            // holds on a panic too.
+            // Locals drop in reverse order: the kick target is cleared, the
+            // vCPU closes, the memory reference is released, and then the
+            // event loop is told. That holds on a panic too.
             let _exit = exit;
             let _guest_mem = guest_mem;
             let mut serial_dev = serial_dev;
             let mut vcpu = vcpu;
-            run(&mut vcpu, &mut serial_dev)
+            let _kick_target = KickTarget::register(&mut vcpu);
+            run(&mut vcpu, &mut serial_dev, &stop_flag)
         })
         .context("Failed to spawn the vCPU thread")
 }
 
-/// Run the vCPU until the guest halts or an unhandled exit occurs.
+/// Run the vCPU until the guest halts, the host asks it to stop, or an
+/// unhandled exit occurs.
 ///
-/// This function does not return until the VM is done. On success (guest
-/// executed HLT), it returns Ok(()). On unexpected exits, it returns an
-/// error describing the exit reason.
+/// This function does not return until the VM is done. It returns `Ok(())`
+/// when the guest halted or reset, and when `stop_flag` was set. On unexpected
+/// exits, it returns an error describing the exit reason.
 pub fn run(
     vcpu: &mut VcpuFd,
     serial_dev: &mut Serial<EventFdTrigger, NoEvents, Stdout>,
+    stop_flag: &AtomicBool,
 ) -> Result<()> {
-    loop {
+    // Check before every KVM_RUN, never after: see the header of this file.
+    while !stop_flag.load(Ordering::Acquire) {
         // KVM_RUN: enter the guest. This blocks until a vmexit occurs.
         // The guest could run for microseconds or milliseconds depending
         // on what it's doing. During kernel boot, exits are frequent
         // because the kernel writes many characters to the serial port.
-        match vcpu.run().context("KVM_RUN failed")? {
+        let exit = match vcpu.run() {
+            Ok(exit) => exit,
+            // A signal interrupted KVM_RUN. The kick handler leaves
+            // `immediate_exit` set, and KVM_RUN would keep returning at once
+            // until it is cleared. Clear it and let the loop condition decide:
+            // a kick sets the stop flag first, any other signal does not.
+            Err(e) if e.errno() == libc::EINTR => {
+                vcpu.set_kvm_immediate_exit(0);
+                continue;
+            }
+            Err(e) => return Err(e).context("KVM_RUN failed"),
+        };
+        match exit {
             // --- I/O port exits ---
             // The guest executed `out <port>, <data>` (write to I/O port).
             kvm_ioctls::VcpuExit::IoOut(port, data) => {
@@ -149,15 +255,22 @@ fn is_reset_request(port: u16, data: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use kvm_ioctls::{VcpuFd, VmFd};
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread::{self, JoinHandle};
+    use std::time::Duration;
+
+    use anyhow::{Result, bail};
+    use kvm_ioctls::{VcpuFd, VmFd};
     use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
+    use vmm_sys_util::signal::{Killable, register_signal_handler};
 
     use super::{
-        KBD_CMD_PORT, KBD_RESET_CMD, PCI_RESET_BIT, PCI_RESET_PORT, is_reset_request, run, spawn,
+        KBD_CMD_PORT, KBD_RESET_CMD, KICK_SIGNAL, KVM_RUN, KickTarget, PCI_RESET_BIT,
+        PCI_RESET_PORT, handle_kick, is_reset_request, run, spawn, stop,
     };
     use crate::event_loop::{ExitNotifier, exit_event};
-    use crate::vmm::join_thread;
+    use crate::vmm::{join_thread, supervise};
 
     /// The full-reset bit (cold vs warm) accompanies the system-reset bit on the
     /// PCI reset register; it must not, on its own, count as a reset request.
@@ -241,13 +354,38 @@ mod tests {
     /// `run` does not handle.
     const READ_UNBACKED: [u8; 9] = [0xA0, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00];
 
+    /// `jmp $`: the guest spins forever without ever exiting to userspace.
+    const SPIN: [u8; 2] = [0xEB, 0xFE];
+
+    /// Long enough for the vCPU thread to be inside `KVM_RUN`.
+    const SETTLE: Duration = Duration::from_millis(20);
+
+    /// Start `code` on a vCPU thread. The `VmFd` must outlive the thread.
+    fn start(code: &[u8], stop_flag: &Arc<AtomicBool>) -> Option<(VmFd, JoinHandle<Result<()>>)> {
+        let (vm, mem, vcpu) = guest(code)?;
+        let serial = crate::serial::create().unwrap();
+        let notifier = ExitNotifier::new(exit_event().unwrap());
+        let handle = spawn(vcpu, serial, mem, notifier, Arc::clone(stop_flag)).unwrap();
+        Some((vm, handle))
+    }
+
+    /// Deliver `KICK_SIGNAL` to the calling thread. The handler has run by the
+    /// time this returns.
+    fn kick_self() {
+        register_signal_handler(KICK_SIGNAL, handle_kick).unwrap();
+        // SAFETY: `pthread_self` is always a valid thread, and the handler for
+        // this signal was installed on the line above.
+        let ret = unsafe { libc::pthread_kill(libc::pthread_self(), KICK_SIGNAL) };
+        assert_eq!(ret, 0);
+    }
+
     #[test]
     fn run_returns_when_the_guest_halts() {
         let Some((_vm, _mem, mut vcpu)) = guest(&HLT) else {
             return;
         };
         let mut serial = crate::serial::create().unwrap();
-        run(&mut vcpu, &mut serial).unwrap();
+        run(&mut vcpu, &mut serial, &AtomicBool::new(false)).unwrap();
     }
 
     #[test]
@@ -256,7 +394,16 @@ mod tests {
             return;
         };
         let mut serial = crate::serial::create().unwrap();
-        assert!(run(&mut vcpu, &mut serial).is_err());
+        assert!(run(&mut vcpu, &mut serial, &AtomicBool::new(false)).is_err());
+    }
+
+    #[test]
+    fn run_does_not_enter_the_guest_when_already_stopped() {
+        let Some((_vm, _mem, mut vcpu)) = guest(&SPIN) else {
+            return;
+        };
+        let mut serial = crate::serial::create().unwrap();
+        run(&mut vcpu, &mut serial, &AtomicBool::new(true)).unwrap();
     }
 
     #[test]
@@ -270,7 +417,8 @@ mod tests {
         // Nonblocking: this read fails while nothing has been written.
         assert!(exit_evt.read().is_err());
 
-        let handle = spawn(vcpu, serial, Arc::clone(&mem), notifier).unwrap();
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let handle = spawn(vcpu, serial, Arc::clone(&mem), notifier, stop_flag).unwrap();
         join_thread(handle, "vCPU").unwrap();
         // The thread released its reference to guest memory when it ended,
         // and signalled the event loop.
@@ -286,9 +434,138 @@ mod tests {
         let serial = crate::serial::create().unwrap();
         let exit_evt = exit_event().unwrap();
         let notifier = ExitNotifier::new(exit_evt.try_clone().unwrap());
-        let handle = spawn(vcpu, serial, mem, notifier).unwrap();
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let handle = spawn(vcpu, serial, mem, notifier, stop_flag).unwrap();
         let error = join_thread(handle, "vCPU").unwrap_err();
         assert!(error.to_string().contains("Unexpected vCPU exit"));
         assert_eq!(exit_evt.read().unwrap(), 1);
+    }
+
+    #[test]
+    fn stop_ends_a_spinning_guest() {
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let Some((_vm, handle)) = start(&SPIN, &stop_flag) else {
+            return;
+        };
+        thread::sleep(SETTLE);
+        assert!(!handle.is_finished());
+
+        stop(&handle, &stop_flag);
+        stop(&handle, &stop_flag); // A second request is harmless.
+        join_thread(handle, "vCPU").unwrap();
+    }
+
+    #[test]
+    fn stop_works_before_the_vcpu_thread_has_started_running() {
+        // No sleep: the request races with thread start-up, and must win
+        // whichever side gets there first.
+        for _ in 0..50 {
+            let stop_flag = Arc::new(AtomicBool::new(false));
+            let Some((_vm, handle)) = start(&SPIN, &stop_flag) else {
+                return;
+            };
+            stop(&handle, &stop_flag);
+            join_thread(handle, "vCPU").unwrap();
+        }
+    }
+
+    #[test]
+    fn stop_after_the_guest_has_halted_is_harmless() {
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let Some((_vm, handle)) = start(&HLT, &stop_flag) else {
+            return;
+        };
+        while !handle.is_finished() {
+            thread::yield_now();
+        }
+        stop(&handle, &stop_flag);
+        join_thread(handle, "vCPU").unwrap();
+    }
+
+    #[test]
+    fn a_stray_signal_does_not_stop_the_guest_from_running() {
+        // mov ecx, 0x4000_0000; dec ecx; jnz -4; hlt
+        // About a billion iterations with no exit to userspace, then a halt.
+        // The guest can only reach the halt if it keeps running after each
+        // signal, so a loop that stays stuck on EINTR never finishes here.
+        const COUNT_DOWN_THEN_HLT: [u8; 10] =
+            [0xB9, 0x00, 0x00, 0x00, 0x40, 0xFF, 0xC9, 0x75, 0xFC, 0xF4];
+
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let Some((_vm, handle)) = start(&COUNT_DOWN_THEN_HLT, &stop_flag) else {
+            return;
+        };
+        for _ in 0..5 {
+            thread::sleep(SETTLE);
+            handle.kill(KICK_SIGNAL).unwrap();
+        }
+        // No stop request: the guest ends by itself.
+        join_thread(handle, "vCPU").unwrap();
+        assert!(!stop_flag.load(Ordering::Acquire));
+    }
+
+    // The case a no-op handler gets wrong: the signal arrives after the loop
+    // has checked the stop flag but before KVM_RUN starts. Driven on one thread
+    // so the order is exact.
+    #[test]
+    fn a_kick_before_kvm_run_makes_it_return_at_once() {
+        let Some((_vm, _mem, mut vcpu)) = guest(&SPIN) else {
+            return;
+        };
+        let _kick_target = KickTarget::register(&mut vcpu);
+
+        kick_self();
+        assert_eq!(vcpu.get_kvm_run().immediate_exit, 1);
+        // Without the flag this would enter the spinning guest and never return.
+        assert_eq!(vcpu.run().unwrap_err().errno(), libc::EINTR);
+    }
+
+    #[test]
+    fn run_recovers_from_an_interrupted_kvm_run() {
+        let Some((_vm, _mem, mut vcpu)) = guest(&HLT) else {
+            return;
+        };
+        let mut serial = crate::serial::create().unwrap();
+        let _kick_target = KickTarget::register(&mut vcpu);
+
+        // The first KVM_RUN returns EINTR. With the stop flag clear, the loop
+        // must clear `immediate_exit` and run the guest to its HLT.
+        kick_self();
+        run(&mut vcpu, &mut serial, &AtomicBool::new(false)).unwrap();
+        assert_eq!(vcpu.get_kvm_run().immediate_exit, 0);
+    }
+
+    #[test]
+    fn a_kick_on_a_thread_without_a_vcpu_does_nothing() {
+        kick_self();
+        assert!(KVM_RUN.get().is_null());
+    }
+
+    #[test]
+    fn the_kick_target_is_cleared_when_dropped() {
+        let Some((_vm, _mem, mut vcpu)) = guest(&HLT) else {
+            return;
+        };
+        let kick_target = KickTarget::register(&mut vcpu);
+        assert!(!KVM_RUN.get().is_null());
+        drop(kick_target);
+        assert!(KVM_RUN.get().is_null());
+    }
+
+    // The host-initiated path end to end: the event loop fails while the guest
+    // is still running, and the supervisor must stop the guest to report it.
+    #[test]
+    fn supervisor_stops_the_guest_when_the_event_loop_fails() {
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let Some((_vm, vcpu)) = start(&SPIN, &stop_flag) else {
+            return;
+        };
+        let event_loop = thread::spawn(|| {
+            thread::sleep(SETTLE);
+            bail!("epoll broke")
+        });
+
+        let error = supervise(event_loop, Ok(vcpu), &stop_flag).unwrap_err();
+        assert_eq!(error.to_string(), "epoll broke");
     }
 }

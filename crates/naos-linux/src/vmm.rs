@@ -8,6 +8,7 @@
 use std::io::Stdout;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::thread::JoinHandle;
 
 use anyhow::{Context, Result, anyhow};
@@ -165,27 +166,49 @@ impl Vmm {
 
         // Nothing below may return before both threads are joined, or the VM
         // fd would drop while the vCPU is still running.
+        let stop_flag = Arc::new(AtomicBool::new(false));
         let vcpu = vcpu::spawn(
             self.vcpu,
             self.serial,
             Arc::clone(&self.guest_mem),
             notifier,
+            Arc::clone(&stop_flag),
         );
         if vcpu.is_err() {
             // No vCPU thread exists to stop the event loop, so do it here.
             let _ = exit_evt.write(1);
         }
 
-        // Join the event loop first. It ends when the vCPU thread does, because
-        // that thread's `ExitNotifier` writes `exit_evt`. If the loop fails on
-        // its own, the vCPU keeps running until the guest stops: interrupting
-        // it is IMPL-0001 Phase 3.
-        let loop_result = join_thread(event_loop, "event-loop");
-        let vcpu_result = vcpu.and_then(|handle| join_thread(handle, "vCPU"));
-
-        // The guest's result comes first: it is the one a user can act on.
-        vcpu_result.and(loop_result)
+        supervise(event_loop, vcpu, &stop_flag)
     }
+}
+
+/// Wait for both threads, making sure that neither outlives the other.
+///
+/// The event loop is joined first. It ends for one of two reasons:
+///
+/// - The vCPU thread ended, and its `ExitNotifier` wrote `exit_evt`. This is
+///   the normal path: the guest halted, reset, or failed.
+/// - The loop itself stopped, on an error or a panic, while the guest may
+///   still be running.
+///
+/// Either way the vCPU is then told to stop. That does nothing in the first
+/// case and interrupts the guest in the second. Only this function signals
+/// the vCPU thread, and only before joining it: a thread's id is not valid
+/// after the join.
+pub fn supervise(
+    event_loop: JoinHandle<Result<()>>,
+    vcpu: Result<JoinHandle<Result<()>>>,
+    stop_flag: &AtomicBool,
+) -> Result<()> {
+    let loop_result = join_thread(event_loop, "event-loop");
+    let vcpu_result = vcpu.and_then(|handle| {
+        vcpu::stop(&handle, stop_flag);
+        join_thread(handle, "vCPU")
+    });
+
+    // The guest's result comes first: it is the one a user can act on.
+    vcpu_result.and(loop_result)
 }
 
 /// Wait for a thread and return its result.

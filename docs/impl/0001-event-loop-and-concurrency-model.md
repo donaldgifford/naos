@@ -220,32 +220,35 @@ shutdown, and reset all land on a clean exit 0.
 
 #### Tasks
 
-- [ ] Add an `Arc<AtomicBool>` stop flag shared by the vCPU thread and the event
-  loop; make `exit_evt` writes and the flag idempotent.
-- [ ] Add a thread-local `Cell<*mut kvm_run>`, const-initialized to null. The vCPU
+- [x] Add an `Arc<AtomicBool>` stop flag shared by the vCPU thread and the
+  supervisor; make `exit_evt` writes and the flag idempotent. The event loop
+  does not need the flag: it reports to the supervisor by returning.
+- [x] Add a thread-local `Cell<*mut kvm_run>`, const-initialized to null. The vCPU
   thread sets it from `VcpuFd::get_kvm_run` before its first stop-flag check; a
   drop guard clears it before the `VcpuFd` drops.
-- [ ] Install a `SIGUSR1` handler once at startup. It does one thing: if the
-  thread-local is non-null, a volatile write of `immediate_exit = 1` through it.
-- [ ] Make the vCPU loop check the stop flag before every `KVM_RUN`. On `EINTR`,
+- [x] Install a `SIGUSR1` handler. It does one thing: if the thread-local is
+  non-null, a volatile write of `immediate_exit = 1` through it. `vcpu::spawn`
+  installs it before creating the thread, not `main`, so that no caller can
+  send the signal while it still has its default action of killing the process.
+- [x] Make the vCPU loop check the stop flag before every `KVM_RUN`. On `EINTR`,
   call `set_kvm_immediate_exit(0)` and go back to that check. Today `EINTR` is a
   fatal "KVM_RUN failed" error.
-- [ ] Implement host-initiated stop on the supervisor: join the event-loop thread,
+- [x] Implement host-initiated stop on the supervisor: join the event-loop thread,
   set the stop flag, send `SIGUSR1` through the vCPU thread's `JoinHandle`, then
   join it. Set the flag before sending the signal, and never signal after the join.
-- [ ] On any vCPU break (Hlt, Shutdown, `is_reset_request`, or a fatal exit)
+- [x] On any vCPU break (Hlt, Shutdown, `is_reset_request`, or a fatal exit)
   write `exit_evt`, from a drop guard so that a panic writes it too. The
   supervisor joins the event-loop thread first, so a missed write would hang it.
   (The drop guard landed in Phase 2. What remains here is the other direction:
   an event loop that fails on its own must stop the vCPU.)
-- [ ] Preserve behavior: Hlt / Shutdown / reset yield exit 0; an unexpected exit
+- [x] Preserve behavior: Hlt / Shutdown / reset yield exit 0; an unexpected exit
   or failed ioctl yields a non-zero exit with the `anyhow` chain intact.
-- [ ] Ensure the join happens exactly once on the supervisor and teardown guards
-  run on normal, error, and panic-unwind paths.
-- [ ] Write KVM-gated tests: a guest that `hlt`s takes the guest-initiated path
+- [x] Ensure the join happens exactly once on the supervisor. There are no
+  teardown guards to run yet: the first one is the terminal guard in IMPL-0002.
+- [x] Write KVM-gated tests: a guest that `hlt`s takes the guest-initiated path
   and `run` yields `Ok`; a guest that spins is stopped by the host-initiated path
   (stop flag + `SIGUSR1`); double-signalling `exit_evt` is harmless.
-- [ ] Write KVM-gated tests for the wakeup edge cases: a signal sent after the
+- [x] Write KVM-gated tests for the wakeup edge cases: a signal sent after the
   stop-flag check but before `KVM_RUN` still stops a spinning guest, and a signal
   without the stop flag leaves the guest running.
 
@@ -388,7 +391,7 @@ DESIGN-0001 §5.
 | crates/naos-linux/src/event_loop.rs | Create | `EventManager` wiring, the `MutEventSubscriber` wrapper and exit subscriber, `register_irqfd` / `register_ioevent` helpers, the `VirtioDevice` trait plus `Arc<Mutex<_>>` / `Arc<AtomicU32>` `InterruptStatus` shared-state types, and the subscriber-registration entry point. |
 | crates/naos-linux/src/vmm.rs | Modify | `_guest_mem` becomes `Arc<GuestMemoryMmap>`; `run` spawns and joins the vCPU and event-loop threads, owns `exit_evt`, the `Arc<AtomicBool>` stop flag, and RAII teardown guards, and records irqfd / ioeventfd registrations. |
 | crates/naos-linux/src/vcpu.rs | Modify | The loop runs on the vCPU thread, gains the stop-flag check before `KVM_RUN`, `EINTR` handling, the `SIGUSR1` handler with its thread-local `kvm_run` pointer, and the `exit_evt` signal on break; signature takes the shared handles; keeps the reset / Hlt / Shutdown semantics and the defensive `bail!`. |
-| crates/naos-linux/src/main.rs | Modify | Install the `SIGUSR1` handler before spawning; add `mod event_loop`; keep the `Vmm::new` then `Vmm::run` supervisor flow. |
+| crates/naos-linux/src/main.rs | Modify | Add `mod event_loop`; keep the `Vmm::new` then `Vmm::run` supervisor flow. |
 | crates/naos-linux/src/serial.rs | Modify | Keep the UART output-only; make it shareable (`Arc<Mutex<Serial>>`) only if Open Question 3 resolves to a subscriber this milestone. |
 | crates/naos-linux/tests/boot_e2e.rs | Modify | Unchanged in intent; runs as the behavior-preserving regression gate for the threaded loop. |
 

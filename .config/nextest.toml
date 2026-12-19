@@ -1,0 +1,4 @@
+# A broken shutdown path shows up as a test that never returns. Kill such a
+# test instead of letting the run hang until the CI job times out.
+[profile.default]
+slow-timeout = { period = "20s", terminate-after = 3 }
