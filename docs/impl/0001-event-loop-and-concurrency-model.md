@@ -188,17 +188,20 @@ serial stays inline on the vCPU thread (output-only).
 
 #### Tasks
 
-- [ ] Add `event-manager` to `crates/naos-linux/Cargo.toml`.
-- [ ] Create a new module (`event_loop`) holding the `EventManager` setup and the
+- [x] Add `event-manager` to `crates/naos-linux/Cargo.toml`.
+- [x] Create a new module (`event_loop`) holding the `EventManager` setup and the
   `MutEventSubscriber` wrapper the loop dispatches.
-- [ ] Define an exit subscriber implementing `MutEventSubscriber` whose `init`
+- [x] Define an exit subscriber implementing `MutEventSubscriber` whose `init`
   registers `exit_evt` with `EventOps` and whose `process` flips the loop's stop
   flag so the event-loop thread returns from its `EventManager::run` drive loop.
-- [ ] Spawn the event-loop thread from the supervisor; add the exit subscriber
+- [x] Spawn the event-loop thread from the supervisor; add the exit subscriber
   via `EventManager::add_subscriber`.
-- [ ] Wire the vCPU thread's loop break to write `exit_evt` so the event-loop
-  thread wakes and exits; have the supervisor join both threads.
-- [ ] Write non-KVM unit tests for the loop core: a subscriber registered on an
+- [x] Wire the vCPU thread's loop break to write `exit_evt` so the event-loop
+  thread wakes and exits; have the supervisor join both threads. The write
+  comes from a drop guard (`ExitNotifier`), so it also covers an error or a panic
+  on the vCPU thread. This was planned for Phase 3 and brought forward, because
+  without it a vCPU panic would leave the supervisor waiting forever.
+- [x] Write non-KVM unit tests for the loop core: a subscriber registered on an
   `EventFd` has its `process` invoked when the fd is signalled, and signalling
   `exit_evt` makes the event-loop thread return.
 
@@ -233,6 +236,8 @@ shutdown, and reset all land on a clean exit 0.
 - [ ] On any vCPU break (Hlt, Shutdown, `is_reset_request`, or a fatal exit)
   write `exit_evt`, from a drop guard so that a panic writes it too. The
   supervisor joins the event-loop thread first, so a missed write would hang it.
+  (The drop guard landed in Phase 2. What remains here is the other direction:
+  an event loop that fails on its own must stop the vCPU.)
 - [ ] Preserve behavior: Hlt / Shutdown / reset yield exit 0; an unexpected exit
   or failed ioctl yields a non-zero exit with the `anyhow` chain intact.
 - [ ] Ensure the join happens exactly once on the supervisor and teardown guards
@@ -325,7 +330,7 @@ are honored above; these are narrower.
   device is shared with the vCPU thread.
 - **other** — *(write-in)*
 
-**Decision:** a — parameterize `EventManager` over `Arc<Mutex<dyn MutEventSubscriber + Send>>` and pin `event-manager` to the `~0.4` line; confirm the `remote_endpoint` need alongside the wakeup path in OQ2.
+**Decision:** a — parameterize `EventManager` over `Arc<Mutex<dyn MutEventSubscriber + Send>>` and pin `event-manager` to the `~0.4` line. The `remote_endpoint` feature is not needed: the revised wakeup in OQ2 goes through the supervisor and a signal, not through the event loop.
 
 ### 2. SIGUSR1 handler placement and vCPU thread wakeup
 

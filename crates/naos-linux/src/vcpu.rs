@@ -16,11 +16,12 @@ use std::io::Stdout;
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use kvm_ioctls::VcpuFd;
 use vm_memory::GuestMemoryMmap;
 use vm_superio::serial::{NoEvents, Serial};
 
+use crate::event_loop::ExitNotifier;
 use crate::serial;
 use crate::serial::EventFdTrigger;
 
@@ -30,38 +31,27 @@ use crate::serial::EventFdTrigger;
 /// holds a reference to the guest memory, so the memory stays mapped for as
 /// long as the guest can run. The caller must keep the `VmFd` alive until it
 /// has joined the thread.
+///
+/// `exit` is dropped when the thread ends, which stops the event loop.
 pub fn spawn(
     vcpu: VcpuFd,
     serial_dev: Serial<EventFdTrigger, NoEvents, Stdout>,
     guest_mem: Arc<GuestMemoryMmap>,
+    exit: ExitNotifier,
 ) -> Result<JoinHandle<Result<()>>> {
     thread::Builder::new()
         .name("vcpu0".to_owned())
         .spawn(move || {
-            // Locals drop in reverse order: the vCPU closes before the memory
-            // reference is released.
+            // Locals drop in reverse order: the vCPU closes, the memory
+            // reference is released, and then the event loop is told. That
+            // holds on a panic too.
+            let _exit = exit;
             let _guest_mem = guest_mem;
             let mut serial_dev = serial_dev;
             let mut vcpu = vcpu;
             run(&mut vcpu, &mut serial_dev)
         })
         .context("Failed to spawn the vCPU thread")
-}
-
-/// Wait for the vCPU thread and return its result.
-///
-/// A panic on that thread becomes an error here, so the caller can still clean
-/// up and exit non-zero.
-pub fn join(handle: JoinHandle<Result<()>>) -> Result<()> {
-    handle.join().unwrap_or_else(|payload| {
-        // `panic!` carries a &str or a String, depending on its arguments.
-        let message = payload
-            .downcast_ref::<&str>()
-            .copied()
-            .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
-            .unwrap_or("unknown panic");
-        Err(anyhow!("vCPU thread panicked: {message}"))
-    })
 }
 
 /// Run the vCPU until the guest halts or an unhandled exit occurs.
@@ -159,16 +149,15 @@ fn is_reset_request(port: u16, data: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-    use std::thread;
-
     use kvm_ioctls::{VcpuFd, VmFd};
+    use std::sync::Arc;
     use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
 
     use super::{
-        KBD_CMD_PORT, KBD_RESET_CMD, PCI_RESET_BIT, PCI_RESET_PORT, is_reset_request, join, run,
-        spawn,
+        KBD_CMD_PORT, KBD_RESET_CMD, PCI_RESET_BIT, PCI_RESET_PORT, is_reset_request, run, spawn,
     };
+    use crate::event_loop::{ExitNotifier, exit_event};
+    use crate::vmm::join_thread;
 
     /// The full-reset bit (cold vs warm) accompanies the system-reset bit on the
     /// PCI reset register; it must not, on its own, count as a reset request.
@@ -276,10 +265,17 @@ mod tests {
             return;
         };
         let serial = crate::serial::create().unwrap();
-        let handle = spawn(vcpu, serial, Arc::clone(&mem)).unwrap();
-        join(handle).unwrap();
-        // The thread released its reference to guest memory when it ended.
+        let exit_evt = exit_event().unwrap();
+        let notifier = ExitNotifier::new(exit_evt.try_clone().unwrap());
+        // Nonblocking: this read fails while nothing has been written.
+        assert!(exit_evt.read().is_err());
+
+        let handle = spawn(vcpu, serial, Arc::clone(&mem), notifier).unwrap();
+        join_thread(handle, "vCPU").unwrap();
+        // The thread released its reference to guest memory when it ended,
+        // and signalled the event loop.
         assert_eq!(Arc::strong_count(&mem), 1);
+        assert_eq!(exit_evt.read().unwrap(), 1);
     }
 
     #[test]
@@ -288,21 +284,11 @@ mod tests {
             return;
         };
         let serial = crate::serial::create().unwrap();
-        let error = join(spawn(vcpu, serial, mem).unwrap()).unwrap_err();
+        let exit_evt = exit_event().unwrap();
+        let notifier = ExitNotifier::new(exit_evt.try_clone().unwrap());
+        let handle = spawn(vcpu, serial, mem, notifier).unwrap();
+        let error = join_thread(handle, "vCPU").unwrap_err();
         assert!(error.to_string().contains("Unexpected vCPU exit"));
-    }
-
-    #[test]
-    fn vcpu_thread_panic_becomes_an_error() {
-        for (handle, expected) in [
-            (thread::spawn(|| panic!("plain")), "plain"),
-            (thread::spawn(|| panic!("code {}", 7)), "code 7"),
-        ] {
-            let error = join(handle).unwrap_err();
-            assert_eq!(
-                error.to_string(),
-                format!("vCPU thread panicked: {expected}")
-            );
-        }
+        assert_eq!(exit_evt.read().unwrap(), 1);
     }
 }

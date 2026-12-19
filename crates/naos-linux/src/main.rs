@@ -10,6 +10,7 @@ use anyhow::Result;
 use clap::Parser;
 
 mod boot;
+mod event_loop;
 mod kernel;
 mod memory;
 mod serial;

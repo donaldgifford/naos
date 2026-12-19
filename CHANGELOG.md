@@ -9,6 +9,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 ### Features
 
 - Naos-linux mvp
+- *(naos-linux)* Add the event-loop thread
 
 ### Bug Fixes
 
