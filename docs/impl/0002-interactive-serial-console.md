@@ -268,30 +268,44 @@ hand control to. Independent of IMPL 0001.
 
 #### Tasks
 
-- [ ] Add `scripts/build-initramfs.sh` (mirroring
+- [x] Add `scripts/build-initramfs.sh` (mirroring
   `scripts/build-test-kernel-x86_64.sh`) that builds a static busybox from
   source, installs its applet symlinks, and packs a cpio image into
-  `testdata/initramfs.cpio.gz`.
-- [ ] Include a minimal `/init` shell script that mounts `proc` and `sysfs` and
-  execs `sh` on the console, plus a baked `/dev/console` node as a devtmpfs
-  fallback.
-- [ ] Extend the kernel options in `scripts/build-test-kernel-x86_64.sh` with
-  `CONFIG_DEVTMPFS`, `CONFIG_DEVTMPFS_MOUNT`, `CONFIG_PROC_FS`, and
-  `CONFIG_SYSFS`. `CONFIG_BLK_DEV_INITRD` and `CONFIG_RD_GZIP` were added with
-  Phase 3. A shell script as `/init` also needs `CONFIG_BINFMT_SCRIPT`.
-- [ ] Add a `just initramfs` recipe (and document it in `DEVELOPMENT.md`
+  `testdata/initramfs.cpio.gz`. busybox is pinned to 1.38.0 with a SHA-256 and
+  configured from `allnoconfig` plus a short list, the way the kernel starts
+  from `tinyconfig`. The image is about 120 KB.
+- [x] Include a minimal `/init` shell script that mounts `proc`, `sysfs` and
+  `devtmpfs` and starts `sh` on the console. No `/dev/console` node is baked
+  in: creating one needs root, and the kernel's built-in root already has it.
+  `/init` runs `reboot -f` when the shell exits, since PID 1 must not exit.
+- [x] Extend the kernel options in `scripts/build-test-kernel-x86_64.sh` with
+  `CONFIG_DEVTMPFS`, `CONFIG_PROC_FS`, `CONFIG_SYSFS`, and
+  `CONFIG_BINFMT_SCRIPT` (for the `#!/bin/sh` in `/init`).
+  `CONFIG_BLK_DEV_INITRD` and `CONFIG_RD_GZIP` were added with Phase 3.
+  `CONFIG_DEVTMPFS_MOUNT` is left out: it only mounts `/dev` on a real root
+  device, not in an initramfs, so `/init` mounts it.
+- [x] Add a `just initramfs` recipe (and document it in `DEVELOPMENT.md`
   alongside the kernel-build instructions), keeping `testdata/initramfs.cpio.gz`
   a generated, not committed, artifact.
-- [ ] Verify the artifact boots by hand: `just run --initramfs
-  testdata/initramfs.cpio.gz` reaches a shell prompt where `ls` and `uname -a`
-  produce plausible output and `poweroff` exits 0.
+- [x] Verify the artifact boots: `just run --initramfs
+  testdata/initramfs.cpio.gz` reaches a shell prompt. Without input (Phases 1
+  and 2) nothing can be typed, so commands were run by passing a script to the
+  shell on the kernel command line. The same method is now an automated test,
+  `busybox_initramfs_runs_commands`, and CI builds the image for it.
+- [ ] `poweroff` exits 0. **It does not.** With no ACPI or other power-off
+  method, the kernel turns `poweroff` into a halt: the vCPU sits in `HLT`
+  inside KVM and naos keeps waiting. `halt` and a kernel panic without
+  `panic=1` end the same way. `reboot -f` works and exits 0. Fixing this needs
+  either a power-off device for the guest or a way for naos to notice a halted
+  guest, and is not planned here: once Phase 2 lands, `Ctrl-a x` is the way out.
 
 #### Success Criteria
 
 - `just initramfs` produces `testdata/initramfs.cpio.gz` from source.
 - The rebuilt kernel unpacks the initramfs and runs `/init`, giving a shell on
   `ttyS0`.
-- `poweroff` in that shell drives the reset path to a clean exit 0.
+- ~~`poweroff` in that shell drives the reset path to a clean exit 0.~~
+  `reboot -f` does; see the last task.
 
 ### Phase 5: Tests for input and interactive boot
 

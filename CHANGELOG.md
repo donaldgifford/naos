@@ -12,6 +12,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - *(naos-linux)* Add the event-loop thread
 - *(naos-linux)* Stop a running vCPU from the host
 - *(naos-linux)* Boot an initramfs
+- Build a busybox guest image
 
 ### Bug Fixes
 
