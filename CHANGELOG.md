@@ -10,6 +10,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 
 - Naos-linux mvp
 - *(naos-linux)* Add the event-loop thread
+- *(naos-linux)* Stop a running vCPU from the host
 
 ### Bug Fixes
 
