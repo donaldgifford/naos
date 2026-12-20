@@ -61,6 +61,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Build the IMPL-0004 disk image from the busybox tree
 - Start IMPL-0003
 - Record IMPL-0003 Phase 5 and the interrupt-line limit
+- Mark IMPL-0003 completed
 
 ### Testing
 
