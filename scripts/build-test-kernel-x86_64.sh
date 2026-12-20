@@ -36,6 +36,9 @@ readonly KERNEL_OPTIONS=(
   PROC_FS
   SYSFS
   DEVTMPFS
+  HYPERVISOR_GUEST
+  PARAVIRT
+  KVM_GUEST
 )
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

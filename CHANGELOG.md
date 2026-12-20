@@ -22,6 +22,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Hand the kernel a two-entry e820 map
 - Treat a guest reset request as a clean exit
 - *(naos-linux)* Report the vCPU's own APIC ID in CPUID
+- Give the test kernel the KVM clock
 
 ### Refactor
 
