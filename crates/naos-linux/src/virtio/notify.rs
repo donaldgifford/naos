@@ -83,7 +83,13 @@ impl MutEventSubscriber for QueueNotifier {
         // may have merged into one, which is fine: the device serves every
         // request that is waiting.
         let _ = kick.read();
-        transport::lock(&self.transport).process_queue(index);
+        let more = transport::lock(&self.transport).process_queue(index);
+        if more {
+            // The device stopped with requests still waiting. Kick the queue
+            // ourselves, so that the loop comes back to it after serving
+            // whatever else is ready.
+            let _ = kick.write(1);
+        }
     }
 
     fn init(&mut self, ops: &mut EventOps) {
@@ -124,7 +130,10 @@ pub mod tests {
 
     /// A running device: a mock behind a transport, walked to `DRIVER_OK`.
     fn running_device() -> (Arc<Mutex<MmioTransport>>, Arc<Mutex<Log>>) {
-        let device = MockDevice::new(2, 0);
+        running(MockDevice::new(2, 0))
+    }
+
+    fn running(device: MockDevice) -> (Arc<Mutex<MmioTransport>>, Arc<Mutex<Log>>) {
         let log = Arc::clone(&device.log);
         let mut transport = MmioTransport::new(Box::new(device), memory()).unwrap();
         // ACKNOWLEDGE, DRIVER, accept VERSION_1 (bit 0 of the high word),
@@ -195,6 +204,24 @@ pub mod tests {
         for kick in &handles {
             assert!(kick.read().is_err());
         }
+    }
+
+    #[test]
+    fn a_device_with_requests_left_is_called_again_without_a_new_kick() {
+        let mut device = MockDevice::new(2, 0);
+        device.more = 2;
+        let (transport, log) = running(device);
+        let kicks = vec![EventFd::new(libc::EFD_NONBLOCK).unwrap()];
+        let handle = kicks[0].try_clone().unwrap();
+        let notifier = QueueNotifier { transport, kicks };
+
+        with_event_loop(notifier, || {
+            // One kick: the device says "more" twice, then that it is done.
+            handle.write(1).unwrap();
+            wait_for_processed(&log, &[0, 0, 0]);
+        });
+        assert_eq!(log.lock().unwrap().processed, [0, 0, 0]);
+        assert!(handle.read().is_err());
     }
 
     /// A VM with an interrupt controller, whose guest starts at `code`.

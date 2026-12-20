@@ -347,6 +347,78 @@ fn a_guest_binds_the_virtio_disk_and_reads_its_size() {
     );
 }
 
+// Data through the disk in both directions. The host puts a line of text at
+// the start of the image and the guest reads it from /dev/vda. The guest then
+// writes its own line, and the host finds it in the image file afterwards.
+#[test]
+fn a_guest_reads_and_writes_the_virtio_disk() {
+    const IMAGE_LEN: usize = 8 * 1024 * 1024;
+
+    let kernel = kernel_path();
+    let initramfs = busybox_initramfs_path();
+    if !kvm_accessible() || !kernel.exists() || !initramfs.exists() {
+        eprintln!(
+            "skipping boot_e2e: needs /dev/kvm access, a kernel at {}, and an initramfs at {}",
+            kernel.display(),
+            initramfs.display()
+        );
+        return;
+    }
+
+    let image = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("reads-and-writes-the-disk.img");
+    let mut contents = vec![0_u8; IMAGE_LEN];
+    contents[..10].copy_from_slice(b"from-host\n");
+    // Something far from the start, which the guest must leave alone.
+    contents[IMAGE_LEN - 512..].fill(0x5A);
+    std::fs::write(&image, &contents).expect("failed to write the disk image");
+
+    // `read` and `echo` are the shell's own, so this needs nothing from the
+    // image but the shell. Closing the disk after the write makes the kernel
+    // send what it has cached.
+    let script = "mount -t devtmpfs devtmpfs /dev && read line < /dev/vda \
+                  && echo got=$line && echo from-guest > /dev/vda && echo guest-ok; reboot -f";
+    let cmdline = format!("console=ttyS0 reboot=k pci=off rdinit=/bin/sh -- -c \"{script}\"");
+
+    let output = Command::new("timeout")
+        .arg(GUEST_TIMEOUT_SECS)
+        .arg(env!("CARGO_BIN_EXE_naos-linux"))
+        .args(["--kernel", kernel.to_str().unwrap()])
+        .args(["--initramfs", initramfs.to_str().unwrap()])
+        .args(["--cmdline", &cmdline])
+        .args(["--drive", image.to_str().unwrap()])
+        .output()
+        .expect("failed to spawn naos-linux");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for expected in ["got=from-host", "guest-ok"] {
+        assert!(
+            stdout.lines().any(|line| line.contains(expected)),
+            "missing {expected:?} in guest output\n--- stdout ---\n{stdout}"
+        );
+    }
+    // The kernel reads sector 0 for a partition table before anything else.
+    assert!(
+        !stdout.contains("I/O error"),
+        "the guest reported a disk error\n--- stdout ---\n{stdout}"
+    );
+    assert!(
+        output.status.success(),
+        "expected a clean exit, got {:?}\n--- stdout ---\n{stdout}",
+        output.status
+    );
+
+    let after = std::fs::read(&image).expect("failed to read the disk image back");
+    assert_eq!(after.len(), IMAGE_LEN, "the image changed size");
+    assert_eq!(
+        &after[..11],
+        b"from-guest\n",
+        "the guest's write is not in the image"
+    );
+    // The write was one line. Everything past the block the kernel wrote
+    // back is as the host left it.
+    assert_eq!(after[4096..], contents[4096..], "the guest wrote elsewhere");
+}
+
 // The guest finds a virtio device through the `virtio_mmio.device=` parameter
 // that naos adds to the command line, then reads the device's registers.
 // Nothing in Linux drives the test device, so the kernel stops after
