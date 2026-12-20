@@ -78,6 +78,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Build the test kernel with the virtio-mmio driver
 - Run guests against the loopback virtio device
 - Build the test kernel with the block layer and virtio_blk
+- Prove the virtio disk keeps data intact and durable
 
 ### Miscellaneous Tasks
 

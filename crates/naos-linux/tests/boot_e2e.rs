@@ -22,24 +22,11 @@ use std::sync::mpsc::{self, Receiver};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// `testdata/vmlinux` at the repository root, relative to this crate.
-fn kernel_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testdata/vmlinux")
-}
+mod common;
 
-/// How long a guest may run. A boot takes two or three seconds. This must stay
-/// below the limit in `.config/nextest.toml`: when nextest kills a test, the
-/// guest's output is lost, and that output is what explains a hang.
-const GUEST_TIMEOUT_SECS: &str = "30";
-
-/// Whether this process can actually open `/dev/kvm`.
-fn kvm_accessible() -> bool {
-    std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open("/dev/kvm")
-        .is_ok()
-}
+use common::{
+    GUEST_TIMEOUT_SECS, busybox_initramfs_path, kernel_path, kvm_accessible, rootfs_image_path,
+};
 
 #[test]
 fn boots_to_init_panic_and_exits_zero() {
@@ -228,16 +215,6 @@ fn boots_an_initramfs_and_runs_its_init() {
         "expected a clean exit, got {:?}\n--- stdout ---\n{stdout}",
         output.status
     );
-}
-
-/// `testdata/initramfs.cpio.gz`: the busybox image from `just initramfs`.
-/// The ext4 disk image `just rootfs` builds from the same busybox tree.
-fn rootfs_image_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testdata/rootfs.ext4")
-}
-
-fn busybox_initramfs_path() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testdata/initramfs.cpio.gz")
 }
 
 // Everything after `--` on a kernel command line is handed to init as
