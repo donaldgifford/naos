@@ -41,6 +41,7 @@ created: 2026-07-06
   - [2. Shipping the synchronous engine as a fallback](#2-shipping-the-synchronous-engine-as-a-fallback)
   - [3. Direct cache mode alignment with guest buffers](#3-direct-cache-mode-alignment-with-guest-buffers)
   - [4. Disk image format for tests](#4-disk-image-format-for-tests)
+  - [5. What the root filesystem image is built from](#5-what-the-root-filesystem-image-is-built-from)
 - [File Changes](#file-changes)
 - [Testing Plan](#testing-plan)
 - [References](#references)
@@ -95,17 +96,38 @@ survive across runs.
 
 ## Current State
 
-The crate boots a `vmlinux` ELF to a serial console and has no virtio and no
-block device. `main.rs` parses exactly three flags (`--kernel`, `--mem`,
-`--cmdline`) into `Args` and calls `Vmm::new`; there is no drive or rootfs flag.
-`Vmm::new` in `vmm.rs` runs a fixed init order — open `/dev/kvm`, create the VM,
-set the TSS address, create the in-kernel IRQ chip and PIT, build and register
-guest memory, load the kernel, write the cmdline and `boot_params`, create the
-serial device, then create and configure the vCPU. The cmdline is passed through
-verbatim from `Args::cmdline` (default `console=ttyS0 reboot=k panic=1 pci=off`)
-by `boot::write_cmdline` and `boot::write_boot_params`; nothing appends to it.
-`vcpu::run` handles PIO, `Hlt`, `Shutdown`, and a reset request and treats any
-other exit (including MMIO) as an error.
+Refreshed on 2026-12-20, after [[0001-event-loop-and-concurrency-model]] and
+[[0002-interactive-serial-console]] were completed.
+
+The crate boots a `vmlinux` ELF to an interactive serial console and has no
+virtio and no block device.
+
+- **CLI.** `main.rs` parses `--kernel`, `--mem`, `--initramfs` and `--cmdline`
+  into `Args`; there is no drive or rootfs flag. `Args::cmdline` returns the
+  user's `--cmdline`, or one of two defaults:
+  `console=ttyS0 reboot=k panic=1 pci=off` without an initramfs and
+  `console=ttyS0 reboot=k pci=off rdinit=/init` with one. Nothing appends to
+  the result.
+- **Init order.** `Vmm::new` in `vmm.rs` opens `/dev/kvm`, creates the VM, sets
+  the TSS address, creates the in-kernel IRQ chip and PIT, builds and registers
+  guest memory, loads the kernel and the optional initramfs, writes the cmdline
+  and `boot_params`, creates the serial device and its irqfd, then creates and
+  configures the vCPU.
+- **Threads.** `Vmm::run` starts the `vcpu0` thread and the `event-loop`
+  thread, and joins both. `vcpu::run` handles PIO, `Hlt`, `Shutdown`, and a
+  reset request and treats any other exit (including MMIO) as an error.
+- **Root filesystem.** `just initramfs` builds a static busybox image,
+  `testdata/initramfs.cpio.gz`, with no root access and no network beyond the
+  busybox source. Its unpacked tree is left in `target/initramfs/rootfs`.
+- **How a guest stops naos.** A reset does: `reboot -f` ends naos with exit 0.
+  `poweroff` and `halt` do **not**. The guest has no power-off method, so the
+  kernel halts the CPU and naos keeps running until `Ctrl-a x`.
+- **Test kernel.** Built from `tinyconfig` plus the `KERNEL_OPTIONS` list in
+  `scripts/build-test-kernel-x86_64.sh`. `CONFIG_BLOCK` is off, so the kernel
+  has no block layer at all today.
+- **Test artifacts in CI.** The kernel and the initramfs are each built by a
+  CI job and cached under a hash of their build script. The Test and Coverage
+  jobs fail if either is missing.
 
 This IMPL adds the first real virtio device on top of the virtio-mmio substrate
 delivered by [[0003-virtio-mmio-device-model]] (the `MmioBus`, the transport
@@ -122,22 +144,25 @@ register, the rings, or the irqfd ioctl directly.
   handshake, the QueueNotify ioeventfd, `DescriptorChain` iteration, and the
   `Interrupt` used-ring signal. Without the substrate there is no transport for
   the device to attach to.
-- **[[0001-event-loop-and-concurrency-model]]** — hard dependency. The data
+- **[[0001-event-loop-and-concurrency-model]]** — completed. The data
   plane runs on the epoll event loop (`event-manager` `EventManager` /
   `Subscriber`): a guest kick wakes `process_queue` through the substrate's
   ioeventfd, and the `io_uring` engine's completion eventfd is a second event-loop
-  subscriber. Completions are injected through the substrate's irqfd, which the
-  event loop wires. Without the event loop the async engine has nowhere to be
-  driven from.
+  subscriber, passed to `event_loop::spawn` like the stdin subscriber.
+  Completions are injected through the substrate's irqfd.
 - **New crate: `io-uring`** (the tokio-rs `io-uring` crate, 0.7.x) — the async
   block engine's submission/completion queues and eventfd completion signal (see
   Open Questions for the exact version pin and integration).
 - **Reused from IMPL-0003:** `virtio-queue` (`Queue`, `DescriptorChain`) and
   `virtio-bindings` (`virtio_blk` constants and `virtio_blk_config`). These are
   added by the substrate; this device consumes them.
-- **Guest kernel:** `CONFIG_VIRTIO_BLK=y` (the block front-end that exposes
-  `/dev/vda`) and `CONFIG_EXT4_FS=y` (to mount the rootfs), on top of the
-  substrate's `CONFIG_VIRTIO` and `CONFIG_VIRTIO_MMIO`.
+- **Guest kernel:** three options added to `KERNEL_OPTIONS` in
+  `scripts/build-test-kernel-x86_64.sh`, on top of the substrate's
+  `VIRTIO_MENU`, `VIRTIO_MMIO` and `VIRTIO_MMIO_CMDLINE_DEVICES`:
+  - `BLOCK` — the block layer. It is off in `tinyconfig`, and both options
+    below depend on it.
+  - `VIRTIO_BLK` — the block front-end that exposes `/dev/vda`.
+  - `EXT4_FS` — to mount the rootfs.
 
 ## Implementation Phases
 
@@ -266,13 +291,18 @@ image, inject `root=/dev/vda rw`, and reach a serial login on the disk rootfs.
 - [ ] In `vmm.rs`, when a drive is present, append `root=/dev/vda rw` to the
       cmdline alongside the substrate's `virtio_mmio.device=<size>@<addr>:<irq>`
       clause; preserve an explicit `--cmdline` (append, do not override).
-- [ ] Add an image-build recipe to the `Justfile` and `DEVELOPMENT.md`:
+- [ ] Add an image-build recipe to the `justfile` and `DEVELOPMENT.md`:
       `truncate` to size, `mkfs.ext4 -F`, mount, unpack an Alpine `minirootfs`
-      tarball, set up a serial getty on `ttyS0`, unmount.
-- [ ] Document the guest kernel deltas (`CONFIG_VIRTIO_BLK=y`,
-      `CONFIG_EXT4_FS=y`) next to the existing kernel-build instructions.
+      tarball, set up a serial getty on `ttyS0`, unmount. Mounting needs root,
+      and the tests need the image in CI: see Open Question 5 before building
+      this.
+- [ ] Add `BLOCK`, `VIRTIO_BLK` and `EXT4_FS` to `KERNEL_OPTIONS` in
+      `scripts/build-test-kernel-x86_64.sh` and explain them in
+      `DEVELOPMENT.md` next to the other options. CI rebuilds the kernel once.
 - [ ] Confirm the initramfs path ([[0002-interactive-serial-console]]) still
-      works and that `--drive` and an initramfs may coexist.
+      works and that `--drive` and an initramfs may coexist. With both, the
+      default cmdline carries `rdinit=/init`, so the initramfs wins unless its
+      init switches root.
 - [ ] Manually verify a boot: `naos-linux --kernel <vmlinux> --drive rootfs.img`
       reaches a serial login backed by the ext4 rootfs.
 
@@ -294,12 +324,21 @@ boot, and prove that a guest flush makes writes survive a relaunch.
       skips cleanly without `/dev/kvm`): boot with a raw image, write and read
       back a known pattern from the guest, and assert it round-trips.
 - [ ] Add a durability end-to-end test: boot, `echo hi > /root/persist`, `sync`,
-      `poweroff`; relaunch against the same image; assert the file persists — the
-      design's success criterion.
+      `reboot -f`; relaunch against the same image; assert the file persists —
+      the design's success criterion. The design says `poweroff`, which does
+      not stop naos; a reset does, with exit 0.
 - [ ] Assert at the host level that the bytes are present in the raw image file
       after the guest's FLUSH, exercising `VIRTIO_BLK_F_FLUSH` end to end.
-- [ ] Confirm `cargo test`, `cargo clippy`, and `cargo fmt --check` are clean and
-      the e2e tests skip without KVM or the image artifact.
+- [ ] Build the disk image in CI the way the kernel and the initramfs are
+      built: a job that caches it under a hash of its build script, restored
+      by the Test and Coverage jobs with `fail-on-cache-miss`. Without that
+      the e2e tests skip in CI and prove nothing.
+- [ ] Follow the conventions in `tests/boot_e2e.rs`: stop a guest after
+      `GUEST_TIMEOUT_SECS`, inside nextest's limit, and print its console on
+      failure. A script can be run in the guest without typing, by passing it
+      to the shell after `--` on the kernel command line.
+- [ ] Confirm `just ci` is clean and the e2e tests skip without KVM or the
+      image artifact.
 
 #### Success Criteria
 
@@ -378,6 +417,24 @@ RAM at arbitrary offsets, so zero-copy submission may violate alignment.
 
 **Decision:** a — raw images only: a small `mkfs.ext4` raw file for e2e and temp raw files for unit tests, with no format layer.
 
+### 5. What the root filesystem image is built from
+
+Added on 2026-12-20. Phase 4 was written before the busybox initramfs existed.
+
+- **a** (recommended) — Build the ext4 image from the busybox tree that
+  `scripts/build-initramfs.sh` already produces, with `mkfs.ext4 -d <dir>`,
+  which fills the filesystem from a directory. No root access, no mount, no
+  second download, and the same script style and CI caching as the kernel and
+  the initramfs. The guest gets the busybox shell that `/init` starts, not a
+  login prompt.
+- **b** — Keep the plan as written: an Alpine `minirootfs` tarball unpacked
+  into a mounted image, with a serial getty and a login. Closer to a real
+  distribution, but the mount needs root, which a CI job has and a developer
+  may not want to give a build script.
+- **other** — *(write-in)*
+
+**Decision:** pending
+
 ## File Changes
 
 | File | Action | Description |
@@ -389,8 +446,10 @@ RAM at arbitrary offsets, so zero-copy submission may violate alignment.
 | `crates/naos-linux/src/vmm.rs` | Modify | Open the image `O_RDWR`, construct and register `Block` with the transport, append `root=/dev/vda rw` when a drive is present. |
 | `crates/naos-linux/Cargo.toml` | Modify | Add `io-uring`; consume `virtio-queue` / `virtio-bindings` introduced by IMPL-0003. |
 | `crates/naos-linux/tests/block_e2e.rs` | Create | KVM-gated data-integrity and durability end-to-end tests; skip without `/dev/kvm` or the image artifact. |
-| `Justfile` | Modify | Image-build recipe (`truncate`, `mkfs.ext4 -F`, unpack rootfs, serial getty). |
-| `DEVELOPMENT.md` | Modify | Document the image recipe and the `CONFIG_VIRTIO_BLK` / `CONFIG_EXT4_FS` kernel deltas. |
+| `justfile` | Modify | Image-build recipe (see Open Question 5). |
+| `scripts/build-test-kernel-x86_64.sh` | Modify | Add `BLOCK`, `VIRTIO_BLK` and `EXT4_FS` to `KERNEL_OPTIONS`. |
+| `.github/workflows/ci.yml` | Modify | Build and cache the disk image for the Test and Coverage jobs. |
+| `DEVELOPMENT.md` | Modify | Document the image recipe and the new kernel options. |
 
 ## Testing Plan
 
@@ -407,7 +466,7 @@ RAM at arbitrary offsets, so zero-copy submission may violate alignment.
       (no KVM).
 - [ ] Data-integrity e2e (**KVM-gated**): boot from a raw image, write and read
       back a known pattern from the guest, assert it round-trips.
-- [ ] Durability e2e (**KVM-gated**): write, `sync`, `poweroff`, relaunch against
+- [ ] Durability e2e (**KVM-gated**): write, `sync`, `reboot -f`, relaunch against
       the same image, assert the file persists; confirm the bytes are present in
       the host image file after FLUSH.
 - [ ] Regression: with no `--drive`, the existing `boot_e2e` behavior is unchanged
