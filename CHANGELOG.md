@@ -62,6 +62,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Start IMPL-0003
 - Record IMPL-0003 Phase 5 and the interrupt-line limit
 - Mark IMPL-0003 completed
+- Refresh IMPL-0004 against the virtio device model
 
 ### Testing
 
