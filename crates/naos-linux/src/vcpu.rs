@@ -44,6 +44,7 @@ use vm_memory::GuestMemoryMmap;
 use vmm_sys_util::signal::{Killable, register_signal_handler};
 
 use crate::event_loop::ExitNotifier;
+use crate::mmio::MmioBus;
 use crate::serial::{self, SerialDevice};
 
 /// The signal that pulls a vCPU thread out of `KVM_RUN`.
@@ -118,6 +119,7 @@ pub fn stop(handle: &JoinHandle<Result<()>>, stop_flag: &AtomicBool) {
 pub fn spawn(
     vcpu: VcpuFd,
     serial_dev: Arc<Mutex<SerialDevice>>,
+    bus: MmioBus,
     guest_mem: Arc<GuestMemoryMmap>,
     exit: ExitNotifier,
     stop_flag: Arc<AtomicBool>,
@@ -138,7 +140,7 @@ pub fn spawn(
             let _guest_mem = guest_mem;
             let mut vcpu = vcpu;
             let _kick_target = KickTarget::register(&mut vcpu);
-            run(&mut vcpu, &serial_dev, &stop_flag)
+            run(&mut vcpu, &serial_dev, &bus, &stop_flag)
         })
         .context("Failed to spawn the vCPU thread")
 }
@@ -152,6 +154,7 @@ pub fn spawn(
 pub fn run(
     vcpu: &mut VcpuFd,
     serial_dev: &Mutex<SerialDevice>,
+    bus: &MmioBus,
     stop_flag: &AtomicBool,
 ) -> Result<()> {
     // Check before every KVM_RUN, never after: see the header of this file.
@@ -207,6 +210,12 @@ pub fn run(
                 }
             }
 
+            // --- Memory-mapped I/O exits ---
+            // The guest touched an address that no RAM backs. The bus passes
+            // the access to the device that owns the address, if any.
+            kvm_ioctls::VcpuExit::MmioRead(addr, data) => bus.read(addr, data),
+            kvm_ioctls::VcpuExit::MmioWrite(addr, data) => bus.write(addr, data),
+
             // --- Guest halted or shut down ---
             // Hlt: the kernel executed HLT. After a panic with panic=1 on the
             // cmdline it spins in an infinite HLT loop — our clean exit signal.
@@ -259,6 +268,7 @@ mod tests {
     use std::time::Duration;
 
     use anyhow::{Result, bail};
+    use kvm_bindings::{KVM_GUESTDBG_ENABLE, KVM_GUESTDBG_USE_SW_BP, kvm_guest_debug};
     use kvm_ioctls::{VcpuFd, VmFd};
     use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
     use vmm_sys_util::signal::{Killable, register_signal_handler};
@@ -268,6 +278,7 @@ mod tests {
         PCI_RESET_PORT, handle_kick, is_reset_request, run, spawn, stop,
     };
     use crate::event_loop::{ExitNotifier, exit_event};
+    use crate::mmio::MmioBus;
     use crate::vmm::{join_thread, supervise};
 
     /// The full-reset bit (cold vs warm) accompanies the system-reset bit on the
@@ -344,10 +355,22 @@ mod tests {
     /// With no in-kernel IRQ chip, the guest's HLT exits to userspace.
     const HLT: [u8; 1] = [0xF4];
 
-    /// `mov al, [0x200000]`: the page tables map 0x200000 but no memory slot
-    /// backs it (guest RAM is 2 MiB), so the read exits with MMIO, a reason
-    /// `run` does not handle.
-    const READ_UNBACKED: [u8; 9] = [0xA0, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00];
+    /// `int3`: a breakpoint.
+    const BREAKPOINT: [u8; 1] = [0xCC];
+
+    /// A guest that stops with an exit `run` does not handle.
+    ///
+    /// The host asks KVM to report the guest's breakpoints, and the guest
+    /// executes one. That exits with `Debug` on Intel and on AMD.
+    fn failing_guest() -> Option<(VmFd, Arc<GuestMemoryMmap>, VcpuFd)> {
+        let (vm, mem, vcpu) = guest(&BREAKPOINT)?;
+        vcpu.set_guest_debug(&kvm_guest_debug {
+            control: KVM_GUESTDBG_ENABLE | KVM_GUESTDBG_USE_SW_BP,
+            ..Default::default()
+        })
+        .unwrap();
+        Some((vm, mem, vcpu))
+    }
 
     /// `jmp $`: the guest spins forever without ever exiting to userspace.
     const SPIN: [u8; 2] = [0xEB, 0xFE];
@@ -360,7 +383,15 @@ mod tests {
         let (vm, mem, vcpu) = guest(code)?;
         let serial = Arc::new(Mutex::new(crate::serial::create().unwrap()));
         let notifier = ExitNotifier::new(exit_event().unwrap());
-        let handle = spawn(vcpu, serial, mem, notifier, Arc::clone(stop_flag)).unwrap();
+        let handle = spawn(
+            vcpu,
+            serial,
+            MmioBus::default(),
+            mem,
+            notifier,
+            Arc::clone(stop_flag),
+        )
+        .unwrap();
         Some((vm, handle))
     }
 
@@ -380,16 +411,89 @@ mod tests {
             return;
         };
         let serial = Mutex::new(crate::serial::create().unwrap());
-        run(&mut vcpu, &serial, &AtomicBool::new(false)).unwrap();
+        run(
+            &mut vcpu,
+            &serial,
+            &MmioBus::default(),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+    }
+
+    /// Guest RAM in these tests is 2 MiB, so this address is mapped by the
+    /// page tables and backed by nothing: touching it is an MMIO exit.
+    const MMIO_BASE: u64 = 0x20_0000;
+
+    /// A guest that writes EAX to `write_addr`, reads EAX from `read_addr`,
+    /// and halts.
+    fn mmio_guest(write_addr: u64, read_addr: u64) -> Vec<u8> {
+        let mut code = vec![0xA3]; // mov [moffs64], eax
+        code.extend(write_addr.to_le_bytes());
+        code.push(0xA1); // mov eax, [moffs64]
+        code.extend(read_addr.to_le_bytes());
+        code.push(0xF4); // hlt
+        code
+    }
+
+    /// Run `code` with EAX set to `eax`, and return EAX when the guest halts.
+    fn run_with_eax(code: &[u8], eax: u32, bus: &MmioBus) -> Option<u64> {
+        let (_vm, _mem, mut vcpu) = guest(code)?;
+        let mut regs = vcpu.get_regs().unwrap();
+        regs.rax = eax.into();
+        vcpu.set_regs(&regs).unwrap();
+        let serial = Mutex::new(crate::serial::create().unwrap());
+        run(&mut vcpu, &serial, bus, &AtomicBool::new(false)).unwrap();
+        Some(vcpu.get_regs().unwrap().rax)
+    }
+
+    #[test]
+    fn guest_mmio_reaches_the_device_on_the_bus() {
+        use crate::virtio::transport::tests::{MockDevice, memory};
+        use crate::virtio::transport::{MmioTransport, status};
+
+        let device = Box::new(MockDevice::new(2, 0));
+        let transport = Arc::new(Mutex::new(MmioTransport::new(device, memory()).unwrap()));
+        let mut bus = MmioBus::default();
+        bus.insert(MMIO_BASE, 0x1000, Arc::clone(&transport))
+            .unwrap();
+
+        // The guest writes ACKNOWLEDGE to Status (0x070) and reads MagicValue.
+        let code = mmio_guest(MMIO_BASE + 0x070, MMIO_BASE);
+        let Some(eax) = run_with_eax(&code, status::ACKNOWLEDGE, &bus) else {
+            return;
+        };
+        assert_eq!(eax, u64::from(u32::from_le_bytes(*b"virt")));
+
+        let mut data = [0_u8; 4];
+        transport.lock().unwrap().read(0x070, &mut data);
+        assert_eq!(u32::from_le_bytes(data), status::ACKNOWLEDGE);
+    }
+
+    #[test]
+    fn guest_mmio_to_an_address_with_no_device_reads_zero_and_carries_on() {
+        let code = mmio_guest(MMIO_BASE, MMIO_BASE);
+        // The guest got as far as HLT, and its read replaced EAX with zero.
+        let Some(eax) = run_with_eax(&code, 0xFFFF_FFFF, &MmioBus::default()) else {
+            return;
+        };
+        assert_eq!(eax, 0);
     }
 
     #[test]
     fn run_errors_on_an_unhandled_exit() {
-        let Some((_vm, _mem, mut vcpu)) = guest(&READ_UNBACKED) else {
+        let Some((_vm, _mem, mut vcpu)) = failing_guest() else {
             return;
         };
         let serial = Mutex::new(crate::serial::create().unwrap());
-        assert!(run(&mut vcpu, &serial, &AtomicBool::new(false)).is_err());
+        assert!(
+            run(
+                &mut vcpu,
+                &serial,
+                &MmioBus::default(),
+                &AtomicBool::new(false)
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -398,7 +502,13 @@ mod tests {
             return;
         };
         let serial = Mutex::new(crate::serial::create().unwrap());
-        run(&mut vcpu, &serial, &AtomicBool::new(true)).unwrap();
+        run(
+            &mut vcpu,
+            &serial,
+            &MmioBus::default(),
+            &AtomicBool::new(true),
+        )
+        .unwrap();
     }
 
     #[test]
@@ -413,7 +523,15 @@ mod tests {
         assert!(exit_evt.read().is_err());
 
         let stop_flag = Arc::new(AtomicBool::new(false));
-        let handle = spawn(vcpu, serial, Arc::clone(&mem), notifier, stop_flag).unwrap();
+        let handle = spawn(
+            vcpu,
+            serial,
+            MmioBus::default(),
+            Arc::clone(&mem),
+            notifier,
+            stop_flag,
+        )
+        .unwrap();
         join_thread(handle, "vCPU").unwrap();
         // The thread released its reference to guest memory when it ended,
         // and signalled the event loop.
@@ -423,14 +541,14 @@ mod tests {
 
     #[test]
     fn vcpu_thread_error_reaches_the_supervisor() {
-        let Some((_vm, mem, vcpu)) = guest(&READ_UNBACKED) else {
+        let Some((_vm, mem, vcpu)) = failing_guest() else {
             return;
         };
         let serial = Arc::new(Mutex::new(crate::serial::create().unwrap()));
         let exit_evt = exit_event().unwrap();
         let notifier = ExitNotifier::new(exit_evt.try_clone().unwrap());
         let stop_flag = Arc::new(AtomicBool::new(false));
-        let handle = spawn(vcpu, serial, mem, notifier, stop_flag).unwrap();
+        let handle = spawn(vcpu, serial, MmioBus::default(), mem, notifier, stop_flag).unwrap();
         let error = join_thread(handle, "vCPU").unwrap_err();
         assert!(error.to_string().contains("Unexpected vCPU exit"));
         assert_eq!(exit_evt.read().unwrap(), 1);
@@ -526,7 +644,13 @@ mod tests {
         // The first KVM_RUN returns EINTR. With the stop flag clear, the loop
         // must clear `immediate_exit` and run the guest to its HLT.
         kick_self();
-        run(&mut vcpu, &serial, &AtomicBool::new(false)).unwrap();
+        run(
+            &mut vcpu,
+            &serial,
+            &MmioBus::default(),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
         assert_eq!(vcpu.get_kvm_run().immediate_exit, 0);
     }
 

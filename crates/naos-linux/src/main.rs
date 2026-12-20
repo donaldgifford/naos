@@ -1,6 +1,6 @@
 //! CLI entry point for naos-linux.
 //!
-//! Parses three arguments (kernel path, memory size, optional cmdline),
+//! Parses the arguments (kernel, memory size, initramfs, command line),
 //! builds the VMM, and runs it. Errors propagate via anyhow and are
 //! printed to stderr on exit.
 
@@ -13,11 +13,16 @@ mod boot;
 mod event_loop;
 mod kernel;
 mod memory;
+mod mmio;
 mod serial;
 mod stdin;
 mod term;
 mod vcpu;
+mod virtio;
 mod vmm;
+
+use virtio::device::VirtioDevice;
+use virtio::test_device::TestDevice;
 
 /// Kernel command line when there is no initramfs. The kernel finds no init
 /// and panics; `panic=1 reboot=k` turns that into a reset, which ends the VM.
@@ -58,6 +63,11 @@ struct Args {
     /// "console=ttyS0 reboot=k pci=off rdinit=/init" with one.
     #[arg(long)]
     cmdline: Option<String>,
+
+    /// Give the guest the loopback virtio device that naos's own tests use.
+    /// Hidden from --help: no guest has a driver for it.
+    #[arg(long, hide = true)]
+    virtio_test_device: bool,
 }
 
 impl Args {
@@ -75,11 +85,17 @@ impl Args {
 fn main() -> Result<()> {
     let args = Args::parse();
 
+    let mut devices: Vec<Box<dyn VirtioDevice>> = Vec::new();
+    if args.virtio_test_device {
+        devices.push(Box::new(TestDevice::default()));
+    }
+
     let vmm = vmm::Vmm::new(
         &args.kernel,
         args.initramfs.as_deref(),
         args.mem,
         args.cmdline(),
+        devices,
     )?;
 
     vmm.run()
@@ -90,6 +106,21 @@ mod tests {
     use super::Args;
     use clap::Parser;
     use std::path::PathBuf;
+
+    #[test]
+    fn the_test_device_is_off_unless_asked_for_and_hidden_from_help() {
+        use clap::CommandFactory;
+
+        let args = Args::try_parse_from(["naos-linux", "--kernel", "/k"]).unwrap();
+        assert!(!args.virtio_test_device);
+        let args =
+            Args::try_parse_from(["naos-linux", "--kernel", "/k", "--virtio-test-device"]).unwrap();
+        assert!(args.virtio_test_device);
+
+        let help = Args::command().render_long_help().to_string();
+        assert!(help.contains("--initramfs"), "{help}");
+        assert!(!help.contains("virtio"), "{help}");
+    }
 
     #[test]
     fn defaults_apply_when_only_kernel_is_given() {

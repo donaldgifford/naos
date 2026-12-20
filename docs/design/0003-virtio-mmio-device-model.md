@@ -109,6 +109,13 @@ line, discovered from the kernel command line — Firecracker's microVM model.
 `WALK-linux.md` §13 flags the MMIO bus and IRQ routing as "the single biggest
 unlock" that every future device depends on.
 
+> **Note, 2026-12-20 (from IMPL-0003 Phase 4).** The interrupt does not go
+> through the IOAPIC. naos writes no MP table and no ACPI tables, so a Linux
+> guest does not find the IOAPIC and uses the two 8259 PICs instead. The irqfd
+> works the same, but only 16 lines exist and most have a fixed use, so the
+> implementation has three device slots, on lines 5, 6 and 7. A fourth device
+> needs an MP table first.
+
 ## Detailed Design
 
 The through-line is a clean split between a low-frequency **config plane**

@@ -30,6 +30,12 @@ libc = "0.2"
 # loader's GuestMemory bound no longer matches our guest memory.
 linux-loader = { version = "0.13.2", features = ["elf", "bzimage"] }
 vm-memory = { version = "0.17.1", features = ["backend-mmap"] }
+# virtio-bindings: the constants the virtio specification defines (status and
+# feature bits, descriptor flags, device types).
+virtio-bindings = "0.2.7"
+# virtio-queue: split virtqueues over guest memory. 0.17.0 is the release that
+# uses vm-memory 0.17, the version pinned above.
+virtio-queue = "0.17.0"
 vm-superio = "0.8.1"
 vmm-sys-util = "0.15.0"
 # Planned MVP dependencies (see DESIGN-naos-linux "Crate dependencies"):
@@ -41,6 +47,11 @@ vmm-sys-util = "0.15.0"
 #   anyhow                    — error propagation
 #   clap                      — argument parsing
 # None are added yet. Add each one at the moment the code that uses it lands.
+
+[dev-dependencies]
+# test-utils: MockSplitQueue, which lays out a virtqueue in guest memory the way
+# a driver would.
+virtio-queue = { version = "0.17.0", features = ["test-utils"] }
 
 [lints]
 workspace = true
