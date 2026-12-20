@@ -20,7 +20,9 @@ lints; crates live under `crates/`.
   structures and registers, `vcpu.rs` runs the exit loop on the vCPU thread, and
   `event_loop.rs` runs the epoll loop on its own thread. `stdin.rs` forwards
   stdin to the guest's serial port from that loop, and `term.rs` puts the
-  terminal into raw mode for the length of a run.
+  terminal into raw mode for the length of a run. `mmio.rs` routes the guest's
+  MMIO accesses to devices, and `virtio/` holds the virtio-mmio transport and
+  the trait a virtio device implements.
 - **`crates/naos-macos/`**: placeholder for the Hypervisor.framework backend.
 
 Decisions and plans live under `docs/` and are managed with `docz`: ADRs,

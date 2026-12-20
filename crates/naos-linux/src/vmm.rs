@@ -16,6 +16,7 @@ use vm_memory::{Address, GuestMemoryMmap};
 
 use crate::event_loop::ExitNotifier;
 use crate::event_loop::Subscriber;
+use crate::mmio::MmioBus;
 use crate::serial::SerialDevice;
 use crate::stdin::StdinSubscriber;
 use crate::term::RawTermGuard;
@@ -38,6 +39,9 @@ pub struct Vmm {
     // The serial device. The vCPU thread handles the guest's port accesses
     // and the event-loop thread adds input from stdin.
     serial: Arc<Mutex<SerialDevice>>,
+    // Routes the guest's MMIO accesses to devices. Empty until a virtio
+    // device exists. Moves to the vCPU thread.
+    mmio_bus: MmioBus,
 
     // The VM fd. Must outlive the vCPU.
     _vm: VmFd,
@@ -158,6 +162,7 @@ impl Vmm {
         Ok(Self {
             vcpu,
             serial: Arc::new(Mutex::new(serial_dev)),
+            mmio_bus: MmioBus::default(),
             _vm: vm,
             guest_mem,
             _kvm: kvm,
@@ -207,6 +212,7 @@ impl Vmm {
         let vcpu = vcpu::spawn(
             self.vcpu,
             self.serial,
+            self.mmio_bus,
             Arc::clone(&self.guest_mem),
             notifier,
             Arc::clone(&stop_flag),

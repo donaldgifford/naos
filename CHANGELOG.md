@@ -14,6 +14,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - *(naos-linux)* Boot an initramfs
 - Build a busybox guest image
 - Send keyboard input to the guest
+- Add the MMIO bus and the virtio-mmio register file
 
 ### Bug Fixes
 
@@ -50,11 +51,13 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Complete IMPL-0002
 - Refresh IMPL-0003 and IMPL-0004 against the current code
 - Build the IMPL-0004 disk image from the busybox tree
+- Start IMPL-0003
 
 ### Testing
 
 - Add unit + integration test suite for naos-linux
 - Fail a hung guest before nextest kills the test
+- Fail the vCPU tests with a breakpoint, not an MMIO read
 
 ### Miscellaneous Tasks
 

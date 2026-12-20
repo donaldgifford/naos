@@ -13,10 +13,12 @@ mod boot;
 mod event_loop;
 mod kernel;
 mod memory;
+mod mmio;
 mod serial;
 mod stdin;
 mod term;
 mod vcpu;
+mod virtio;
 mod vmm;
 
 /// Kernel command line when there is no initramfs. The kernel finds no init

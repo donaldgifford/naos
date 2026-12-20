@@ -199,27 +199,48 @@ No queues or interrupts yet.
 
 #### Tasks
 
-- [ ] Add `src/mmio.rs` with an `MmioBus` that owns an ordered map of
+- [x] Add `src/mmio.rs` with an `MmioBus` that owns an ordered map of
       `[base, base+len)` ranges to handles, resolves `addr - base` to a register
       offset, and returns zeroes / ignores writes for an unmapped address (the
-      PIO "return 0xFF for unknown ports" convention).
-- [ ] Add `src/virtio/transport.rs` implementing the modern virtio-mmio register
+      PIO "return 0xFF for unknown ports" convention). The bus holds the
+      concrete `Arc<Mutex<MmioTransport>>`, with no bus-device trait: the
+      transport is the only kind of MMIO device planned. `insert` rejects
+      empty, overflowing and overlapping ranges. An access that runs off the
+      end of a range belongs to no device.
+- [x] Add `src/virtio/transport.rs` implementing the modern virtio-mmio register
       layout (virtio 1.2 §4.2.2): MagicValue `0x74726976`, Version `2`, DeviceID,
       VendorID, windowed DeviceFeatures/DriverFeatures via the `*Sel` registers,
       and the `Status` handshake byte, delegating identity/features to a device.
-- [ ] Replace the `bail!` MMIO fall-through in `vcpu::run` with `MmioRead`/
+      `src/virtio/device.rs` is created here, not in Phase 3, with the three
+      trait methods the transport calls so far; later phases add the rest.
+- [x] Replace the `bail!` MMIO fall-through in `vcpu::run` with `MmioRead`/
       `MmioWrite` arms that call `bus.read(addr, data)` / `bus.write(addr, data)`;
-      thread a shared `MmioBus` handle into `vcpu::run` and `Vmm`.
+      thread the `MmioBus` into `vcpu::run` and `Vmm`. The bus never changes
+      after setup, so it moves to the vCPU thread by value: no `Arc`, no lock.
 - [x] Give the two tests that use the `READ_UNBACKED` guest
       (`run_errors_on_an_unhandled_exit` and
       `vcpu_thread_error_reaches_the_supervisor`) another failing guest: a
       different unhandled `VcpuExit`, now that MMIO no longer bails. Done
       first, so the MMIO arms land on passing tests: the guest executes `int3`
       with `KVM_GUESTDBG_USE_SW_BP` set, which exits with `Debug`.
-- [ ] Write unit tests: adjacent range dispatch, unmapped-address no-op, offset
+- [x] Write unit tests: adjacent range dispatch, unmapped-address no-op, offset
       translation at range edges; MagicValue/Version/DeviceID read back behind a
       mock device; the `Status` sequence advances only through
-      `ACKNOWLEDGE` to `DRIVER` to `FEATURES_OK` to `DRIVER_OK`.
+      `ACKNOWLEDGE` to `DRIVER` to `FEATURES_OK` to `DRIVER_OK`. Two KVM-gated
+      tests in `vcpu.rs` also run a real guest that reads and writes a
+      transport through the bus, and one that touches an address with no
+      device.
+
+Notes from this phase:
+
+- `MmioBus::insert` and `MmioTransport::new` have no caller outside tests until
+  Phase 4, and dead code fails the build. Both carry
+  `#[cfg_attr(not(test), expect(dead_code, ...))]`, which stops compiling as
+  soon as a caller exists, so it cannot be left behind.
+- An illegal `Status` write sets `DEVICE_NEEDS_RESET`, as the design says. The
+  config-change interrupt that should go with it needs Phase 3.
+- Errors use `anyhow`, as in the rest of this binary crate. Nothing matches on
+  an error's type, so no typed error was added.
 
 #### Success Criteria
 
