@@ -35,6 +35,9 @@ pub struct QueueNotifier {
     transport: Arc<Mutex<MmioTransport>>,
     /// One eventfd per queue, in queue order.
     kicks: Vec<EventFd>,
+    /// The device's own eventfd, if it has one. In the event loop it has the
+    /// number after the last queue's.
+    device_event: Option<EventFd>,
 }
 
 impl QueueNotifier {
@@ -50,13 +53,24 @@ impl QueueNotifier {
         gsi: u32,
     ) -> Result<Self> {
         let notify = IoEventAddress::Mmio(base + u64::from(VIRTIO_MMIO_QUEUE_NOTIFY));
-        let (queue_count, kicks) = {
+        let (queue_count, device_event) = {
             let transport = transport::lock(&transport);
             vm.register_irqfd(transport.interrupt().irqfd(), gsi)
                 .with_context(|| format!("Failed to bind a virtio device to interrupt {gsi}"))?;
-            (transport.queue_count(), Vec::new())
+            // A second handle on the same eventfd, so that the loop can
+            // watch it without holding the device.
+            let device_event = transport
+                .device_event()
+                .map(EventFd::try_clone)
+                .transpose()
+                .context("Failed to duplicate a virtio device's eventfd")?;
+            (transport.queue_count(), device_event)
         };
-        let mut notifier = Self { transport, kicks };
+        let mut notifier = Self {
+            transport,
+            kicks: Vec::new(),
+            device_event,
+        };
         for index in 0..queue_count {
             // Nonblocking, so that draining it can never stall the loop.
             let kick = EventFd::new(libc::EFD_NONBLOCK)
@@ -71,11 +85,34 @@ impl QueueNotifier {
     }
 }
 
+impl QueueNotifier {
+    /// The device's own eventfd is readable.
+    fn process_device_event(&mut self) {
+        let Some(event) = &self.device_event else {
+            return;
+        };
+        // Drain it before the device looks, not after: a signal that
+        // arrives while the device is looking then makes it readable again,
+        // and is not lost.
+        let _ = event.read();
+        let more = transport::lock(&self.transport).process_event();
+        if more {
+            // As for a queue with requests left: come back after the loop
+            // has served whatever else is ready.
+            let _ = event.write(1);
+        }
+    }
+}
+
 impl MutEventSubscriber for QueueNotifier {
     fn process(&mut self, events: Events, _ops: &mut EventOps) {
         let Ok(index) = usize::try_from(events.data()) else {
             return;
         };
+        if index == self.kicks.len() {
+            self.process_device_event();
+            return;
+        }
         let Some(kick) = self.kicks.get(index) else {
             return;
         };
@@ -93,6 +130,13 @@ impl MutEventSubscriber for QueueNotifier {
     }
 
     fn init(&mut self, ops: &mut EventOps) {
+        if let Some(event) = &self.device_event {
+            let data = u32::try_from(self.kicks.len()).expect("a queue count fits in a u32");
+            // As for the kicks below: without it the device would never
+            // finish a request.
+            ops.add(Events::with_data(event, data, EventSet::IN))
+                .expect("failed to register a virtio device's eventfd with epoll");
+        }
         for (index, kick) in self.kicks.iter().enumerate() {
             // `register` already checked that the index fits.
             let data = u32::try_from(index).expect("a queue index fits in a u32");
@@ -188,7 +232,11 @@ pub mod tests {
             EventFd::new(libc::EFD_NONBLOCK).unwrap(),
         ];
         let handles: Vec<EventFd> = kicks.iter().map(|k| k.try_clone().unwrap()).collect();
-        let notifier = QueueNotifier { transport, kicks };
+        let notifier = QueueNotifier {
+            transport,
+            kicks,
+            device_event: None,
+        };
 
         with_event_loop(notifier, || {
             handles[1].write(1).unwrap();
@@ -213,7 +261,11 @@ pub mod tests {
         let (transport, log) = running(device);
         let kicks = vec![EventFd::new(libc::EFD_NONBLOCK).unwrap()];
         let handle = kicks[0].try_clone().unwrap();
-        let notifier = QueueNotifier { transport, kicks };
+        let notifier = QueueNotifier {
+            transport,
+            kicks,
+            device_event: None,
+        };
 
         with_event_loop(notifier, || {
             // One kick: the device says "more" twice, then that it is done.
@@ -222,6 +274,41 @@ pub mod tests {
         });
         assert_eq!(log.lock().unwrap().processed, [0, 0, 0]);
         assert!(handle.read().is_err());
+    }
+
+    #[test]
+    fn a_devices_own_eventfd_reaches_the_device() {
+        let event = EventFd::new(libc::EFD_NONBLOCK).unwrap();
+        let handle = event.try_clone().unwrap();
+        let mut device = MockDevice::new(2, 0);
+        device.event = Some(event);
+        // Asks to be called again once, as a device with work left does.
+        device.more_events = 1;
+        let (transport, log) = running(device);
+        let device_event = transport::lock(&transport)
+            .device_event()
+            .map(|event| event.try_clone().unwrap());
+        assert!(device_event.is_some());
+        let notifier = QueueNotifier {
+            transport,
+            kicks: vec![EventFd::new(libc::EFD_NONBLOCK).unwrap()],
+            device_event,
+        };
+
+        let events = |log: &Mutex<Log>| log.lock().unwrap().events;
+        with_event_loop(notifier, || {
+            handle.write(1).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while events(&log) < 2 {
+                assert!(Instant::now() < deadline, "the device was not called");
+                thread::sleep(Duration::from_millis(1));
+            }
+        });
+        // One signal: one call, and the one more that the device asked for.
+        assert_eq!(events(&log), 2);
+        assert!(handle.read().is_err());
+        // It did not pass for a kick.
+        assert_eq!(log.lock().unwrap().processed, [] as [usize; 0]);
     }
 
     /// A VM with an interrupt controller, whose guest starts at `code`.
