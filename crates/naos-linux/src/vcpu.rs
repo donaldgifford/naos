@@ -259,6 +259,7 @@ mod tests {
     use std::time::Duration;
 
     use anyhow::{Result, bail};
+    use kvm_bindings::{KVM_GUESTDBG_ENABLE, KVM_GUESTDBG_USE_SW_BP, kvm_guest_debug};
     use kvm_ioctls::{VcpuFd, VmFd};
     use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
     use vmm_sys_util::signal::{Killable, register_signal_handler};
@@ -344,10 +345,22 @@ mod tests {
     /// With no in-kernel IRQ chip, the guest's HLT exits to userspace.
     const HLT: [u8; 1] = [0xF4];
 
-    /// `mov al, [0x200000]`: the page tables map 0x200000 but no memory slot
-    /// backs it (guest RAM is 2 MiB), so the read exits with MMIO, a reason
-    /// `run` does not handle.
-    const READ_UNBACKED: [u8; 9] = [0xA0, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00, 0x00, 0x00];
+    /// `int3`: a breakpoint.
+    const BREAKPOINT: [u8; 1] = [0xCC];
+
+    /// A guest that stops with an exit `run` does not handle.
+    ///
+    /// The host asks KVM to report the guest's breakpoints, and the guest
+    /// executes one. That exits with `Debug` on Intel and on AMD.
+    fn failing_guest() -> Option<(VmFd, Arc<GuestMemoryMmap>, VcpuFd)> {
+        let (vm, mem, vcpu) = guest(&BREAKPOINT)?;
+        vcpu.set_guest_debug(&kvm_guest_debug {
+            control: KVM_GUESTDBG_ENABLE | KVM_GUESTDBG_USE_SW_BP,
+            ..Default::default()
+        })
+        .unwrap();
+        Some((vm, mem, vcpu))
+    }
 
     /// `jmp $`: the guest spins forever without ever exiting to userspace.
     const SPIN: [u8; 2] = [0xEB, 0xFE];
@@ -385,7 +398,7 @@ mod tests {
 
     #[test]
     fn run_errors_on_an_unhandled_exit() {
-        let Some((_vm, _mem, mut vcpu)) = guest(&READ_UNBACKED) else {
+        let Some((_vm, _mem, mut vcpu)) = failing_guest() else {
             return;
         };
         let serial = Mutex::new(crate::serial::create().unwrap());
@@ -423,7 +436,7 @@ mod tests {
 
     #[test]
     fn vcpu_thread_error_reaches_the_supervisor() {
-        let Some((_vm, mem, vcpu)) = guest(&READ_UNBACKED) else {
+        let Some((_vm, mem, vcpu)) = failing_guest() else {
             return;
         };
         let serial = Arc::new(Mutex::new(crate::serial::create().unwrap()));

@@ -210,10 +210,12 @@ No queues or interrupts yet.
 - [ ] Replace the `bail!` MMIO fall-through in `vcpu::run` with `MmioRead`/
       `MmioWrite` arms that call `bus.read(addr, data)` / `bus.write(addr, data)`;
       thread a shared `MmioBus` handle into `vcpu::run` and `Vmm`.
-- [ ] Give the two tests that use the `READ_UNBACKED` guest
+- [x] Give the two tests that use the `READ_UNBACKED` guest
       (`run_errors_on_an_unhandled_exit` and
       `vcpu_thread_error_reaches_the_supervisor`) another failing guest: a
-      different unhandled `VcpuExit`, now that MMIO no longer bails.
+      different unhandled `VcpuExit`, now that MMIO no longer bails. Done
+      first, so the MMIO arms land on passing tests: the guest executes `int3`
+      with `KVM_GUESTDBG_USE_SW_BP` set, which exits with `Debug`.
 - [ ] Write unit tests: adjacent range dispatch, unmapped-address no-op, offset
       translation at range edges; MagicValue/Version/DeviceID read back behind a
       mock device; the `Status` sequence advances only through
