@@ -144,8 +144,7 @@ mount -t devtmpfs devtmpfs /dev
 
 echo
 echo "naos guest: busybox shell on ttyS0."
-echo "Stop the VM with 'reboot -f' or by leaving the shell. 'poweroff' and"
-echo "'halt' stop the guest but leave naos running."
+echo "Stop the VM with Ctrl-a x, with 'reboot -f', or by leaving the shell."
 
 # cttyhack makes the serial console the shell's controlling terminal.
 setsid cttyhack /bin/sh

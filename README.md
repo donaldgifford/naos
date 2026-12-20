@@ -2,10 +2,10 @@
 
 A microVM monitor for Linux/KVM, written in Rust from first principles.
 
-naos currently boots an x86_64 Linux kernel under KVM and prints its output to
-the terminal. The guest then panics because it has no init process, which is the
-expected result at this stage. An interactive console, block storage, and
-networking are designed but not built yet.
+naos currently boots an x86_64 Linux kernel under KVM with its serial console on
+your terminal. Given an initramfs, you get a shell in the guest that you can
+type at; without one, the guest panics because it has no init process. Block
+storage and networking are designed but not built yet.
 
 ## Setup
 

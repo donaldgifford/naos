@@ -13,8 +13,14 @@
 //! environments without KVM. To run it for real here:
 //!     `sudo -E cargo test -p naos-linux --test boot_e2e -- --nocapture`
 
+use std::fs::File;
+use std::io::{Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::mpsc::{self, Receiver};
+use std::thread;
+use std::time::{Duration, Instant};
 
 /// `testdata/vmlinux` at the repository root, relative to this crate.
 fn kernel_path() -> PathBuf {
@@ -224,10 +230,8 @@ fn busybox_initramfs_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testdata/initramfs.cpio.gz")
 }
 
-// The busybox image is meant for interactive use, and naos does not pass
-// keyboard input to the guest yet. Everything after `--` on a kernel command
-// line is handed to init as arguments, so this runs a shell script in the
-// guest without typing anything.
+// Everything after `--` on a kernel command line is handed to init as
+// arguments, so this runs a shell script in the guest without typing anything.
 #[test]
 fn busybox_initramfs_runs_commands() {
     let kernel = kernel_path();
@@ -272,4 +276,194 @@ fn busybox_initramfs_runs_commands() {
         "expected a clean exit, got {:?}\n--- stdout ---\n{stdout}",
         output.status
     );
+}
+
+/// A guest whose console is a pseudo-terminal, driven the way a person at a
+/// keyboard would drive it.
+struct Console {
+    naos: Child,
+    /// The controlling side of the pty: what is typed is written here.
+    keyboard: File,
+    /// The terminal side, which naos has as its stdin and stdout. Kept to
+    /// read its settings.
+    terminal: OwnedFd,
+    /// Chunks of output, from a thread that reads the controlling side.
+    output: Receiver<Vec<u8>>,
+    /// Output received and not yet matched by `wait_for`.
+    unread: Vec<u8>,
+    /// Everything received, for failure messages.
+    transcript: Vec<u8>,
+    deadline: Instant,
+}
+
+/// The parts of a terminal's settings that raw mode changes.
+fn terminal_settings(terminal: &OwnedFd) -> impl PartialEq + std::fmt::Debug + use<> {
+    let mut termios = std::mem::MaybeUninit::<libc::termios>::uninit();
+    // SAFETY: tcgetattr writes a whole termios through the pointer when it
+    // returns 0.
+    let rc = unsafe { libc::tcgetattr(terminal.as_raw_fd(), termios.as_mut_ptr()) };
+    assert_eq!(rc, 0, "tcgetattr failed");
+    // SAFETY: tcgetattr returned 0, so it initialized the struct.
+    let t = unsafe { termios.assume_init() };
+    (t.c_iflag, t.c_oflag, t.c_cflag, t.c_lflag, t.c_cc)
+}
+
+impl Console {
+    /// Start naos with the busybox image on a new pseudo-terminal.
+    fn boot(kernel: &std::path::Path, initramfs: &std::path::Path) -> Self {
+        let (mut controller, mut terminal) = (0, 0);
+        // SAFETY: openpty writes one fd through each of the first two
+        // pointers. The other three are optional and may be null.
+        let rc = unsafe {
+            libc::openpty(
+                &raw mut controller,
+                &raw mut terminal,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                std::ptr::null(),
+            )
+        };
+        assert_eq!(rc, 0, "openpty failed");
+        // SAFETY: openpty succeeded, so both are open fds that nothing else
+        // owns.
+        let (controller, terminal) = unsafe {
+            (
+                OwnedFd::from_raw_fd(controller),
+                OwnedFd::from_raw_fd(terminal),
+            )
+        };
+
+        let stdio = || Stdio::from(terminal.try_clone().unwrap());
+        let naos = Command::new(env!("CARGO_BIN_EXE_naos-linux"))
+            .args(["--kernel", kernel.to_str().unwrap()])
+            .args(["--initramfs", initramfs.to_str().unwrap()])
+            .stdin(stdio())
+            .stdout(stdio())
+            .stderr(stdio())
+            .spawn()
+            .expect("failed to spawn naos-linux");
+
+        let mut screen = File::from(controller.try_clone().unwrap());
+        let (sender, output) = mpsc::channel();
+        thread::spawn(move || {
+            let mut buf = [0_u8; 4096];
+            // Ends when the test is over and the receiver is gone.
+            while let Ok(read) = screen.read(&mut buf) {
+                if read == 0 || sender.send(buf[..read].to_vec()).is_err() {
+                    break;
+                }
+            }
+        });
+
+        Self {
+            naos,
+            keyboard: File::from(controller),
+            terminal,
+            output,
+            unread: Vec::new(),
+            transcript: Vec::new(),
+            deadline: Instant::now() + Duration::from_secs(GUEST_TIMEOUT_SECS.parse().unwrap()),
+        }
+    }
+
+    /// Stop naos and fail the test, showing what the console printed.
+    fn fail(&mut self, why: &str) -> ! {
+        let _ = self.naos.kill();
+        let _ = self.naos.wait();
+        panic!(
+            "{why}\n--- console ---\n{}",
+            String::from_utf8_lossy(&self.transcript)
+        );
+    }
+
+    /// Wait until `expected` appears in the output after the last match.
+    fn wait_for(&mut self, expected: &str) {
+        loop {
+            let found = self
+                .unread
+                .windows(expected.len())
+                .position(|window| window == expected.as_bytes());
+            if let Some(at) = found {
+                self.unread.drain(..at + expected.len());
+                return;
+            }
+            let left = self.deadline.saturating_duration_since(Instant::now());
+            match self.output.recv_timeout(left) {
+                Ok(chunk) => {
+                    self.unread.extend(&chunk);
+                    self.transcript.extend(&chunk);
+                }
+                Err(_) => self.fail(&format!("timed out waiting for {expected:?}")),
+            }
+        }
+    }
+
+    fn type_keys(&mut self, keys: &[u8]) {
+        self.keyboard.write_all(keys).unwrap();
+    }
+
+    /// Wait for naos to exit.
+    fn wait(&mut self) -> ExitStatus {
+        while Instant::now() < self.deadline {
+            if let Some(status) = self.naos.try_wait().unwrap() {
+                return status;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        self.fail("naos did not exit")
+    }
+}
+
+// A whole interactive session: type at the shell, interrupt a program with
+// Ctrl-C, and leave with Ctrl-a x from a guest that has halted.
+#[test]
+fn a_terminal_session_types_commands_and_quits_with_ctrl_a_x() {
+    let kernel = kernel_path();
+    let initramfs = busybox_initramfs_path();
+    if !kvm_accessible() || !kernel.exists() || !initramfs.exists() {
+        eprintln!(
+            "skipping boot_e2e: needs /dev/kvm access, a kernel at {}, and an initramfs at {}",
+            kernel.display(),
+            initramfs.display()
+        );
+        return;
+    }
+
+    let mut console = Console::boot(&kernel, &initramfs);
+    let cooked = terminal_settings(&console.terminal);
+
+    console.wait_for("built-in shell");
+    console.wait_for("# ");
+    // naos turned the host's line handling off: no echo, no signals.
+    assert_ne!(terminal_settings(&console.terminal), cooked);
+
+    // Enter is a carriage return on a raw terminal. The typed line is echoed
+    // by the guest with the `$(...)` unexpanded, so only the command's own
+    // output can match.
+    console.type_keys(b"echo typed-$(uname -r)\r");
+    console.wait_for("typed-6.");
+    console.wait_for("# ");
+
+    // Ctrl-C reaches the guest, where it interrupts `cat`. With the host's
+    // handling on it would have gone to naos instead.
+    // Wait for `cat` to be running before typing at it: the shell reads keys
+    // in its own terminal mode, and would take the line for itself.
+    console.type_keys(b"echo cat-$(uname -r); cat\r");
+    console.wait_for("cat-6.");
+    console.type_keys(b"marco\r");
+    console.wait_for("marco\r\nmarco");
+    console.type_keys(&[0x03]);
+    console.wait_for("# ");
+
+    // A halted guest never stops naos by itself. Ctrl-a x does.
+    console.type_keys(b"halt -f\r");
+    console.wait_for("System halted");
+    assert!(console.naos.try_wait().unwrap().is_none());
+    console.type_keys(&[0x01, b'x']);
+
+    let status = console.wait();
+    if !status.success() {
+        console.fail(&format!("expected a clean exit, got {status:?}"));
+    }
+    assert_eq!(terminal_settings(&console.terminal), cooked);
 }
