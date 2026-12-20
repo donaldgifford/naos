@@ -1,7 +1,7 @@
 ---
 id: IMPL-0003
 title: "virtio-mmio device model"
-status: In Progress
+status: Completed
 author: Donald Gifford
 created: 2026-07-06
 ---
@@ -9,7 +9,7 @@ created: 2026-07-06
 
 # IMPL 0003: virtio-mmio device model
 
-**Status:** In Progress
+**Status:** Completed
 **Author:** Donald Gifford
 **Date:** 2026-07-06
 
