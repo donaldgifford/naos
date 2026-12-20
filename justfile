@@ -112,6 +112,11 @@ kernel-linux:
 initramfs:
     ./scripts/build-initramfs.sh
 
+# Build the ext4 disk image, testdata/rootfs.ext4, from the initramfs tree
+[group('kernel')]
+rootfs:
+    ./scripts/build-rootfs-image.sh
+
 # Build the aarch64 Image for naos-macos tests (placeholder until stage 2)
 [group('kernel')]
 kernel-macos:

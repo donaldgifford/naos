@@ -21,8 +21,8 @@ readonly KERNEL_SHA256="9996dbb27157f37ead16b49d64fef540a5a49e87165aeb129dd088d1
 readonly KERNEL_URL="https://cdn.kernel.org/pub/linux/kernel/v${KERNEL_VERSION%%.*}.x/linux-${KERNEL_VERSION}.tar.xz"
 
 # Enough to boot under naos-linux, print to serial, run an init from an
-# initramfs, find virtio-mmio devices, and drive a virtio disk, on top of
-# tinyconfig.
+# initramfs, find virtio-mmio devices, drive a virtio disk, and mount an ext4
+# root filesystem from it, on top of tinyconfig.
 readonly KERNEL_OPTIONS=(
   64BIT
   PRINTK
@@ -45,6 +45,7 @@ readonly KERNEL_OPTIONS=(
   VIRTIO_MMIO_CMDLINE_DEVICES
   BLOCK
   VIRTIO_BLK
+  EXT4_FS
 )
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

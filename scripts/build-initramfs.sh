@@ -15,6 +15,9 @@
 # busybox is linked statically with the host's C library. To use another
 # compiler, set CROSS_COMPILE to its prefix: busybox's Makefile reads it.
 #
+# The root filesystem tree is left in target/initramfs/rootfs.
+# build-rootfs-image.sh makes a disk image from the same tree.
+#
 # CI caches the result under a hash of this file, so any edit here rebuilds it.
 
 set -Eeuo pipefail
@@ -43,6 +46,7 @@ readonly BUSYBOX_OPTIONS=(
   MOUNT # /init mounts /proc, /sys and /dev
   UMOUNT
   MKDIR
+  SYNC   # write cached data to the disk, when the root is one
   REBOOT # how a guest stops the VM
   POWEROFF
   HALT
@@ -131,8 +135,11 @@ build_busybox() {
 # Lay out the root filesystem: busybox, a link per applet, and /init.
 build_rootfs() {
   rm -rf "${ROOTFS}"
-  mkdir -p "${ROOTFS}"/{bin,sbin,proc,sys,dev}
+  mkdir -p "${ROOTFS}"/{bin,sbin,proc,sys,dev,root}
   make -C "${BUSYBOX_SRC}" CONFIG_PREFIX="${ROOTFS}" install >/dev/null
+  # The kernel runs /init from an initramfs and /sbin/init from a disk. One
+  # script serves both.
+  ln -s ../init "${ROOTFS}/sbin/init"
 
   # /init is the first program the kernel runs. /dev/console already exists
   # in the kernel's built-in root, and devtmpfs replaces it with the full set.
@@ -141,6 +148,11 @@ build_rootfs() {
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev
+
+# On a disk root there was no /dev/console when the kernel started this
+# script, so it has no input or output yet. In an initramfs this changes
+# nothing.
+exec </dev/console >/dev/console 2>&1
 
 echo
 echo "naos guest: busybox shell on ttyS0."
