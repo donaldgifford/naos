@@ -15,6 +15,8 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Build a busybox guest image
 - Send keyboard input to the guest
 - Add the MMIO bus and the virtio-mmio register file
+- Add the virtio-mmio queue registers
+- Serve requests from a virtqueue
 
 ### Bug Fixes
 

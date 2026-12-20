@@ -255,22 +255,42 @@ configuration the guest programs through the transport registers.
 
 #### Tasks
 
-- [ ] Add `virtio-queue` 0.17.0 and `virtio-bindings` 0.2.7 to `Cargo.toml`,
+- [x] Add `virtio-queue` 0.17.0 and `virtio-bindings` 0.2.7 to `Cargo.toml`,
       each with a one-line rationale comment matching the crate's house style.
-- [ ] In the transport, decode QueueSel/QueueNumMax/QueueNum/QueueReady and the
+      `virtio-queue` is also a dev-dependency with its `test-utils` feature,
+      for `MockSplitQueue`. The transport's status bits and register offsets
+      now come from `virtio-bindings`.
+- [x] In the transport, decode QueueSel/QueueNumMax/QueueNum/QueueReady and the
       `Queue{Desc,Driver,Device}{Low,High}` register pairs into the `QueueT`
       setters (`set_size`, `set_desc_table_address`, `set_avail_ring_address`,
       `set_used_ring_address`, `set_ready`), assembling the 64-bit addresses from
-      the low/high halves.
-- [ ] Hold one `Queue` per device slot (single split virtqueue for the
-      substrate) and confirm it composes with `GuestMemoryMmap` at
-      `vm-memory` 0.17.1.
-- [ ] Add a helper that walks a `DescriptorChain`, honoring `VIRTQ_DESC_F_NEXT`
+      the low/high halves. Queue registers are writable only between
+      `FEATURES_OK` and `DRIVER_OK`, and a reset returns every queue to its
+      defaults.
+- [x] Hold the device's queues in the transport and confirm they compose with
+      `GuestMemoryMmap` at `vm-memory` 0.17.1. The transport holds one `Queue`
+      per entry of the new trait method `queue_max_sizes`, not a single queue:
+      the count comes from the device, and virtio-net needs two.
+- [x] Add a helper that walks a `DescriptorChain`, honoring `VIRTQ_DESC_F_NEXT`
       and `VIRTQ_DESC_F_WRITE`, and publishes `(head, len)` to the used ring via
-      `add_used`.
-- [ ] Write unit tests: back a `GuestMemoryMmap` with hand-built descriptor
+      `add_used`: `serve_requests` in `src/virtio/queue.rs`. It hands each
+      request to a closure as a `Reader` over the readable buffers and a
+      `Writer` over the writable ones.
+- [x] Write unit tests: back a `GuestMemoryMmap` with hand-built descriptor
       chains and assert `NEXT`/`WRITE` flags are honored, the right `(head, len)`
       lands in the used ring, and a malformed chain is rejected — no `/dev/kvm`.
+
+Notes from this phase:
+
+- A malformed chain is returned to the driver with a length of zero and never
+  reaches the device. `virtio-queue` lets two kinds through that the
+  specification forbids, so `queue.rs` checks for them itself: a readable
+  buffer after a writable one, and a chain cut short by a loop or by an index
+  outside the table.
+- `serve_requests` has no caller outside tests until Phase 5, so `queue.rs`
+  carries the same `expect(dead_code)` as the two items from Phase 1.
+- `virtio-queue` 0.17 takes `&GuestMemoryMmap` directly. It does not need
+  `GuestMemoryAtomic`: see the note on Open Question 4.
 
 #### Success Criteria
 
@@ -433,9 +453,12 @@ it.
 **Decision:** a — share guest memory with the backend as `GuestMemoryAtomic<GuestMemoryMmap>`, confirming it composes with the single-region build and leaves `kernel::load`/`boot` (which take `&GuestMemoryMmap`) undisturbed.
 
 **Note, 2026-12-20:** IMPL-0001 already shares the memory with the vCPU thread
-as `Arc<GuestMemoryMmap>`, which is option b's shape. Check when Phase 2 lands
-whether `virtio-queue` 0.17 needs the atomic wrapper at all; if it does not,
-the `Arc` is enough and this decision should be revisited.
+as `Arc<GuestMemoryMmap>`, which is option b's shape. Phase 2 confirmed that
+`virtio-queue` 0.17 does not need the atomic wrapper: `pop_descriptor_chain`
+and `add_used` take `&GuestMemoryMmap`. The wrapper exists so that a VMM can
+swap the memory map while devices run, which naos does not do. Phases 2 and 3
+therefore use `Arc<GuestMemoryMmap>`, and **this decision was not
+implemented**. It is the owner's to confirm or reverse.
 
 ### 5. What the minimal test device should be
 

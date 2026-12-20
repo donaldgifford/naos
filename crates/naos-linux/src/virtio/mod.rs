@@ -10,6 +10,8 @@
 //
 //   transport.rs   the register block, as the guest's driver sees it
 //   device.rs      the trait a device implements to sit behind a transport
+//   queue.rs       taking requests off a virtqueue and handing them back
 
 pub mod device;
+pub mod queue;
 pub mod transport;
