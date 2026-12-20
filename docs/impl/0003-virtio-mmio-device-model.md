@@ -307,24 +307,51 @@ plus device as a coarse `Arc<Mutex<dyn VirtioDevice>>` with an atomic
 
 #### Tasks
 
-- [ ] Add `src/virtio/device.rs` with the `VirtioDevice` trait (`device_type`,
+- [x] Add `src/virtio/device.rs` with the `VirtioDevice` trait (`device_type`,
       `device_features`, `ack_features`, `queue_max_sizes`, `read_config`,
       `write_config`, `activate`, `process_queue`) — defined in-crate, since the
-      rust-vmm `virtio-device` crate is unpublished (see Open Questions).
-- [ ] Add an `Interrupt` wrapping the device's irqfd `EventFd` plus the shared
-      `Arc<AtomicU32>` `InterruptStatus`; `signal()` sets the used-buffer bit and
-      writes the eventfd.
-- [ ] Drive `activate` exactly once on the `DRIVER_OK` status transition, handing
+      rust-vmm `virtio-device` crate is unpublished (see Open Questions). The
+      file exists since Phase 1; this phase adds the last four methods and
+      `reset`.
+- [x] Add an `Interrupt` wrapping the device's irqfd `EventFd` plus the shared
+      `Arc<AtomicU32>` `InterruptStatus`; `signal_used_buffer()` sets the
+      used-buffer bit and writes the eventfd. `signal_config_change()` does the
+      same with the other bit.
+- [x] Drive `activate` exactly once on the `DRIVER_OK` status transition, handing
       the device its `Queue`(s), guest memory, and `Interrupt`; reset on a `0`
-      write to `Status`.
-- [ ] Register the QueueNotify `ioeventfd` (`VmFd::register_ioevent`, datamatch on
+      write to `Status`. The transport also serves `InterruptStatus`,
+      `InterruptACK`, `ConfigGeneration` and the configuration space at
+      `0x100`.
+- [x] Register the QueueNotify `ioeventfd` (`VmFd::register_ioevent`, datamatch on
       queue index at the device's `0x050` register) and the GSI `irqfd`
       (`VmFd::register_irqfd`, as `serial::register_irq` does for GSI 4) and
       subscribe `process_queue` to the event loop by passing a subscriber to
-      `event_loop::spawn`.
-- [ ] Write tests: `activate` fires exactly once on `DRIVER_OK` and a `0` write
+      `event_loop::spawn`: `QueueNotifier` in `src/virtio/notify.rs`.
+- [x] Write tests: `activate` fires exactly once on `DRIVER_OK` and a `0` write
       resets (no KVM); `register_ioevent` and `register_irqfd` succeed against a
       real `VmFd` (KVM-gated, skips cleanly without `/dev/kvm`).
+
+Notes from this phase:
+
+- The trait has one method the plan did not list, `reset`. A device holds its
+  queues after `activate`, so the transport has to be able to take them back.
+- The device is given a copy of each queue at `activate`, made with
+  `Queue::state`. The transport keeps its own, which go on answering the queue
+  registers. Only the device's copies move.
+- The lock is around the transport, which owns the device as a
+  `Box<dyn VirtioDevice>`: `Arc<Mutex<MmioTransport>>`, not the
+  `Arc<Mutex<dyn VirtioDevice>>` of the phase summary. One lock covers both.
+- `process_queue` returns a `Result`. On an error the transport sets
+  `DEVICE_NEEDS_RESET` and raises the configuration-change interrupt, which
+  completes the handling the Phase 1 note deferred.
+- The KVM-gated tests go further than "the registrations succeed". A guest
+  writes `QueueNotify` and the test waits for the device to be asked to serve
+  that queue on the event-loop thread. For the interrupt, the test signals
+  and then reads the in-kernel interrupt controller to see line 5 pending.
+  No test has a guest take the interrupt: that needs a guest driver, which
+  arrives with virtio-blk in IMPL-0004.
+- `QueueNotifier` and three transport methods have no caller outside tests
+  until Phase 4.
 
 #### Success Criteria
 
