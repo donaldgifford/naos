@@ -18,11 +18,24 @@
 //   0x014  DeviceFeaturesSel   W   which 32 bits: 0 is low, 1 is high
 //   0x020  DriverFeatures      W   32 bits of the accepted features
 //   0x024  DriverFeaturesSel   W   which 32 bits
+//   0x030  QueueSel            W   which queue the queue registers mean
+//   0x034  QueueNumMax         R   the largest size that queue may have
+//   0x038  QueueNum            W   the size the driver chose
+//   0x044  QueueReady          RW  1 once the driver has set the queue up
 //   0x070  Status              RW  the status handshake
+//   0x080  QueueDescLow/High   W   where the descriptor table is
+//   0x090  QueueDriverLow/High W   where the available ring is
+//   0x0a0  QueueDeviceLow/High W   where the used ring is
 //
-// The queue and interrupt registers arrive with IMPL-0003 Phases 2 and 3.
-// Until then they read as zero and ignore writes, like any register this file
-// does not know.
+// The interrupt registers arrive with IMPL-0003 Phase 3. Until then they read
+// as zero and ignore writes, like any register this file does not know.
+//
+// Queues
+// ------
+// A virtqueue is three structures that the driver allocates in guest memory:
+// see `queue.rs`. The driver tells the device where they are through the queue
+// registers, one queue at a time, after the features are settled and before
+// DRIVER_OK. The transport records that in a `virtio_queue::Queue` per queue.
 //
 // The status handshake (virtio 1.2 sections 2.1 and 3.1.1)
 // ---------------------------------------------------------
@@ -41,40 +54,40 @@
 // Any other change is a driver bug. The device answers it by setting
 // DEVICE_NEEDS_RESET, after which only a reset is accepted.
 
+use anyhow::{Context, Result};
+use virtio_bindings::virtio_config::VIRTIO_F_VERSION_1 as VERSION_1_BIT;
+use virtio_bindings::virtio_mmio as reg;
+use virtio_queue::{Queue, QueueT};
+
 use super::device::VirtioDevice;
 
 /// Status bits (virtio 1.2 section 2.1).
 pub mod status {
+    use virtio_bindings::virtio_config as bits;
+
     /// The guest has noticed the device.
-    pub const ACKNOWLEDGE: u32 = 1;
+    pub const ACKNOWLEDGE: u32 = bits::VIRTIO_CONFIG_S_ACKNOWLEDGE;
     /// The guest has a driver for the device.
-    pub const DRIVER: u32 = 2;
+    pub const DRIVER: u32 = bits::VIRTIO_CONFIG_S_DRIVER;
     /// The driver is set up and the device may run.
-    pub const DRIVER_OK: u32 = 4;
+    pub const DRIVER_OK: u32 = bits::VIRTIO_CONFIG_S_DRIVER_OK;
     /// The driver has finished choosing features.
-    pub const FEATURES_OK: u32 = 8;
+    pub const FEATURES_OK: u32 = bits::VIRTIO_CONFIG_S_FEATURES_OK;
     /// The device hit an error it cannot recover from without a reset.
-    pub const DEVICE_NEEDS_RESET: u32 = 64;
+    pub const DEVICE_NEEDS_RESET: u32 = bits::VIRTIO_CONFIG_S_NEEDS_RESET;
     /// The driver has given up on the device.
-    pub const FAILED: u32 = 128;
+    pub const FAILED: u32 = bits::VIRTIO_CONFIG_S_FAILED;
 }
+
+/// The states the handshake passes through, as values of `Status`.
+const ACKNOWLEDGED: u32 = status::ACKNOWLEDGE;
+const HAS_DRIVER: u32 = ACKNOWLEDGED | status::DRIVER;
+const FEATURES_CHOSEN: u32 = HAS_DRIVER | status::FEATURES_OK;
+const RUNNING: u32 = FEATURES_CHOSEN | status::DRIVER_OK;
 
 /// Feature bit 32: the device follows virtio 1.0 or later. A version 2
 /// transport requires the driver to accept it.
-pub const VIRTIO_F_VERSION_1: u64 = 1 << 32;
-
-/// Register offsets (virtio 1.2 section 4.2.2).
-mod reg {
-    pub const MAGIC_VALUE: u64 = 0x000;
-    pub const VERSION: u64 = 0x004;
-    pub const DEVICE_ID: u64 = 0x008;
-    pub const VENDOR_ID: u64 = 0x00c;
-    pub const DEVICE_FEATURES: u64 = 0x010;
-    pub const DEVICE_FEATURES_SEL: u64 = 0x014;
-    pub const DRIVER_FEATURES: u64 = 0x020;
-    pub const DRIVER_FEATURES_SEL: u64 = 0x024;
-    pub const STATUS: u64 = 0x070;
-}
+pub const VIRTIO_F_VERSION_1: u64 = 1 << VERSION_1_BIT;
 
 /// `MagicValue`: the bytes "virt".
 const MAGIC: u32 = u32::from_le_bytes(*b"virt");
@@ -93,21 +106,54 @@ pub struct MmioTransport {
     driver_features: u64,
     /// The `Status` register.
     status: u32,
+    /// `QueueSel`, as last written.
+    queue_sel: u32,
+    /// The device's queues, in the order of `VirtioDevice::queue_max_sizes`.
+    queues: Vec<Queue>,
 }
 
 impl MmioTransport {
     /// Put `device` behind a register block, in the reset state.
+    ///
+    /// Fails if the device asks for a queue size that is not a power of two.
     #[cfg_attr(
         not(test),
         expect(dead_code, reason = "no device is created until IMPL-0003 Phase 4")
     )]
-    pub fn new(device: Box<dyn VirtioDevice>) -> Self {
-        Self {
+    pub fn new(device: Box<dyn VirtioDevice>) -> Result<Self> {
+        let queues = device
+            .queue_max_sizes()
+            .iter()
+            .map(|&max_size| Queue::new(max_size))
+            .collect::<Result<Vec<_>, _>>()
+            .context("A virtio device asked for an invalid queue size")?;
+        Ok(Self {
             device,
             device_features_sel: 0,
             driver_features_sel: 0,
             driver_features: 0,
             status: 0,
+            queue_sel: 0,
+            queues,
+        })
+    }
+
+    /// The queue that `QueueSel` names, if the device has one there.
+    fn selected_queue(&self) -> Option<&Queue> {
+        self.queues.get(usize::try_from(self.queue_sel).ok()?)
+    }
+
+    /// Change the selected queue's setup, if this is the time for it: after
+    /// `FEATURES_OK` and before `DRIVER_OK`.
+    fn configure_queue(&mut self, configure: impl FnOnce(&mut Queue)) {
+        if self.status != FEATURES_CHOSEN {
+            return;
+        }
+        let Ok(index) = usize::try_from(self.queue_sel) else {
+            return;
+        };
+        if let Some(queue) = self.queues.get_mut(index) {
+            configure(queue);
         }
     }
 
@@ -121,13 +167,23 @@ impl MmioTransport {
     /// Registers are 32 bits wide and must be read whole (virtio 1.2 section
     /// 4.2.2.2). Any other access reads as zero.
     pub fn read(&self, offset: u64, data: &mut [u8]) {
-        let value = match offset {
-            reg::MAGIC_VALUE => MAGIC,
-            reg::VERSION => VERSION,
-            reg::DEVICE_ID => self.device.device_type(),
-            reg::VENDOR_ID => VENDOR_ID,
-            reg::DEVICE_FEATURES => window(self.offered_features(), self.device_features_sel),
-            reg::STATUS => self.status,
+        let value = match u32::try_from(offset) {
+            Ok(reg::VIRTIO_MMIO_MAGIC_VALUE) => MAGIC,
+            Ok(reg::VIRTIO_MMIO_VERSION) => VERSION,
+            Ok(reg::VIRTIO_MMIO_DEVICE_ID) => self.device.device_type(),
+            Ok(reg::VIRTIO_MMIO_VENDOR_ID) => VENDOR_ID,
+            Ok(reg::VIRTIO_MMIO_DEVICE_FEATURES) => {
+                window(self.offered_features(), self.device_features_sel)
+            }
+            // A queue the device does not have reads as size zero, which is
+            // how the driver learns how many queues there are.
+            Ok(reg::VIRTIO_MMIO_QUEUE_NUM_MAX) => self
+                .selected_queue()
+                .map_or(0, |queue| queue.max_size().into()),
+            Ok(reg::VIRTIO_MMIO_QUEUE_READY) => self
+                .selected_queue()
+                .map_or(0, |queue| queue.ready().into()),
+            Ok(reg::VIRTIO_MMIO_STATUS) => self.status,
             _ => 0,
         };
         match <&mut [u8; 4]>::try_from(&mut *data) {
@@ -145,18 +201,51 @@ impl MmioTransport {
             return;
         };
         let value = u32::from_le_bytes(bytes);
+        let Ok(offset) = u32::try_from(offset) else {
+            return;
+        };
         match offset {
-            reg::DEVICE_FEATURES_SEL => self.device_features_sel = value,
-            reg::DRIVER_FEATURES_SEL => self.driver_features_sel = value,
-            reg::DRIVER_FEATURES => self.write_driver_features(value),
-            reg::STATUS => self.write_status(value),
+            reg::VIRTIO_MMIO_DEVICE_FEATURES_SEL => self.device_features_sel = value,
+            reg::VIRTIO_MMIO_DRIVER_FEATURES_SEL => self.driver_features_sel = value,
+            reg::VIRTIO_MMIO_DRIVER_FEATURES => self.write_driver_features(value),
+            reg::VIRTIO_MMIO_STATUS => self.write_status(value),
+            reg::VIRTIO_MMIO_QUEUE_SEL => self.queue_sel = value,
+            // A size that does not fit, is not a power of two, or is larger
+            // than QueueNumMax leaves the size as it was.
+            reg::VIRTIO_MMIO_QUEUE_NUM => {
+                if let Ok(size) = u16::try_from(value) {
+                    self.configure_queue(|queue| queue.set_size(size));
+                }
+            }
+            reg::VIRTIO_MMIO_QUEUE_READY => {
+                self.configure_queue(|queue| queue.set_ready(value == 1));
+            }
+            // Each address is 64 bits, written as two halves in either order.
+            reg::VIRTIO_MMIO_QUEUE_DESC_LOW => {
+                self.configure_queue(|queue| queue.set_desc_table_address(Some(value), None));
+            }
+            reg::VIRTIO_MMIO_QUEUE_DESC_HIGH => {
+                self.configure_queue(|queue| queue.set_desc_table_address(None, Some(value)));
+            }
+            reg::VIRTIO_MMIO_QUEUE_AVAIL_LOW => {
+                self.configure_queue(|queue| queue.set_avail_ring_address(Some(value), None));
+            }
+            reg::VIRTIO_MMIO_QUEUE_AVAIL_HIGH => {
+                self.configure_queue(|queue| queue.set_avail_ring_address(None, Some(value)));
+            }
+            reg::VIRTIO_MMIO_QUEUE_USED_LOW => {
+                self.configure_queue(|queue| queue.set_used_ring_address(Some(value), None));
+            }
+            reg::VIRTIO_MMIO_QUEUE_USED_HIGH => {
+                self.configure_queue(|queue| queue.set_used_ring_address(None, Some(value)));
+            }
             _ => {}
         }
     }
 
     /// The driver may write features only between `DRIVER` and `FEATURES_OK`.
     fn write_driver_features(&mut self, value: u32) {
-        if self.status != status::ACKNOWLEDGE | status::DRIVER {
+        if self.status != HAS_DRIVER {
             return;
         }
         let shift = match self.driver_features_sel {
@@ -169,11 +258,6 @@ impl MmioTransport {
     }
 
     fn write_status(&mut self, value: u32) {
-        const ACKNOWLEDGED: u32 = status::ACKNOWLEDGE;
-        const HAS_DRIVER: u32 = ACKNOWLEDGED | status::DRIVER;
-        const FEATURES_CHOSEN: u32 = HAS_DRIVER | status::FEATURES_OK;
-        const RUNNING: u32 = FEATURES_CHOSEN | status::DRIVER_OK;
-
         if value == 0 {
             self.reset();
             return;
@@ -214,6 +298,10 @@ impl MmioTransport {
         self.driver_features_sel = 0;
         self.driver_features = 0;
         self.status = 0;
+        self.queue_sel = 0;
+        for queue in &mut self.queues {
+            queue.reset();
+        }
     }
 }
 
@@ -240,13 +328,45 @@ fn halves(features: u64) -> [u32; 2] {
 pub mod tests {
     use std::sync::{Arc, Mutex};
 
-    use super::{MAGIC, MmioTransport, VENDOR_ID, VIRTIO_F_VERSION_1, halves, reg, status};
+    use virtio_queue::QueueT;
+
+    use super::{
+        FEATURES_CHOSEN, MAGIC, MmioTransport, RUNNING, VENDOR_ID, VIRTIO_F_VERSION_1, halves,
+        status,
+    };
     use crate::virtio::device::VirtioDevice;
 
-    /// A device with a type and features, that records what was accepted.
+    /// Register offsets, under the names the specification gives them.
+    mod reg {
+        use virtio_bindings::virtio_mmio as raw;
+
+        pub const MAGIC_VALUE: u64 = raw::VIRTIO_MMIO_MAGIC_VALUE as u64;
+        pub const VERSION: u64 = raw::VIRTIO_MMIO_VERSION as u64;
+        pub const DEVICE_ID: u64 = raw::VIRTIO_MMIO_DEVICE_ID as u64;
+        pub const VENDOR_ID: u64 = raw::VIRTIO_MMIO_VENDOR_ID as u64;
+        pub const DEVICE_FEATURES: u64 = raw::VIRTIO_MMIO_DEVICE_FEATURES as u64;
+        pub const DEVICE_FEATURES_SEL: u64 = raw::VIRTIO_MMIO_DEVICE_FEATURES_SEL as u64;
+        pub const DRIVER_FEATURES: u64 = raw::VIRTIO_MMIO_DRIVER_FEATURES as u64;
+        pub const DRIVER_FEATURES_SEL: u64 = raw::VIRTIO_MMIO_DRIVER_FEATURES_SEL as u64;
+        pub const QUEUE_SEL: u64 = raw::VIRTIO_MMIO_QUEUE_SEL as u64;
+        pub const QUEUE_NUM_MAX: u64 = raw::VIRTIO_MMIO_QUEUE_NUM_MAX as u64;
+        pub const QUEUE_NUM: u64 = raw::VIRTIO_MMIO_QUEUE_NUM as u64;
+        pub const QUEUE_READY: u64 = raw::VIRTIO_MMIO_QUEUE_READY as u64;
+        pub const STATUS: u64 = raw::VIRTIO_MMIO_STATUS as u64;
+        pub const QUEUE_DESC_LOW: u64 = raw::VIRTIO_MMIO_QUEUE_DESC_LOW as u64;
+        pub const QUEUE_DESC_HIGH: u64 = raw::VIRTIO_MMIO_QUEUE_DESC_HIGH as u64;
+        pub const QUEUE_DRIVER_LOW: u64 = raw::VIRTIO_MMIO_QUEUE_AVAIL_LOW as u64;
+        pub const QUEUE_DRIVER_HIGH: u64 = raw::VIRTIO_MMIO_QUEUE_AVAIL_HIGH as u64;
+        pub const QUEUE_DEVICE_LOW: u64 = raw::VIRTIO_MMIO_QUEUE_USED_LOW as u64;
+        pub const QUEUE_DEVICE_HIGH: u64 = raw::VIRTIO_MMIO_QUEUE_USED_HIGH as u64;
+    }
+
+    /// A device with a type, features and queues, that records what was
+    /// accepted.
     pub struct MockDevice {
         pub device_type: u32,
         pub features: u64,
+        pub queue_max_sizes: Vec<u16>,
         /// Every value passed to `ack_features`, in order.
         pub acked: Arc<Mutex<Vec<u64>>>,
     }
@@ -256,6 +376,7 @@ pub mod tests {
             Self {
                 device_type,
                 features,
+                queue_max_sizes: vec![256, 64],
                 acked: Arc::default(),
             }
         }
@@ -271,6 +392,9 @@ pub mod tests {
         fn ack_features(&mut self, features: u64) {
             self.acked.lock().unwrap().push(features);
         }
+        fn queue_max_sizes(&self) -> &[u16] {
+            &self.queue_max_sizes
+        }
     }
 
     /// Two device-specific feature bits, one in each half of the 64.
@@ -281,7 +405,7 @@ pub mod tests {
     fn transport(features: u64) -> (MmioTransport, Arc<Mutex<Vec<u64>>>) {
         let device = MockDevice::new(2, features);
         let acked = Arc::clone(&device.acked);
-        (MmioTransport::new(Box::new(device)), acked)
+        (MmioTransport::new(Box::new(device)).unwrap(), acked)
     }
 
     fn read(transport: &MmioTransport, offset: u64) -> u32 {
@@ -308,8 +432,13 @@ pub mod tests {
         write(transport, reg::STATUS, status::ACKNOWLEDGE | status::DRIVER);
     }
 
-    const FEATURES_CHOSEN: u32 = status::ACKNOWLEDGE | status::DRIVER | status::FEATURES_OK;
-    const RUNNING: u32 = FEATURES_CHOSEN | status::DRIVER_OK;
+    /// Walk the handshake to `FEATURES_OK`, where queues are set up.
+    fn choose_features(transport: &mut MmioTransport) {
+        acknowledge(transport);
+        write_features(transport, VIRTIO_F_VERSION_1);
+        write(transport, reg::STATUS, FEATURES_CHOSEN);
+        assert_eq!(read(transport, reg::STATUS), FEATURES_CHOSEN);
+    }
 
     #[test]
     fn identity_registers_read_back() {
@@ -563,5 +692,115 @@ pub mod tests {
             status::ACKNOWLEDGE | status::DRIVER
         );
         assert_eq!(acked.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_device_with_an_invalid_queue_size_is_refused() {
+        for bad in [0, 3, 100] {
+            let mut device = MockDevice::new(2, 0);
+            device.queue_max_sizes = vec![256, bad];
+            assert!(MmioTransport::new(Box::new(device)).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn queue_num_max_reports_each_queue_and_zero_past_the_last() {
+        let (mut transport, _) = transport(0);
+        // QueueSel starts at 0, and can be read at any point in the handshake.
+        assert_eq!(read(&transport, reg::QUEUE_NUM_MAX), 256);
+        write(&mut transport, reg::QUEUE_SEL, 1);
+        assert_eq!(read(&transport, reg::QUEUE_NUM_MAX), 64);
+        for missing in [2, u32::MAX] {
+            write(&mut transport, reg::QUEUE_SEL, missing);
+            assert_eq!(read(&transport, reg::QUEUE_NUM_MAX), 0);
+            assert_eq!(read(&transport, reg::QUEUE_READY), 0);
+        }
+    }
+
+    #[test]
+    fn the_driver_sets_up_the_selected_queue() {
+        let (mut transport, _) = transport(0);
+        choose_features(&mut transport);
+
+        write(&mut transport, reg::QUEUE_SEL, 1);
+        write(&mut transport, reg::QUEUE_NUM, 32);
+        // The high half first, to show the order does not matter.
+        write(&mut transport, reg::QUEUE_DESC_HIGH, 0x1);
+        write(&mut transport, reg::QUEUE_DESC_LOW, 0x2000_0000);
+        write(&mut transport, reg::QUEUE_DRIVER_LOW, 0x3000_0000);
+        write(&mut transport, reg::QUEUE_DRIVER_HIGH, 0x4);
+        write(&mut transport, reg::QUEUE_DEVICE_LOW, 0x5000_0000);
+        write(&mut transport, reg::QUEUE_DEVICE_HIGH, 0x6);
+        assert_eq!(read(&transport, reg::QUEUE_READY), 0);
+        write(&mut transport, reg::QUEUE_READY, 1);
+        assert_eq!(read(&transport, reg::QUEUE_READY), 1);
+
+        let queue = &transport.queues[1];
+        assert_eq!(queue.size(), 32);
+        assert_eq!(queue.desc_table(), 0x1_2000_0000);
+        assert_eq!(queue.avail_ring(), 0x4_3000_0000);
+        assert_eq!(queue.used_ring(), 0x6_5000_0000);
+        assert!(queue.ready());
+
+        // The other queue was not touched.
+        assert!(!transport.queues[0].ready());
+        assert_eq!(transport.queues[0].size(), 256);
+    }
+
+    #[test]
+    fn an_invalid_queue_size_is_ignored() {
+        let (mut transport, _) = transport(0);
+        choose_features(&mut transport);
+        write(&mut transport, reg::QUEUE_NUM, 32);
+        // Not a power of two, larger than QueueNumMax, larger than 16 bits.
+        for bad in [0, 33, 512, 0x1_0020] {
+            write(&mut transport, reg::QUEUE_NUM, bad);
+            assert_eq!(transport.queues[0].size(), 32, "{bad}");
+        }
+    }
+
+    #[test]
+    fn queues_can_be_set_up_only_between_features_ok_and_driver_ok() {
+        fn try_setup(transport: &mut MmioTransport) {
+            write(transport, reg::QUEUE_NUM, 32);
+            write(transport, reg::QUEUE_DESC_LOW, 0x1000);
+            write(transport, reg::QUEUE_READY, 1);
+        }
+        fn untouched(transport: &MmioTransport) -> bool {
+            let queue = &transport.queues[0];
+            queue.size() == 256 && queue.desc_table() != 0x1000 && !queue.ready()
+        }
+
+        // Before FEATURES_OK.
+        let (mut early, _) = transport(0);
+        try_setup(&mut early);
+        acknowledge(&mut early);
+        try_setup(&mut early);
+        assert!(untouched(&early));
+
+        // After DRIVER_OK.
+        let (mut late, _) = transport(0);
+        choose_features(&mut late);
+        write(&mut late, reg::STATUS, RUNNING);
+        try_setup(&mut late);
+        assert!(untouched(&late));
+    }
+
+    #[test]
+    fn a_reset_returns_the_queues_to_their_defaults() {
+        let (mut transport, _) = transport(0);
+        choose_features(&mut transport);
+        write(&mut transport, reg::QUEUE_SEL, 1);
+        write(&mut transport, reg::QUEUE_NUM, 32);
+        write(&mut transport, reg::QUEUE_DESC_LOW, 0x1000);
+        write(&mut transport, reg::QUEUE_READY, 1);
+
+        write(&mut transport, reg::STATUS, 0);
+        // QueueSel is back at 0, and queue 1 is as new.
+        assert_eq!(read(&transport, reg::QUEUE_NUM_MAX), 256);
+        let queue = &transport.queues[1];
+        assert_eq!(queue.size(), 64);
+        assert_ne!(queue.desc_table(), 0x1000);
+        assert!(!queue.ready());
     }
 }

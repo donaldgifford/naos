@@ -22,4 +22,8 @@ pub trait VirtioDevice: Send {
     /// The features the driver accepted: a subset of what was offered. Called
     /// once per negotiation, when the driver sets `FEATURES_OK`.
     fn ack_features(&mut self, features: u64);
+
+    /// The largest size each of the device's queues may have. Its length is
+    /// the number of queues. Each size must be a power of two, at most 32768.
+    fn queue_max_sizes(&self) -> &[u16];
 }

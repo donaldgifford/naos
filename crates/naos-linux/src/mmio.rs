@@ -119,10 +119,8 @@ mod tests {
 
     /// A transport whose `DeviceID` register reads `device_type`.
     fn device(device_type: u32) -> Device {
-        Arc::new(Mutex::new(MmioTransport::new(Box::new(MockDevice::new(
-            device_type,
-            0,
-        )))))
+        let device = Box::new(MockDevice::new(device_type, 0));
+        Arc::new(Mutex::new(MmioTransport::new(device).unwrap()))
     }
 
     fn read(bus: &MmioBus, addr: u64) -> u32 {
