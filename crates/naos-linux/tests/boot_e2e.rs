@@ -278,6 +278,108 @@ fn busybox_initramfs_runs_commands() {
     );
 }
 
+// The guest finds a virtio device through the `virtio_mmio.device=` parameter
+// that naos adds to the command line, then reads the device's registers.
+// Nothing in Linux drives the test device, so the kernel stops after
+// acknowledging it. That is still every step of discovery: the parameter, the
+// address, and register reads and writes through KVM to the transport.
+#[test]
+fn a_guest_finds_the_virtio_test_device() {
+    let kernel = kernel_path();
+    let initramfs = busybox_initramfs_path();
+    if !kvm_accessible() || !kernel.exists() || !initramfs.exists() {
+        eprintln!(
+            "skipping boot_e2e: needs /dev/kvm access, a kernel at {}, and an initramfs at {}",
+            kernel.display(),
+            initramfs.display()
+        );
+        return;
+    }
+
+    // The guest's own view of the device, from sysfs.
+    let script = "mount -t sysfs sysfs /sys && cd /sys/bus/virtio/devices/virtio0 \
+                  && echo device=$(cat device) vendor=$(cat vendor) status=$(cat status) \
+                  && echo guest-ok; reboot -f";
+    let cmdline = format!("console=ttyS0 reboot=k pci=off rdinit=/bin/sh -- -c \"{script}\"");
+
+    let output = Command::new("timeout")
+        .arg(GUEST_TIMEOUT_SECS)
+        .arg(env!("CARGO_BIN_EXE_naos-linux"))
+        .args(["--kernel", kernel.to_str().unwrap()])
+        .args(["--initramfs", initramfs.to_str().unwrap()])
+        .args(["--cmdline", &cmdline])
+        .arg("--virtio-test-device")
+        .output()
+        .expect("failed to spawn naos-linux");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for expected in [
+        // The kernel read the parameter: slot 0, interrupt 5.
+        "virtio-mmio: Registering device virtio-mmio.0 at 0xd0000000-0xd0000fff, IRQ 5.",
+        // The device's type, naos's vendor ID ("naos" as a little-endian
+        // number), and a status of ACKNOWLEDGE: the kernel reset the device
+        // and then wrote that it had seen it.
+        "device=0xffff vendor=0x736f616e status=0x00000001",
+        "guest-ok",
+    ] {
+        assert!(
+            stdout.lines().any(|line| line.contains(expected)),
+            "missing {expected:?} in guest output\n--- stdout ---\n{stdout}"
+        );
+    }
+    // The script still ran, so the parameter did not end up after the `--`.
+    assert!(
+        output.status.success(),
+        "expected a clean exit, got {:?}\n--- stdout ---\n{stdout}",
+        output.status
+    );
+}
+
+// Without the flag there is no device, and nothing about virtio on the
+// command line the guest sees.
+#[test]
+fn a_guest_without_the_flag_has_no_virtio_device() {
+    let kernel = kernel_path();
+    let initramfs = busybox_initramfs_path();
+    if !kvm_accessible() || !kernel.exists() || !initramfs.exists() {
+        eprintln!(
+            "skipping boot_e2e: needs /dev/kvm access, a kernel at {}, and an initramfs at {}",
+            kernel.display(),
+            initramfs.display()
+        );
+        return;
+    }
+
+    let script = "mount -t sysfs sysfs /sys && mount -t proc proc /proc \
+                  && echo cmdline=$(cat /proc/cmdline) \
+                  && echo devices=[$(ls /sys/bus/virtio/devices)] && echo guest-ok; reboot -f";
+    let cmdline = format!("console=ttyS0 reboot=k pci=off rdinit=/bin/sh -- -c \"{script}\"");
+
+    let output = Command::new("timeout")
+        .arg(GUEST_TIMEOUT_SECS)
+        .arg(env!("CARGO_BIN_EXE_naos-linux"))
+        .args(["--kernel", kernel.to_str().unwrap()])
+        .args(["--initramfs", initramfs.to_str().unwrap()])
+        .args(["--cmdline", &cmdline])
+        .output()
+        .expect("failed to spawn naos-linux");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    // The bus exists, because the driver is built in, and it is empty. The
+    // image's busybox has no `wc`, so the listing itself is the count.
+    for expected in ["cmdline=console=ttyS0", "devices=[]", "guest-ok"] {
+        assert!(
+            stdout.lines().any(|line| line.contains(expected)),
+            "missing {expected:?} in guest output\n--- stdout ---\n{stdout}"
+        );
+    }
+    assert!(
+        !stdout.contains("virtio-mmio: Registering"),
+        "a device was announced\n--- stdout ---\n{stdout}"
+    );
+    assert!(output.status.success(), "{:?}", output.status);
+}
+
 /// A guest whose console is a pseudo-terminal, driven the way a person at a
 /// keyboard would drive it.
 struct Console {

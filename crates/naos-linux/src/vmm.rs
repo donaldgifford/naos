@@ -321,18 +321,26 @@ pub fn join_thread(handle: JoinHandle<Result<()>>, name: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
+    use std::sync::{Arc, Mutex};
     use std::thread;
     use std::time::{Duration, Instant};
 
+    use kvm_bindings::kvm_dtable;
     use kvm_ioctls::{Kvm, VmFd};
+    use virtio_bindings::virtio_mmio as reg;
+    use vm_memory::{Bytes, GuestAddress};
 
     use super::{attach_devices, join_thread};
+    use crate::event_loop::{self, ExitNotifier, exit_event};
     use crate::virtio::device::VirtioDevice;
     use crate::virtio::notify::tests::pending_interrupts;
     use crate::virtio::slot::{self, Slot};
+    use crate::virtio::test_device::TestDevice;
+    use crate::virtio::test_device::tests::{ANSWER_ADDR, add_request, bring_up, queue, used};
     use crate::virtio::transport::tests::{MockDevice, memory};
     use crate::virtio::transport::{self};
+    use crate::{boot, memory as guest_memory, vcpu};
 
     /// A VM, with or without an interrupt controller. Returns `None`, so
     /// that the test can skip, when `/dev/kvm` is not accessible.
@@ -436,5 +444,157 @@ mod tests {
         join_thread(thread::spawn(|| Ok(())), "vCPU").unwrap();
         let error = join_thread(thread::spawn(|| anyhow::bail!("boom")), "vCPU").unwrap_err();
         assert_eq!(error.to_string(), "boom");
+    }
+
+    /// Where the interrupt test's guest keeps its things, all in its 2 MiB
+    /// of RAM and clear of what `boot.rs` writes below 1 MiB.
+    const CODE_ADDR: u64 = 0x10_0000;
+    const IDT_ADDR: u64 = 0x1A_0000;
+    const MARKER_ADDR: u64 = 0x1B_0000;
+    const STACK_TOP: u64 = 0x1F_0000;
+    /// A free page for one more page table.
+    const EXTRA_PD_ADDR: u64 = 0x6000;
+    /// The guest programs its interrupt controller to deliver line N as
+    /// vector 0x20 + N, as every PC operating system does.
+    const VECTOR_BASE: u8 = 0x20;
+
+    /// A guest that plays the last part of a driver: it kicks queue 0 of the
+    /// device at `base`, waits, and when the interrupt arrives stores the
+    /// device's `InterruptStatus` at `MARKER_ADDR` and resets, which ends the
+    /// run. Returns the code and the offset of the interrupt handler in it.
+    ///
+    /// Without the interrupt the guest waits forever: nothing else leads to
+    /// the handler.
+    fn kick_and_wait_guest(base: u64) -> (Vec<u8>, u64) {
+        let notify = base + u64::from(reg::VIRTIO_MMIO_QUEUE_NOTIFY);
+        let interrupt_status = base + u64::from(reg::VIRTIO_MMIO_INTERRUPT_STATUS);
+        let mut code = Vec::new();
+        // Program the first 8259: (port, value) pairs, each written with
+        // `mov al, value; out port, al`.
+        for (port, value) in [
+            (0x20, 0x11),        // start initialising
+            (0x21, VECTOR_BASE), // line N is vector VECTOR_BASE + N
+            (0x21, 0x04),        // the second 8259 hangs off line 2
+            (0x21, 0x01),        // 8086 mode
+            (0x21, 0x00),        // no line masked
+        ] {
+            code.extend([0xB0, value, 0xE6, port]);
+        }
+        code.extend([0xB8, 0, 0, 0, 0]); // mov eax, 0: queue 0
+        code.push(0xA3); // mov [notify], eax
+        code.extend(notify.to_le_bytes());
+        code.push(0xFB); // sti
+        code.extend([0xF4, 0xEB, 0xFD]); // hlt, and back to it if woken
+
+        let handler = u64::try_from(code.len()).unwrap();
+        code.push(0xA1); // mov eax, [interrupt_status]
+        code.extend(interrupt_status.to_le_bytes());
+        code.push(0xA3); // mov [marker], eax
+        code.extend(MARKER_ADDR.to_le_bytes());
+        code.extend([0xB0, 0xFE, 0xE6, 0x64]); // keyboard-controller reset
+        code.push(0xF4); // hlt
+        (code, handler)
+    }
+
+    // The whole path with a guest on the other end: the guest's write to
+    // QueueNotify, KVM's eventfd, the event loop, the device serving the
+    // queue, the device's eventfd, KVM's interrupt controller, and the
+    // guest's interrupt handler. The host sets the device up and queues the
+    // request, which are plain register and memory writes covered elsewhere.
+    #[test]
+    fn a_guest_kick_is_served_and_the_interrupt_reaches_the_guest() {
+        let Ok(kvm) = Kvm::new() else {
+            eprintln!("skipping interrupt test: /dev/kvm not accessible");
+            return;
+        };
+        let vm = kvm.create_vm().unwrap();
+        vm.set_tss_address(0xFFFB_D000).unwrap();
+        vm.create_irq_chip().unwrap();
+        let mem = Arc::new(guest_memory::build(2).unwrap());
+        guest_memory::register(&vm, &mem).unwrap();
+
+        let device: Box<dyn VirtioDevice> = Box::new(TestDevice::default());
+        let (bus, queue_notifiers) = attach_devices(&vm, &mem, vec![device]).unwrap();
+        let slot = Slot::new(0).unwrap();
+
+        // The driver's part, done from the host: bring the device up and
+        // put one request on its queue.
+        let vq = queue(&mem);
+        bring_up(
+            |offset, value| bus.write(slot.base + u64::from(offset), &value.to_le_bytes()),
+            &vq,
+        );
+        add_request(&mem, &vq, b"ping", 16);
+
+        let (code, handler) = kick_and_wait_guest(slot.base);
+        mem.write_slice(&code, GuestAddress(CODE_ADDR)).unwrap();
+        let vcpu = vm.create_vcpu(0).unwrap();
+        boot::set_cpuid(&kvm, &vcpu, 0).unwrap();
+        boot::configure(&vcpu, &mem, CODE_ADDR).unwrap();
+
+        // `boot::configure` maps the first GiB. Map the 2 MiB that hold the
+        // device's registers too: entry 3 of the PDPT covers 3 to 4 GiB.
+        let pdpt_entry = GuestAddress(0x2000 + 3 * 8);
+        mem.write_obj(EXTRA_PD_ADDR | 0x3, pdpt_entry).unwrap();
+        let pd_index = (slot.base - 0xC000_0000) / 0x20_0000;
+        let pd_entry = GuestAddress(EXTRA_PD_ADDR + pd_index * 8);
+        let two_mib_page = slot.base & !0x1F_FFFF;
+        mem.write_obj(two_mib_page | 0x83, pd_entry).unwrap();
+
+        // An interrupt table with one entry, for the device's line: a 64-bit
+        // interrupt gate (type 0x8E) into the code segment (selector 8).
+        let vector = u64::from(VECTOR_BASE) + u64::from(slot.gsi);
+        let target = CODE_ADDR + handler;
+        let gate_low = (target & 0xFFFF) | (0x08 << 16) | (0x8E << 40) | ((target >> 16) << 48);
+        let gate = IDT_ADDR + vector * 16;
+        mem.write_obj(gate_low, GuestAddress(gate)).unwrap();
+        mem.write_obj(target >> 32, GuestAddress(gate + 8)).unwrap();
+        let mut sregs = vcpu.get_sregs().unwrap();
+        sregs.idt = kvm_dtable {
+            base: IDT_ADDR,
+            limit: u16::try_from((vector + 1) * 16 - 1).unwrap(),
+            padding: [0; 3],
+        };
+        vcpu.set_sregs(&sregs).unwrap();
+        // The CPU pushes the interrupted state onto the stack.
+        let mut regs = vcpu.get_regs().unwrap();
+        regs.rsp = STACK_TOP;
+        vcpu.set_regs(&regs).unwrap();
+
+        // Run it the way `Vmm::run` does, without the terminal.
+        let exit_evt = exit_event().unwrap();
+        let event_loop = event_loop::spawn(exit_evt.try_clone().unwrap(), queue_notifiers).unwrap();
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let serial = Arc::new(Mutex::new(crate::serial::create().unwrap()));
+        let guest = vcpu::spawn(
+            vcpu,
+            serial,
+            bus,
+            Arc::clone(&mem),
+            ExitNotifier::new(exit_evt),
+            Arc::clone(&stop_flag),
+        )
+        .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !guest.is_finished() && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(1));
+        }
+        let timed_out = !guest.is_finished();
+        vcpu::stop(&guest, &stop_flag);
+        let guest_result = join_thread(guest, "vCPU");
+        join_thread(event_loop, "event-loop").unwrap();
+        assert!(!timed_out, "the guest never took the interrupt");
+        guest_result.unwrap();
+
+        // The handler ran, and read "a request was returned" from the device.
+        let marker: u32 = mem.read_obj(GuestAddress(MARKER_ADDR)).unwrap();
+        assert_eq!(marker, reg::VIRTIO_MMIO_INT_VRING);
+        // And the request was: four bytes, the input.
+        assert_eq!(used(&vq, 0), (0, 4));
+        let mut answer = [0_u8; 4];
+        mem.read_slice(&mut answer, GuestAddress(ANSWER_ADDR))
+            .unwrap();
+        assert_eq!(&answer, b"ping");
     }
 }
