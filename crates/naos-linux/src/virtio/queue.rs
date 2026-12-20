@@ -25,11 +25,6 @@
 // needs around it, and refuses requests the crate lets through but the
 // specification does not.
 
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the first device arrives in IMPL-0003 Phase 5")
-)]
-
 use anyhow::{Context, Result, ensure};
 use virtio_queue::{DescriptorChain, Queue, QueueOwnedT, QueueT, Reader, Writer};
 use vm_memory::GuestMemoryMmap;

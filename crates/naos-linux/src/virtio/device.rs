@@ -108,10 +108,6 @@ impl Interrupt {
     }
 
     /// The device has returned at least one request through a used ring.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the first device arrives in IMPL-0003 Phase 5")
-    )]
     pub fn signal_used_buffer(&self) -> io::Result<()> {
         self.signal(VIRTIO_MMIO_INT_VRING)
     }

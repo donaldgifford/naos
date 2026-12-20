@@ -13,9 +13,11 @@
 //   queue.rs       taking requests off a virtqueue and handing them back
 //   notify.rs      the eventfds that carry kicks and interrupts through KVM
 //   slot.rs        where devices sit in the guest, and how it finds them
+//   test_device.rs a loopback device, for testing all of the above
 
 pub mod device;
 pub mod notify;
 pub mod queue;
 pub mod slot;
+pub mod test_device;
 pub mod transport;
