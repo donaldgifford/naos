@@ -219,11 +219,21 @@ Then boot it:
 just run --kernel testdata/vmlinux --initramfs testdata/initramfs.cpio.gz
 ```
 
-You get a `#` prompt, but **keyboard input does not reach the guest yet**
-(IMPL-0002 Phases 1 and 2), so the shell waits forever. Stop naos from another
-terminal with `pkill naos-linux`. Until input works, run commands by passing
-them to the shell on the kernel command line. Everything after `--` goes to init
-as arguments:
+You get a `#` prompt in the guest. While naos runs, your terminal is in raw
+mode: every key goes to the guest, including Ctrl-C, which interrupts the
+guest's program and not naos. Ctrl-a is the escape key, as in QEMU:
+
+| Keys            | Effect                       |
+| --------------- | ---------------------------- |
+| `Ctrl-a x`      | Stop the VM. naos exits 0.   |
+| `Ctrl-a Ctrl-a` | Send one Ctrl-a to the guest |
+
+If a signal kills naos (`pkill naos-linux`, for example), it cannot put the
+terminal back. Type `reset` and press Enter, even though you will not see the
+letters.
+
+To run commands without typing, pipe them in, or pass them to the shell on the
+kernel command line. Everything after `--` goes to init as arguments:
 
 ```bash
 just run --kernel testdata/vmlinux --initramfs testdata/initramfs.cpio.gz \
@@ -234,8 +244,9 @@ How a guest stops naos:
 
 - `reboot -f` resets the machine, and naos exits 0. Leaving the shell that
   `/init` started does the same.
+- `Ctrl-a x` stops naos whatever the guest is doing.
 - `poweroff -f` and `halt -f` do **not** stop naos. The guest has no way to
-  power off, so the kernel halts the CPU and naos keeps waiting.
+  power off, so the kernel halts the CPU and naos keeps waiting for `Ctrl-a x`.
 - So does a kernel panic, because the default command line with an initramfs has
   no `panic=1`.
 

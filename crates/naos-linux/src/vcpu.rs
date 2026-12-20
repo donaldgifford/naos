@@ -9,7 +9,9 @@
 //
 // KVM_RUN blocks, so the loop has a thread to itself. Serial output is still
 // handled inline on that thread: it is a synchronous write to stdout. Anything
-// that has to wait for host I/O belongs on the event-loop thread.
+// that has to wait for host I/O belongs on the event-loop thread, and that
+// includes serial input. The two threads share the serial device, so each
+// guest access to a serial port takes its lock.
 //
 // Stopping a running vCPU from the host
 // -------------------------------------
@@ -29,10 +31,9 @@
 // thread can reach the `VcpuFd`. See DESIGN-0001 section 5.
 
 use std::cell::Cell;
-use std::io::Stdout;
 use std::ptr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
 use anyhow::{Context, Result, bail};
@@ -40,12 +41,10 @@ use kvm_bindings::kvm_run;
 use kvm_ioctls::VcpuFd;
 use libc::{c_int, c_void, siginfo_t};
 use vm_memory::GuestMemoryMmap;
-use vm_superio::serial::{NoEvents, Serial};
 use vmm_sys_util::signal::{Killable, register_signal_handler};
 
 use crate::event_loop::ExitNotifier;
-use crate::serial;
-use crate::serial::EventFdTrigger;
+use crate::serial::{self, SerialDevice};
 
 /// The signal that pulls a vCPU thread out of `KVM_RUN`.
 const KICK_SIGNAL: c_int = libc::SIGUSR1;
@@ -118,7 +117,7 @@ pub fn stop(handle: &JoinHandle<Result<()>>, stop_flag: &AtomicBool) {
 /// `stop_flag` through [`stop`] ends the thread from the host side.
 pub fn spawn(
     vcpu: VcpuFd,
-    serial_dev: Serial<EventFdTrigger, NoEvents, Stdout>,
+    serial_dev: Arc<Mutex<SerialDevice>>,
     guest_mem: Arc<GuestMemoryMmap>,
     exit: ExitNotifier,
     stop_flag: Arc<AtomicBool>,
@@ -137,10 +136,9 @@ pub fn spawn(
             // event loop is told. That holds on a panic too.
             let _exit = exit;
             let _guest_mem = guest_mem;
-            let mut serial_dev = serial_dev;
             let mut vcpu = vcpu;
             let _kick_target = KickTarget::register(&mut vcpu);
-            run(&mut vcpu, &mut serial_dev, &stop_flag)
+            run(&mut vcpu, &serial_dev, &stop_flag)
         })
         .context("Failed to spawn the vCPU thread")
 }
@@ -153,7 +151,7 @@ pub fn spawn(
 /// exits, it returns an error describing the exit reason.
 pub fn run(
     vcpu: &mut VcpuFd,
-    serial_dev: &mut Serial<EventFdTrigger, NoEvents, Stdout>,
+    serial_dev: &Mutex<SerialDevice>,
     stop_flag: &AtomicBool,
 ) -> Result<()> {
     // Check before every KVM_RUN, never after: see the header of this file.
@@ -179,7 +177,7 @@ pub fn run(
             // The guest executed `out <port>, <data>` (write to I/O port).
             kvm_ioctls::VcpuExit::IoOut(port, data) => {
                 if serial::is_serial_port(port) {
-                    serial::handle_write(serial_dev, port, data);
+                    serial::handle_write(&mut serial::lock(serial_dev), port, data);
                 } else if is_reset_request(port, data) {
                     // The guest asked the platform to reset. After the panic,
                     // `reboot=k` pulses the 8042 keyboard-controller reset line
@@ -198,7 +196,7 @@ pub fn run(
             // The guest executed `in <port>` (read from I/O port).
             kvm_ioctls::VcpuExit::IoIn(port, data) => {
                 if serial::is_serial_port(port) {
-                    serial::handle_read(serial_dev, port, data);
+                    serial::handle_read(&mut serial::lock(serial_dev), port, data);
                 } else {
                     // Return 0xFF for unknown ports. This is conventional —
                     // on real hardware, reading a non-existent port returns
@@ -255,8 +253,8 @@ fn is_reset_request(port: u16, data: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
     use std::thread::{self, JoinHandle};
     use std::time::Duration;
 
@@ -360,7 +358,7 @@ mod tests {
     /// Start `code` on a vCPU thread. The `VmFd` must outlive the thread.
     fn start(code: &[u8], stop_flag: &Arc<AtomicBool>) -> Option<(VmFd, JoinHandle<Result<()>>)> {
         let (vm, mem, vcpu) = guest(code)?;
-        let serial = crate::serial::create().unwrap();
+        let serial = Arc::new(Mutex::new(crate::serial::create().unwrap()));
         let notifier = ExitNotifier::new(exit_event().unwrap());
         let handle = spawn(vcpu, serial, mem, notifier, Arc::clone(stop_flag)).unwrap();
         Some((vm, handle))
@@ -381,8 +379,8 @@ mod tests {
         let Some((_vm, _mem, mut vcpu)) = guest(&HLT) else {
             return;
         };
-        let mut serial = crate::serial::create().unwrap();
-        run(&mut vcpu, &mut serial, &AtomicBool::new(false)).unwrap();
+        let serial = Mutex::new(crate::serial::create().unwrap());
+        run(&mut vcpu, &serial, &AtomicBool::new(false)).unwrap();
     }
 
     #[test]
@@ -390,8 +388,8 @@ mod tests {
         let Some((_vm, _mem, mut vcpu)) = guest(&READ_UNBACKED) else {
             return;
         };
-        let mut serial = crate::serial::create().unwrap();
-        assert!(run(&mut vcpu, &mut serial, &AtomicBool::new(false)).is_err());
+        let serial = Mutex::new(crate::serial::create().unwrap());
+        assert!(run(&mut vcpu, &serial, &AtomicBool::new(false)).is_err());
     }
 
     #[test]
@@ -399,8 +397,8 @@ mod tests {
         let Some((_vm, _mem, mut vcpu)) = guest(&SPIN) else {
             return;
         };
-        let mut serial = crate::serial::create().unwrap();
-        run(&mut vcpu, &mut serial, &AtomicBool::new(true)).unwrap();
+        let serial = Mutex::new(crate::serial::create().unwrap());
+        run(&mut vcpu, &serial, &AtomicBool::new(true)).unwrap();
     }
 
     #[test]
@@ -408,7 +406,7 @@ mod tests {
         let Some((_vm, mem, vcpu)) = guest(&HLT) else {
             return;
         };
-        let serial = crate::serial::create().unwrap();
+        let serial = Arc::new(Mutex::new(crate::serial::create().unwrap()));
         let exit_evt = exit_event().unwrap();
         let notifier = ExitNotifier::new(exit_evt.try_clone().unwrap());
         // Nonblocking: this read fails while nothing has been written.
@@ -428,7 +426,7 @@ mod tests {
         let Some((_vm, mem, vcpu)) = guest(&READ_UNBACKED) else {
             return;
         };
-        let serial = crate::serial::create().unwrap();
+        let serial = Arc::new(Mutex::new(crate::serial::create().unwrap()));
         let exit_evt = exit_event().unwrap();
         let notifier = ExitNotifier::new(exit_evt.try_clone().unwrap());
         let stop_flag = Arc::new(AtomicBool::new(false));
@@ -522,13 +520,13 @@ mod tests {
         let Some((_vm, _mem, mut vcpu)) = guest(&HLT) else {
             return;
         };
-        let mut serial = crate::serial::create().unwrap();
+        let serial = Mutex::new(crate::serial::create().unwrap());
         let _kick_target = KickTarget::register(&mut vcpu);
 
         // The first KVM_RUN returns EINTR. With the stop flag clear, the loop
         // must clear `immediate_exit` and run the guest to its HLT.
         kick_self();
-        run(&mut vcpu, &mut serial, &AtomicBool::new(false)).unwrap();
+        run(&mut vcpu, &serial, &AtomicBool::new(false)).unwrap();
         assert_eq!(vcpu.get_kvm_run().immediate_exit, 0);
     }
 

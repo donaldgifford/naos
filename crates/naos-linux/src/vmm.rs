@@ -5,19 +5,20 @@
 // Initialization follows a strict order dictated by KVM's API constraints.
 // Each step is annotated with why it happens where it does.
 
-use std::io::Stdout;
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
+use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use anyhow::{Context, Result, anyhow};
 use kvm_ioctls::{Kvm, VcpuFd, VmFd};
 use vm_memory::{Address, GuestMemoryMmap};
-use vm_superio::serial::{NoEvents, Serial};
 
 use crate::event_loop::ExitNotifier;
-use crate::serial::EventFdTrigger;
+use crate::event_loop::Subscriber;
+use crate::serial::SerialDevice;
+use crate::stdin::StdinSubscriber;
+use crate::term::RawTermGuard;
 use crate::{boot, event_loop, kernel, memory, serial, vcpu};
 
 /// Index of the first and only vCPU.
@@ -34,8 +35,9 @@ pub struct Vmm {
     // The vCPU fd. Moves to the vCPU thread in `run`.
     vcpu: VcpuFd,
 
-    // The serial device. Moves to the vCPU thread, which handles I/O exits.
-    serial: Serial<EventFdTrigger, NoEvents, Stdout>,
+    // The serial device. The vCPU thread handles the guest's port accesses
+    // and the event-loop thread adds input from stdin.
+    serial: Arc<Mutex<SerialDevice>>,
 
     // The VM fd. Must outlive the vCPU.
     _vm: VmFd,
@@ -155,7 +157,7 @@ impl Vmm {
 
         Ok(Self {
             vcpu,
-            serial: serial_dev,
+            serial: Arc::new(Mutex::new(serial_dev)),
             _vm: vm,
             guest_mem,
             _kvm: kvm,
@@ -164,10 +166,11 @@ impl Vmm {
 
     /// Run the VM until the guest halts or an error occurs.
     ///
-    /// The guest runs on the vCPU thread and host I/O is served on the
-    /// event-loop thread. The calling thread supervises: it starts both, waits
-    /// for both, and returns the guest's result. Takes `self` because the vCPU
-    /// moves away for good: a VM runs once.
+    /// The guest runs on the vCPU thread. The event-loop thread forwards stdin
+    /// to the guest's serial port, and stops the VM on Ctrl-a x. The calling
+    /// thread supervises: it starts both, waits for both, and returns the
+    /// guest's result. Takes `self` because the vCPU moves away for good: a VM
+    /// runs once.
     pub fn run(self) -> Result<()> {
         let exit_evt = event_loop::exit_event()?;
         let notifier = ExitNotifier::new(
@@ -175,10 +178,27 @@ impl Vmm {
                 .try_clone()
                 .context("Failed to clone the exit eventfd")?,
         );
+        let stdin: Subscriber = Arc::new(Mutex::new(
+            StdinSubscriber::new(
+                libc::STDIN_FILENO,
+                Arc::clone(&self.serial),
+                exit_evt
+                    .try_clone()
+                    .context("Failed to clone the exit eventfd")?,
+            )
+            .context("Failed to set up serial input")?,
+        ));
+
+        // Raw mode before anything reads stdin, and restored when this
+        // function returns, by which time both threads have been joined.
+        let _raw_term = RawTermGuard::new(libc::STDIN_FILENO)
+            .context("Failed to put the terminal into raw mode")?;
+
         let event_loop = event_loop::spawn(
             exit_evt
                 .try_clone()
                 .context("Failed to clone the exit eventfd")?,
+            vec![stdin],
         )?;
 
         // Nothing below may return before both threads are joined, or the VM

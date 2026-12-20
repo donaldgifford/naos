@@ -150,25 +150,29 @@ interactive e2e in Phase 5) require it.
 ### Phase 1: Raw terminal mode
 
 Put host stdin into raw mode so keystrokes pass through unbuffered and unechoed,
-with a RAII guard that always restores the terminal. This phase touches no KVM
-state and can land ahead of IMPL 0001.
+with a RAII guard that always restores the terminal. Landed together with
+Phase 2.
 
 #### Tasks
 
-- [ ] Add a `term` module (`crates/naos-linux/src/term.rs`) with a
-  `RawTermGuard` that snapshots stdin's `termios` via `libc::tcgetattr`, builds
-  raw attributes with `libc::cfmakeraw` (clearing `ICANON`, `ECHO`, `ISIG`,
-  `IEXTEN`, `ICRNL`), and applies them with `libc::tcsetattr(TCSANOW)`.
-- [ ] Store the saved `termios` in the guard and restore it in `Drop`, so the
-  terminal returns to cooked mode on success, on error return, and on panic
-  unwind.
-- [ ] Guard on `libc::isatty(STDIN_FILENO)`: when stdin is a pipe or file, skip
-  raw mode and return an inert guard so tests and CI can script input.
-- [ ] Register the `term` module in `crates/naos-linux/src/main.rs` and leave
-  stdout passthrough (the existing `Stdout` sink and per-write flush in
-  `serial::handle_write`) unchanged.
-- [ ] Add unit tests (against a pty from `libc::openpty`) asserting the guard
-  restores the original `termios` on drop and that the non-TTY path is a no-op.
+- [x] Add a `term` module (`crates/naos-linux/src/term.rs`) with a
+      `RawTermGuard` that snapshots stdin's `termios` via `libc::tcgetattr`,
+      builds raw attributes with `libc::cfmakeraw` (clearing `ICANON`, `ECHO`,
+      `ISIG`, `IEXTEN`, `ICRNL`), and applies them with
+      `libc::tcsetattr(TCSANOW)`.
+- [x] Store the saved `termios` in the guard and restore it in `Drop`, so the
+      terminal returns to cooked mode on success, on error return, and on panic
+      unwind. It is **not** restored when a signal kills naos; `DEVELOPMENT.md`
+      tells the user to run `reset`.
+- [x] When stdin is a pipe or file, skip raw mode and return an inert guard so
+      tests and CI can script input. The guard uses the failure of `tcgetattr`
+      for this, which is the same test `isatty` makes.
+- [x] Register the `term` module in `crates/naos-linux/src/main.rs` and leave
+      stdout passthrough (the existing `Stdout` sink and per-write flush in
+      `serial::handle_write`) unchanged.
+- [x] Add unit tests (against a pty from `libc::openpty`) asserting the guard
+      restores the original `termios` on drop and on a panic, and that the
+      non-TTY path is a no-op.
 
 #### Success Criteria
 
@@ -187,31 +191,39 @@ substrate and the `irqfd` delivery mechanism from
 #### Tasks
 
 - [x] Add `SERIAL_GSI: u32 = 4` and a serial `irqfd` registration helper in
-  `crates/naos-linux/src/serial.rs` that calls
-  `VmFd::register_irqfd(&event_fd, SERIAL_GSI)`, so vm-superio pulsing the
-  trigger injects IRQ 4. Done with Phase 3, ahead of the rest of this phase:
-  output needs it too. A guest program's writes to the console stop after one
-  16-byte FIFO without the "transmitter empty" interrupt.
-- [ ] Add an RX entry point in `serial.rs` wrapping
-  `Serial::enqueue_raw_bytes(&buf)`, taken under a shared `Arc<Mutex<...>>`.
-  The serial device is owned by the vCPU thread today, so sharing it between
-  that thread and the event loop is part of this task. It appends to the RX FIFO and pulses the trigger when the
-  guest has enabled the receive-data interrupt in IER.
-- [ ] Implement a `Ctrl-a x` escape state machine on the host RX read path: on
-  `Ctrl-a` (0x01) enter a pending state; a following `x` requests shutdown
-  (signal IMPL 0001's `exit_evt`), a following `Ctrl-a` forwards one literal
-  0x01 to the guest, and any other byte forwards both.
-- [ ] Register stdin as a subscriber on IMPL 0001's `event-manager` loop. The
-  loop has no way to add a subscriber from outside `event_loop.rs` yet, so add
-  that entry point here. The handler reads available bytes, feeds them through the escape state machine,
-  and calls the RX entry point.
-- [ ] Thread the serial `irqfd` registration and stdin subscriber into
-  `Vmm::new` (`crates/naos-linux/src/vmm.rs`) after the serial device is created,
-  and install the `RawTermGuard` before the vCPU thread is spawned.
-- [ ] Add unit tests: `enqueue_raw_bytes` then `handle_read` at offset 0 returns
-  the bytes in order; enqueuing with the RX interrupt enabled pulses the inner
-  `EventFd`; the escape state machine maps `Ctrl-a x`, `Ctrl-a Ctrl-a`, and a
-  plain byte correctly.
+      `crates/naos-linux/src/serial.rs` that calls
+      `VmFd::register_irqfd(&event_fd, SERIAL_GSI)`, so vm-superio pulsing the
+      trigger injects IRQ 4. Done with Phase 3, ahead of the rest of this phase:
+      output needs it too. A guest program's writes to the console stop after
+      one 16-byte FIFO without the "transmitter empty" interrupt.
+- [x] Add an RX entry point in `serial.rs`, `enqueue`, wrapping
+      `Serial::enqueue_raw_bytes(&buf)`. The device is now an
+      `Arc<Mutex<SerialDevice>>` shared by the vCPU thread and the event loop;
+      `serial::lock` takes the lock and tolerates poisoning.
+- [x] Implement a `Ctrl-a x` escape state machine on the host RX read path
+      (`Escape` in `crates/naos-linux/src/stdin.rs`): on `Ctrl-a` (0x01) enter a
+      pending state; a following `x` requests shutdown (it writes IMPL 0001's
+      `exit_evt`), a following `Ctrl-a` forwards one literal 0x01 to the guest,
+      and any other byte forwards both.
+- [x] Register stdin as a subscriber on IMPL 0001's `event-manager` loop:
+      `StdinSubscriber` in `stdin.rs`. `event_loop::spawn` now takes the
+      subscribers to serve. The handler reads available bytes, feeds them
+      through the escape state machine, and calls the RX entry point.
+- [x] Not in the original plan: flow control. The receive FIFO holds 64 bytes,
+      so a paste would be cut short. The subscriber stops watching stdin while
+      the FIFO is full and starts again when the guest has emptied it, which
+      vm-superio reports through `SerialEvents::in_buffer_empty`. The cost is
+      that `Ctrl-a x` stops working if a guest that never reads its input is
+      sent more than about 60 bytes.
+- [x] Thread the stdin subscriber into `Vmm::run`
+      (`crates/naos-linux/src/vmm.rs`), and install the `RawTermGuard` there
+      before either thread is spawned.
+- [x] Add unit tests: `enqueue` then `handle_read` at offset 0 returns the bytes
+      in order; enqueuing with the RX interrupt enabled pulses the inner
+      `EventFd`; the escape state machine maps `Ctrl-a x`, `Ctrl-a Ctrl-a`, and
+      a plain byte correctly. The subscriber is tested on a pipe: typed keys,
+      `Ctrl-a x`, a paste larger than the FIFO, end of input, and an input epoll
+      cannot watch.
 
 #### Success Criteria
 
@@ -310,22 +322,27 @@ hand control to. Independent of IMPL 0001.
 ### Phase 5: Tests for input and interactive boot
 
 Add automated coverage for the receive path, the escape handling, and the full
-interactive boot. The interactive e2e requires IMPL 0001 and `/dev/kvm`.
+interactive boot. Landed with Phases 1 and 2, because the interactive e2e was
+the way to check them.
 
 #### Tasks
 
-- [ ] Add pty-based unit tests (via `libc::openpty`) for the RX enqueue,
-  interrupt pulse, and `Ctrl-a x` state machine (co-located with Phase 2 code).
-- [ ] Add an interactive e2e (a new `crates/naos-linux/tests/interactive_e2e.rs`
-  or an addition to `boot_e2e.rs`), KVM-gated and skipping cleanly when
-  `/dev/kvm` or `testdata/initramfs.cpio.gz` is absent, wrapped in `timeout`.
-- [ ] In that test, script stdin (expect-style): wait for the shell prompt, send
-  `ls` and `uname -a`, assert plausible output, send `poweroff`, and assert
-  exit 0.
-- [ ] Keep the existing no-initramfs boot-to-panic e2e passing unchanged as a
-  regression guard.
-- [ ] Confirm `just test-linux` (and the coverage recipes) run green with the new
-  tests, skipping the KVM-gated ones where KVM is unavailable.
+- [x] Add unit tests for the RX enqueue, interrupt pulse, and `Ctrl-a x` state
+      machine (co-located with Phase 2 code). They use a pipe; the pty is used
+      for `RawTermGuard` and the e2e.
+- [x] Add an interactive e2e:
+      `a_terminal_session_types_commands_and_quits_with_ctrl_a_x` in
+      `boot_e2e.rs`, KVM-gated and skipping cleanly when `/dev/kvm` or
+      `testdata/initramfs.cpio.gz` is absent. It has its own 30-second deadline
+      and prints the console on failure.
+- [x] In that test, drive a pty expect-style: wait for the shell prompt, run a
+      command and check its output, interrupt `cat` with Ctrl-C, run `halt -f`,
+      then send `Ctrl-a x` and assert exit 0 and a restored terminal. `poweroff`
+      does not exit naos (see Phase 4), so `Ctrl-a x` is the exit under test.
+- [x] Keep the existing no-initramfs boot-to-panic e2e passing unchanged as a
+      regression guard.
+- [x] Confirm `just test` and `just coverage` run green with the new tests,
+      skipping the KVM-gated ones where KVM is unavailable.
 
 #### Success Criteria
 
@@ -412,21 +429,22 @@ source design. These are implementation-level details only.
 
 ## Testing Plan
 
-- [ ] Unit: `RawTermGuard` restores the original `termios` on drop, and the
-  non-TTY path is a no-op (pty via `libc::openpty`).
-- [ ] Unit: `enqueue_raw_bytes` then `handle_read` at offset 0 returns bytes in
-  order; enqueue with the RX interrupt enabled pulses the inner `EventFd`.
-- [ ] Unit: the `Ctrl-a x` state machine maps `Ctrl-a x` (quit),
-  `Ctrl-a Ctrl-a` (one literal 0x01), and plain bytes (passthrough) correctly.
-- [ ] Unit: `write_boot_params` writes the correct low/high ramdisk split with an
-  initramfs (including `ext_*` above 4 GiB) and all-zero ramdisk fields without.
-- [ ] Unit: the initramfs placement guard rejects oversize and kernel-overlapping
-  images.
-- [ ] Integration (KVM-gated): serial `irqfd` registration on GSI 4 succeeds
-  against a real `VmFd`.
-- [ ] Integration (KVM-gated): interactive e2e types `ls` and `uname -a`, sees
-  output, and `poweroff` exits 0.
-- [ ] Integration (KVM-gated): the no-initramfs boot-to-panic e2e still exits 0.
+- [x] Unit: `RawTermGuard` restores the original `termios` on drop, and the
+      non-TTY path is a no-op (pty via `libc::openpty`).
+- [x] Unit: `enqueue` then `handle_read` at offset 0 returns bytes in order;
+      enqueue with the RX interrupt enabled pulses the inner `EventFd`.
+- [x] Unit: the `Ctrl-a x` state machine maps `Ctrl-a x` (quit), `Ctrl-a Ctrl-a`
+      (one literal 0x01), and plain bytes (passthrough) correctly.
+- [x] Unit: `write_boot_params` writes the correct low/high ramdisk split with
+      an initramfs (including `ext_*` above 4 GiB) and all-zero ramdisk fields
+      without.
+- [x] Unit: the initramfs placement guard rejects oversize and
+      kernel-overlapping images.
+- [x] Integration (KVM-gated): serial `irqfd` registration on GSI 4 succeeds
+      against a real `VmFd`.
+- [x] Integration (KVM-gated): interactive e2e types commands, sees output, and
+      `Ctrl-a x` exits 0. `poweroff` does not exit naos; see Phase 4.
+- [x] Integration (KVM-gated): the no-initramfs boot-to-panic e2e still exits 0.
 
 ## References
 

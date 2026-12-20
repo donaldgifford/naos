@@ -22,7 +22,7 @@ use vmm_sys_util::eventfd::EventFd;
 
 /// How the loop holds a subscriber. A device is shared between this thread and
 /// the vCPU thread, so each subscriber sits behind its own lock.
-type Subscriber = Arc<Mutex<dyn MutEventSubscriber + Send>>;
+pub type Subscriber = Arc<Mutex<dyn MutEventSubscriber + Send>>;
 
 /// Create the eventfd that stops the event loop.
 ///
@@ -106,14 +106,19 @@ impl EventLoop {
 
 /// Start the event loop on its own thread.
 ///
-/// The thread returns `Ok` once `exit_evt` is written, and an error if epoll
-/// fails.
+/// The loop serves `subscribers`, each of which registers its own file
+/// descriptors, until `exit_evt` is written. The thread then returns `Ok`. It
+/// returns an error if epoll fails.
 ///
 /// # Panics
 ///
-/// Panics if `exit_evt` cannot be registered with epoll.
-pub fn spawn(exit_evt: EventFd) -> Result<JoinHandle<Result<()>>> {
-    let event_loop = EventLoop::new(exit_evt)?;
+/// Panics if `exit_evt` cannot be registered with epoll, or if a subscriber
+/// panics while registering.
+pub fn spawn(exit_evt: EventFd, subscribers: Vec<Subscriber>) -> Result<JoinHandle<Result<()>>> {
+    let mut event_loop = EventLoop::new(exit_evt)?;
+    for subscriber in subscribers {
+        event_loop.manager.add_subscriber(subscriber);
+    }
     thread::Builder::new()
         .name("event-loop".to_owned())
         .spawn(move || event_loop.run())
@@ -174,7 +179,7 @@ mod tests {
     #[test]
     fn writing_exit_evt_stops_the_thread() {
         let exit_evt = exit_event().unwrap();
-        let handle = spawn(exit_evt.try_clone().unwrap()).unwrap();
+        let handle = spawn(exit_evt.try_clone().unwrap(), Vec::new()).unwrap();
         exit_evt.write(1).unwrap();
         handle.join().unwrap().unwrap();
     }
@@ -184,13 +189,17 @@ mod tests {
         let exit_evt = exit_event().unwrap();
         exit_evt.write(1).unwrap();
         exit_evt.write(1).unwrap(); // A second signal is harmless.
-        spawn(exit_evt).unwrap().join().unwrap().unwrap();
+        spawn(exit_evt, Vec::new())
+            .unwrap()
+            .join()
+            .unwrap()
+            .unwrap();
     }
 
     #[test]
     fn a_dropped_notifier_stops_the_loop() {
         let exit_evt = exit_event().unwrap();
-        let handle = spawn(exit_evt.try_clone().unwrap()).unwrap();
+        let handle = spawn(exit_evt.try_clone().unwrap(), Vec::new()).unwrap();
         drop(ExitNotifier::new(exit_evt));
         handle.join().unwrap().unwrap();
     }
@@ -198,7 +207,7 @@ mod tests {
     #[test]
     fn a_panicking_thread_still_stops_the_loop() {
         let exit_evt = exit_event().unwrap();
-        let handle = spawn(exit_evt.try_clone().unwrap()).unwrap();
+        let handle = spawn(exit_evt.try_clone().unwrap(), Vec::new()).unwrap();
         let notifier = ExitNotifier::new(exit_evt);
         let panicked = thread::spawn(move || {
             let _notifier = notifier;

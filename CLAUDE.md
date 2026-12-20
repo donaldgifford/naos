@@ -18,7 +18,9 @@ lints; crates live under `crates/`.
 - **`crates/naos-linux/`**: the KVM backend for x86_64 guests, a binary crate.
   `vmm.rs` sets up the VM in the order KVM requires, `boot.rs` writes the boot
   structures and registers, `vcpu.rs` runs the exit loop on the vCPU thread, and
-  `event_loop.rs` runs the epoll loop on its own thread.
+  `event_loop.rs` runs the epoll loop on its own thread. `stdin.rs` forwards
+  stdin to the guest's serial port from that loop, and `term.rs` puts the
+  terminal into raw mode for the length of a run.
 - **`crates/naos-macos/`**: placeholder for the Hypervisor.framework backend.
 
 Decisions and plans live under `docs/` and are managed with `docz`: ADRs,

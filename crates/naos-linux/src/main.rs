@@ -14,6 +14,8 @@ mod event_loop;
 mod kernel;
 mod memory;
 mod serial;
+mod stdin;
+mod term;
 mod vcpu;
 mod vmm;
 
@@ -29,10 +31,12 @@ const CMDLINE_WITH_INITRAMFS: &str = "console=ttyS0 reboot=k pci=off rdinit=/ini
 
 /// naos-linux: minimum viable KVM-based hypervisor.
 ///
-/// Boots a vmlinux ELF kernel under KVM and prints its output to stdout.
+/// Boots a vmlinux ELF kernel under KVM with its serial console on this
+/// terminal: output goes to stdout, and what you type goes to the guest.
+/// Press Ctrl-a x to stop the VM, and Ctrl-a Ctrl-a to send a Ctrl-a.
+///
 /// Without an initramfs the kernel panics when it cannot find an init
-/// process, and that panic is the success signal. See DESIGN-naos-linux for
-/// the full rationale.
+/// process, and naos exits 0.
 #[derive(Parser, Debug)]
 #[command(name = "naos-linux")]
 struct Args {

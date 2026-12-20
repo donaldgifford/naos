@@ -15,15 +15,20 @@
 // goes through the tty layer, which sends one FIFO of bytes and then waits for
 // the "transmitter empty" interrupt before sending more.
 //
-// Serial input (host stdin → guest) is not wired yet: IMPL-0002 Phase 2.
+// Input goes the other way. `stdin.rs` reads the host's stdin on the event-loop
+// thread and calls `enqueue`, which puts the bytes in the UART's receive FIFO
+// and raises the same interrupt. The guest then reads them one at a time from
+// the data register. Two threads use the device, so it sits behind a mutex:
+// see `lock`.
 
 use std::io::{self, Stdout, Write};
 use std::ops::Deref;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use anyhow::{Context, Result};
 use kvm_ioctls::VmFd;
 use vm_superio::Trigger;
-use vm_superio::serial::{NoEvents, Serial};
+use vm_superio::serial::{Serial, SerialEvents};
 use vmm_sys_util::eventfd::EventFd;
 
 /// Adapts vmm-sys-util's `EventFd` to vm-superio's `Trigger` trait.
@@ -32,9 +37,7 @@ use vmm_sys_util::eventfd::EventFd;
 /// interrupt. `EventFd` does not implement `Trigger` directly — both are
 /// foreign types, so the orphan rule forbids a direct impl — so we wrap it.
 /// This is the canonical rust-vmm pattern (Firecracker carries the same
-/// wrapper). For the MVP we never actually pull the trigger, because we
-/// don't deliver serial interrupts to the guest; the wrapper exists only to
-/// satisfy the type bound.
+/// wrapper).
 pub struct EventFdTrigger(EventFd);
 
 impl Trigger for EventFdTrigger {
@@ -64,6 +67,28 @@ impl EventFdTrigger {
 /// registers of the first serial port.
 pub const COM1_PORT_BASE: u16 = 0x3F8;
 
+/// The serial device: a 16550 that raises its interrupt through an eventfd,
+/// reports an empty receive FIFO through another, and prints to stdout.
+pub type SerialDevice = Serial<EventFdTrigger, RxEmpty, Stdout>;
+
+/// Tells the host when the guest has read everything in the receive FIFO.
+///
+/// `vm-superio` calls [`SerialEvents::in_buffer_empty`] at that moment, and
+/// this writes an eventfd. The stdin reader stops reading while the FIFO is
+/// full, and this is how it learns that there is room again.
+pub struct RxEmpty(EventFd);
+
+impl SerialEvents for RxEmpty {
+    fn buffer_read(&self) {}
+    fn out_byte(&self) {}
+    fn tx_lost_byte(&self) {}
+    fn in_buffer_empty(&self) {
+        // The write fails only when the counter is at its maximum, and then
+        // the eventfd is readable anyway.
+        let _ = self.0.write(1);
+    }
+}
+
 /// Number of I/O ports the 16550 uses (8 registers).
 pub const COM1_PORT_COUNT: u16 = 8;
 
@@ -79,7 +104,7 @@ pub const SERIAL_GSI: u32 = 4;
 /// Deliver the serial device's interrupts to the guest on [`SERIAL_GSI`].
 ///
 /// Needs the in-kernel IRQ chip, so call it after `VmFd::create_irq_chip`.
-pub fn register_irq(vm: &VmFd, serial: &Serial<EventFdTrigger, NoEvents, Stdout>) -> Result<()> {
+pub fn register_irq(vm: &VmFd, serial: &SerialDevice) -> Result<()> {
     vm.register_irqfd(serial.interrupt_evt(), SERIAL_GSI)
         .context("Failed to register the serial irqfd")
 }
@@ -89,14 +114,43 @@ pub fn register_irq(vm: &VmFd, serial: &Serial<EventFdTrigger, NoEvents, Stdout>
 /// The `EventFd` is the interrupt trigger: when the serial device wants to
 /// raise an interrupt (for example "transmitter empty"), it writes to this
 /// fd. [`register_irq`] turns that write into a guest interrupt.
-pub fn create() -> io::Result<Serial<EventFdTrigger, NoEvents, Stdout>> {
+pub fn create() -> io::Result<SerialDevice> {
     // EFD_NONBLOCK: reads from the eventfd return immediately with EAGAIN
     // instead of blocking. KVM consumes it, not us, but nonblocking is safer.
     let interrupt_evt = EventFdTrigger::new(libc::EFD_NONBLOCK)?;
+    let rx_empty = RxEmpty(EventFd::new(libc::EFD_NONBLOCK)?);
+    Ok(Serial::with_events(interrupt_evt, rx_empty, io::stdout()))
+}
 
-    // Serial::new wires the trigger to a NoEvents (no-op) event handler and
-    // our stdout sink. The NoEvents type parameter is inferred from this call.
-    Ok(Serial::new(interrupt_evt, io::stdout()))
+/// Lock the serial device.
+///
+/// The vCPU thread locks it for each guest access to a serial port, and the
+/// event-loop thread locks it to add input. A panic on one of them while it
+/// holds the lock does not stop the other: the device is plain register
+/// state, valid after any single step, so a poisoned lock is still usable.
+pub fn lock(serial: &Mutex<SerialDevice>) -> MutexGuard<'_, SerialDevice> {
+    serial.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// How many more bytes of input the receive FIFO can take.
+pub fn rx_capacity(serial: &SerialDevice) -> usize {
+    serial.fifo_capacity()
+}
+
+/// Give the guest input: append `bytes` to the receive FIFO.
+///
+/// Raises the serial interrupt if the guest has enabled the "received data"
+/// interrupt. Returns how many bytes were taken. The rest do not fit and are
+/// dropped, so check [`rx_capacity`] first. Nothing is taken while the guest
+/// has the UART in loopback mode, which the kernel uses briefly to probe it.
+pub fn enqueue(serial: &mut SerialDevice, bytes: &[u8]) -> usize {
+    serial.enqueue_raw_bytes(bytes).unwrap_or(0)
+}
+
+/// A handle to the eventfd that is written whenever the guest has read the
+/// last byte from the receive FIFO.
+pub fn rx_empty_event(serial: &SerialDevice) -> io::Result<EventFd> {
+    serial.events().0.try_clone()
 }
 
 /// Handle an I/O out (write) from the guest to a serial port.
@@ -104,7 +158,7 @@ pub fn create() -> io::Result<Serial<EventFdTrigger, NoEvents, Stdout>> {
 /// Called from the vCPU run loop when the guest executes an `out`
 /// instruction to a port in the COM1 range. The `data` slice contains
 /// the byte(s) being written.
-pub fn handle_write(serial: &mut Serial<EventFdTrigger, NoEvents, Stdout>, port: u16, data: &[u8]) {
+pub fn handle_write(serial: &mut SerialDevice, port: u16, data: &[u8]) {
     let offset = u8::try_from(port - COM1_PORT_BASE).expect("serial offset is within COM1 range");
     for &byte in data {
         // serial.write() handles the UART register logic: if offset is 0
@@ -123,11 +177,7 @@ pub fn handle_write(serial: &mut Serial<EventFdTrigger, NoEvents, Stdout>, port:
 /// Called from the vCPU run loop when the guest executes an `in`
 /// instruction from a port in the COM1 range. We fill `data` with
 /// the value the UART register should return.
-pub fn handle_read(
-    serial: &mut Serial<EventFdTrigger, NoEvents, Stdout>,
-    port: u16,
-    data: &mut [u8],
-) {
+pub fn handle_read(serial: &mut SerialDevice, port: u16, data: &mut [u8]) {
     let offset = u8::try_from(port - COM1_PORT_BASE).expect("serial offset is within COM1 range");
     for byte in data.iter_mut() {
         // serial.read() returns the current value of the addressed register.
@@ -141,14 +191,67 @@ pub fn handle_read(
 #[cfg(test)]
 mod tests {
     use super::{
-        COM1_PORT_BASE, COM1_PORT_COUNT, EventFdTrigger, create, handle_read, handle_write,
-        is_serial_port, register_irq,
+        COM1_PORT_BASE, COM1_PORT_COUNT, EventFdTrigger, create, enqueue, handle_read,
+        handle_write, is_serial_port, register_irq, rx_capacity, rx_empty_event,
     };
     use vm_superio::Trigger;
 
     /// 16550 Line Status Register offset and its transmitter-ready bit.
     const LSR_OFFSET: u16 = 5;
     const LSR_THR_EMPTY: u8 = 1 << 5;
+    /// Interrupt Enable Register offset and its "received data" bit.
+    const IER_OFFSET: u16 = 1;
+    const IER_RX_DATA: u8 = 1;
+    /// The size of the receive FIFO in `vm-superio`.
+    const FIFO_SIZE: usize = 64;
+
+    /// Read one byte from the data register, as the guest's driver does.
+    fn guest_reads_a_byte(serial: &mut super::SerialDevice) -> u8 {
+        let mut data = [0_u8; 1];
+        handle_read(serial, COM1_PORT_BASE, &mut data);
+        data[0]
+    }
+
+    #[test]
+    fn enqueued_bytes_are_read_by_the_guest_in_order() {
+        let mut serial = create().unwrap();
+        assert_eq!(enqueue(&mut serial, b"ls\n"), 3);
+        assert_eq!(rx_capacity(&serial), FIFO_SIZE - 3);
+        let read: Vec<u8> = (0..3).map(|_| guest_reads_a_byte(&mut serial)).collect();
+        assert_eq!(read, b"ls\n");
+        assert_eq!(rx_capacity(&serial), FIFO_SIZE);
+    }
+
+    #[test]
+    fn input_raises_the_interrupt_only_when_the_guest_enabled_it() {
+        let mut serial = create().unwrap();
+        enqueue(&mut serial, b"a");
+        // Nonblocking and never written: the read fails.
+        assert!(serial.interrupt_evt().read().is_err());
+
+        handle_write(&mut serial, COM1_PORT_BASE + IER_OFFSET, &[IER_RX_DATA]);
+        enqueue(&mut serial, b"b");
+        assert_eq!(serial.interrupt_evt().read().unwrap(), 1);
+    }
+
+    #[test]
+    fn input_beyond_the_fifo_is_dropped() {
+        let mut serial = create().unwrap();
+        assert_eq!(enqueue(&mut serial, &[b'x'; FIFO_SIZE + 5]), FIFO_SIZE);
+        assert_eq!(rx_capacity(&serial), 0);
+        assert_eq!(enqueue(&mut serial, b"y"), 0);
+    }
+
+    #[test]
+    fn reading_the_last_byte_signals_that_the_fifo_is_empty() {
+        let mut serial = create().unwrap();
+        let rx_empty = rx_empty_event(&serial).unwrap();
+        enqueue(&mut serial, b"ab");
+        guest_reads_a_byte(&mut serial);
+        assert!(rx_empty.read().is_err());
+        guest_reads_a_byte(&mut serial);
+        assert_eq!(rx_empty.read().unwrap(), 1);
+    }
 
     #[test]
     fn serial_range_boundaries() {
