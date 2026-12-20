@@ -30,6 +30,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Treat a guest reset request as a clean exit
 - *(naos-linux)* Report the vCPU's own APIC ID in CPUID
 - Give the test kernel the KVM clock
+- Report an unusable virtqueue instead of stalling
 
 ### Refactor
 

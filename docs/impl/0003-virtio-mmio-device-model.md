@@ -353,6 +353,24 @@ Notes from this phase:
 - `QueueNotifier` and three transport methods have no caller outside tests
   until Phase 4.
 
+An independent review of Phases 1 to 3 found no defect in thread-safety,
+guest-triggerable panics, or address routing. Its findings that were fixed: a
+broken available ring made a queue stall silently and is now an error; a
+request starting outside the descriptor table was blamed on the used ring;
+`SHMLenLow/High` read as zero where the specification says all ones; and four
+tests could pass with the code under test broken. Three it found are left as
+known limits, none of which a working Linux driver reaches:
+
+- After the driver sets `FAILED`, only a reset is accepted. Linux can bind a
+  driver again without resetting, and that second attempt would hang.
+  Firecracker's transport has the same limit.
+- Writing 0 to `QueueReady` while the device runs is ignored. A driver that
+  deletes its queues without resetting first gets a kernel warning.
+- `serve_requests` serves until the queue is empty, holding the transport's
+  lock and the event-loop thread. A guest that refills the queue as fast as
+  it is served keeps both busy, and `Ctrl-a x` waits behind it. The first
+  real device (IMPL-0004) should bound a pass and re-arm its own eventfd.
+
 #### Success Criteria
 
 - A `DRIVER_OK` transition activates the backend once and a reset tears it down,

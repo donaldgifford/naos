@@ -28,6 +28,7 @@
 //   0x080  QueueDescLow/High   W   where the descriptor table is
 //   0x090  QueueDriverLow/High W   where the available ring is
 //   0x0a0  QueueDeviceLow/High W   where the used ring is
+//   0x0b0  SHMLenLow/High      R   all ones: no shared memory regions
 //   0x0fc  ConfigGeneration    R   always 0: no device changes its config
 //   0x100+ Config              RW  the device's own configuration space
 //
@@ -256,6 +257,10 @@ impl MmioTransport {
                 .map_or(0, |queue| queue.ready().into()),
             Ok(reg::VIRTIO_MMIO_INTERRUPT_STATUS) => self.interrupt.status(),
             Ok(reg::VIRTIO_MMIO_STATUS) => self.status,
+            // A length of all ones is how a device says that the shared
+            // memory region the driver selected does not exist. A length of
+            // zero would be a region that exists and is empty.
+            Ok(reg::VIRTIO_MMIO_SHM_LEN_LOW | reg::VIRTIO_MMIO_SHM_LEN_HIGH) => u32::MAX,
             _ => 0,
         };
         match <&mut [u8; 4]>::try_from(&mut *data) {
@@ -462,6 +467,8 @@ pub mod tests {
         pub const QUEUE_DRIVER_HIGH: u64 = raw::VIRTIO_MMIO_QUEUE_AVAIL_HIGH as u64;
         pub const QUEUE_DEVICE_LOW: u64 = raw::VIRTIO_MMIO_QUEUE_USED_LOW as u64;
         pub const QUEUE_DEVICE_HIGH: u64 = raw::VIRTIO_MMIO_QUEUE_USED_HIGH as u64;
+        pub const SHM_LEN_LOW: u64 = raw::VIRTIO_MMIO_SHM_LEN_LOW as u64;
+        pub const SHM_LEN_HIGH: u64 = raw::VIRTIO_MMIO_SHM_LEN_HIGH as u64;
         pub const CONFIG_GENERATION: u64 = raw::VIRTIO_MMIO_CONFIG_GENERATION as u64;
         pub const CONFIG: u64 = raw::VIRTIO_MMIO_CONFIG as u64;
     }
@@ -824,6 +831,7 @@ pub mod tests {
         write_features(&mut late, VIRTIO_F_VERSION_1);
         write(&mut late, reg::STATUS, FEATURES_CHOSEN);
         write_features(&mut late, LOW_FEATURE | VIRTIO_F_VERSION_1);
+        assert_eq!(late.driver_features, VIRTIO_F_VERSION_1);
         write(&mut late, reg::STATUS, RUNNING);
         assert_eq!(log.lock().unwrap().acked, [VIRTIO_F_VERSION_1]);
     }
@@ -938,7 +946,8 @@ pub mod tests {
         choose_features(&mut transport);
         write(&mut transport, reg::QUEUE_NUM, 32);
         // Not a power of two, larger than QueueNumMax, larger than 16 bits.
-        for bad in [0, 33, 512, 0x1_0020] {
+        // The last would be a valid 64 if its top half were dropped.
+        for bad in [0, 33, 512, 0x1_0040] {
             write(&mut transport, reg::QUEUE_NUM, bad);
             assert_eq!(transport.queues[0].size(), 32, "{bad}");
         }
@@ -1134,5 +1143,12 @@ pub mod tests {
         assert_eq!(read(&transport, reg::CONFIG_GENERATION), 0);
         write(&mut transport, reg::CONFIG_GENERATION, 1);
         assert_eq!(log.lock().unwrap().config_writes.len(), 1);
+    }
+
+    #[test]
+    fn there_are_no_shared_memory_regions() {
+        let (transport, _) = transport(0);
+        assert_eq!(read(&transport, reg::SHM_LEN_LOW), u32::MAX);
+        assert_eq!(read(&transport, reg::SHM_LEN_HIGH), u32::MAX);
     }
 }

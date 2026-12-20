@@ -31,7 +31,7 @@
 )]
 
 use anyhow::{Context, Result, ensure};
-use virtio_queue::{DescriptorChain, Queue, QueueT, Reader, Writer};
+use virtio_queue::{DescriptorChain, Queue, QueueOwnedT, QueueT, Reader, Writer};
 use vm_memory::GuestMemoryMmap;
 
 /// Serve every request waiting on `queue`, and return how many there were.
@@ -46,16 +46,38 @@ use vm_memory::GuestMemoryMmap;
 ///
 /// # Errors
 ///
-/// Fails if the used ring cannot be written, which means the driver gave the
-/// device a ring address outside guest memory. The queue is unusable then.
+/// Fails when the queue itself is unusable, which is always the driver's
+/// doing:
+///
+/// - the available ring cannot be read, or claims more requests than the
+///   queue can hold;
+/// - a request starts at a descriptor outside the table, so that there is
+///   nothing to return it by;
+/// - the used ring cannot be written.
+///
+/// The requests served before the failure stay served.
 pub fn serve_requests(
     queue: &mut Queue,
     mem: &GuestMemoryMmap,
     mut serve: impl FnMut(&mut Reader, &mut Writer),
 ) -> Result<usize> {
     let mut served = 0;
-    while let Some(chain) = queue.pop_descriptor_chain(mem) {
+    loop {
+        // `Queue::pop_descriptor_chain` would be shorter, but it turns a
+        // broken available ring into "no requests", and the queue would then
+        // stall without anyone being told.
+        let next = queue
+            .iter(mem)
+            .context("The available ring is unusable")?
+            .next();
+        let Some(chain) = next else {
+            break;
+        };
         let head = chain.head_index();
+        ensure!(
+            head < queue.size(),
+            "A request starts at descriptor {head}, outside the table"
+        );
         let written = match split(mem, chain) {
             Ok((mut input, mut answer)) => {
                 serve(&mut input, &mut answer);
@@ -83,6 +105,12 @@ pub fn serve_requests(
 /// - stops at a descriptor that says another follows, which is what a loop or
 ///   an index outside the table looks like once the crate has cut it short;
 /// - has a buffer outside guest memory.
+///
+/// The guest can rewrite its descriptors after this check, so the order of
+/// readable and writable buffers is a courtesy to the device, not a promise.
+/// What does hold is that the `Reader` only ever covers buffers marked
+/// readable and the `Writer` buffers marked writable, each checked against
+/// guest memory when it is built.
 fn split<'a>(
     mem: &'a GuestMemoryMmap,
     chain: DescriptorChain<&'a GuestMemoryMmap>,
@@ -120,7 +148,7 @@ mod tests {
     use virtio_queue::desc::split::Descriptor;
     use virtio_queue::mock::MockSplitQueue;
     use virtio_queue::{Queue, QueueT};
-    use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
+    use vm_memory::{Address, Bytes, GuestAddress, GuestMemoryMmap};
 
     use super::serve_requests;
 
@@ -349,5 +377,51 @@ mod tests {
 
         let error = serve_requests(&mut queue, &mem, |_, _| {}).unwrap_err();
         assert!(error.to_string().contains("used ring"), "{error}");
+    }
+
+    /// A queue with one good request waiting.
+    fn one_request(mem: &GuestMemoryMmap) -> (MockSplitQueue<'_, GuestMemoryMmap>, Queue) {
+        let vq = MockSplitQueue::new(mem, QUEUE_SIZE);
+        vq.add_desc_chains(&[descriptor(BUFFERS, 4, 0, 0)], 0)
+            .unwrap();
+        let queue = vq.create_queue().unwrap();
+        (vq, queue)
+    }
+
+    #[test]
+    fn a_request_that_starts_outside_the_table_is_an_error() {
+        let mem = memory();
+        let (vq, mut queue) = one_request(&mem);
+        // Point the available ring's first entry past the last descriptor.
+        // The ring is two 16-bit fields, then the entries.
+        let first_entry = vq.avail_addr().checked_add(4).unwrap();
+        mem.write_obj(QUEUE_SIZE.to_le(), first_entry).unwrap();
+
+        let error = serve_requests(&mut queue, &mem, |_, _| panic!("served")).unwrap_err();
+        assert!(error.to_string().contains("outside the table"), "{error}");
+        assert_eq!(used_count(&vq), 0);
+    }
+
+    #[test]
+    fn an_available_ring_that_claims_too_many_requests_is_an_error() {
+        let mem = memory();
+        let (vq, mut queue) = one_request(&mem);
+        // The ring's index says how many requests were ever made. It cannot
+        // be more than a whole queue ahead of what was served.
+        let index = vq.avail_addr().checked_add(2).unwrap();
+        mem.write_obj((QUEUE_SIZE + 1).to_le(), index).unwrap();
+
+        let error = serve_requests(&mut queue, &mem, |_, _| panic!("served")).unwrap_err();
+        assert!(error.to_string().contains("available ring"), "{error}");
+    }
+
+    #[test]
+    fn an_available_ring_outside_guest_memory_is_an_error() {
+        let mem = memory();
+        let (_vq, mut queue) = one_request(&mem);
+        queue.set_avail_ring_address(Some(MEM_SIZE), None);
+
+        let error = serve_requests(&mut queue, &mem, |_, _| panic!("served")).unwrap_err();
+        assert!(error.to_string().contains("available ring"), "{error}");
     }
 }

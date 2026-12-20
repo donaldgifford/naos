@@ -186,10 +186,15 @@ pub mod tests {
             wait_for_processed(&log, &[1]);
             handles[0].write(1).unwrap();
             wait_for_processed(&log, &[1, 0]);
-            // The counter was drained: one kick is one call.
             handles[0].write(1).unwrap();
             wait_for_processed(&log, &[1, 0, 0]);
         });
+        // The loop has stopped, so nothing more can arrive. Each eventfd was
+        // drained when it fired: one kick was one call, with none left over.
+        assert_eq!(log.lock().unwrap().processed, [1, 0, 0]);
+        for kick in &handles {
+            assert!(kick.read().is_err());
+        }
     }
 
     /// A VM with an interrupt controller, whose guest starts at `code`.
