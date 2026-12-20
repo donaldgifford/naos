@@ -21,6 +21,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Carry virtio kicks and interrupts through KVM
 - Give virtio devices a slot and tell the guest about it
 - Add a loopback virtio device for tests
+- Add a virtio disk that reports its size
 
 ### Bug Fixes
 
@@ -37,6 +38,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 ### Refactor
 
 - *(naos-linux)* Run the vCPU on its own thread
+- Let a virtio device say how much of a request it wrote
 
 ### Documentation
 
@@ -63,6 +65,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Record IMPL-0003 Phase 5 and the interrupt-line limit
 - Mark IMPL-0003 completed
 - Refresh IMPL-0004 against the virtio device model
+- Start IMPL-0004
 
 ### Testing
 
@@ -71,6 +74,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Fail the vCPU tests with a breakpoint, not an MMIO read
 - Build the test kernel with the virtio-mmio driver
 - Run guests against the loopback virtio device
+- Build the test kernel with the block layer and virtio_blk
 
 ### Miscellaneous Tasks
 

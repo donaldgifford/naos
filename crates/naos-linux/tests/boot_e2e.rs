@@ -77,9 +77,14 @@ fn boots_to_init_panic_and_exits_zero() {
         !stdout.contains("APIC ID mismatch"),
         "guest CPUID reports the wrong APIC ID\n--- stdout ---\n{stdout}"
     );
+    // With nothing to boot into, the kernel gets as far as it can and
+    // panics. A kernel with a block layer, like the test kernel, gives up
+    // looking for a root disk. One without gives up looking for an init.
+    let no_root = "Kernel panic - not syncing: VFS: Unable to mount root fs";
+    let no_init = "Kernel panic - not syncing: No working init found";
     assert!(
-        stdout.contains("No working init found"),
-        "kernel did not reach the init-panic success signal"
+        stdout.contains(no_root) || stdout.contains(no_init),
+        "kernel did not reach the panic that ends a boot with no root\n--- stdout ---\n{stdout}"
     );
 }
 
@@ -214,8 +219,8 @@ fn boots_an_initramfs_and_runs_its_init() {
         "init did not run\n--- stdout ---\n{stdout}"
     );
     assert!(
-        !stdout.contains("No working init found"),
-        "the kernel did not find /init in the initramfs"
+        !stdout.contains("Kernel panic"),
+        "the kernel did not find /init in the initramfs\n--- stdout ---\n{stdout}"
     );
     // init asked the kernel to reboot, which naos treats as a clean stop.
     assert!(
@@ -271,6 +276,70 @@ fn busybox_initramfs_runs_commands() {
         );
     }
     // `reboot -f` is how a guest stops naos.
+    assert!(
+        output.status.success(),
+        "expected a clean exit, got {:?}\n--- stdout ---\n{stdout}",
+        output.status
+    );
+}
+
+// The first Linux driver to run against the virtio-mmio transport. The
+// kernel's virtio_blk has to complete the whole handshake: negotiate features,
+// set up its queue, and reach DRIVER_OK. It then reads the disk's size from
+// the device's configuration space, and reads sector 0 to look for a
+// partition table. Requests are answered through the queue and an interrupt.
+#[test]
+fn a_guest_binds_the_virtio_disk_and_reads_its_size() {
+    let kernel = kernel_path();
+    let initramfs = busybox_initramfs_path();
+    if !kvm_accessible() || !kernel.exists() || !initramfs.exists() {
+        eprintln!(
+            "skipping boot_e2e: needs /dev/kvm access, a kernel at {}, and an initramfs at {}",
+            kernel.display(),
+            initramfs.display()
+        );
+        return;
+    }
+
+    // 8 MiB and a bit: the partial sector at the end is not part of the disk.
+    let image = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("binds-the-virtio-disk.img");
+    let file = std::fs::File::create(&image).expect("failed to create the disk image");
+    file.set_len(8 * 1024 * 1024 + 100).unwrap();
+    drop(file);
+
+    let script = "mount -t sysfs sysfs /sys && mount -t devtmpfs devtmpfs /dev \
+                  && cd /sys/bus/virtio/devices/virtio0 \
+                  && echo device=$(cat device) status=$(cat status) \
+                  && echo sectors=$(cat /sys/block/vda/size) \
+                  && ls /dev/vda && echo guest-ok; reboot -f";
+    let cmdline = format!("console=ttyS0 reboot=k pci=off rdinit=/bin/sh -- -c \"{script}\"");
+
+    let output = Command::new("timeout")
+        .arg(GUEST_TIMEOUT_SECS)
+        .arg(env!("CARGO_BIN_EXE_naos-linux"))
+        .args(["--kernel", kernel.to_str().unwrap()])
+        .args(["--initramfs", initramfs.to_str().unwrap()])
+        .args(["--cmdline", &cmdline])
+        .args(["--drive", image.to_str().unwrap()])
+        .output()
+        .expect("failed to spawn naos-linux");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for expected in [
+        // The driver's own report of the disk.
+        "virtio_blk virtio0: [vda] 16384 512-byte logical blocks",
+        // Device type 2, and a status of ACKNOWLEDGE | DRIVER | FEATURES_OK |
+        // DRIVER_OK: the handshake finished.
+        "device=0x0002 status=0x0000000f",
+        "sectors=16384",
+        "/dev/vda",
+        "guest-ok",
+    ] {
+        assert!(
+            stdout.lines().any(|line| line.contains(expected)),
+            "missing {expected:?} in guest output\n--- stdout ---\n{stdout}"
+        );
+    }
     assert!(
         output.status.success(),
         "expected a clean exit, got {:?}\n--- stdout ---\n{stdout}",

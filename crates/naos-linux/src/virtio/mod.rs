@@ -14,7 +14,9 @@
 //   notify.rs      the eventfds that carry kicks and interrupts through KVM
 //   slot.rs        where devices sit in the guest, and how it finds them
 //   test_device.rs a loopback device, for testing all of the above
+//   block.rs       a disk, backed by a file on the host
 
+pub mod block;
 pub mod device;
 pub mod notify;
 pub mod queue;

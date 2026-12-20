@@ -24,9 +24,9 @@ lints; crates live under `crates/`.
   MMIO accesses to devices. `virtio/` is the virtio-mmio device model: the
   register block (`transport.rs`), the trait a device implements (`device.rs`),
   virtqueue handling (`queue.rs`), the KVM eventfds for kicks and interrupts
-  (`notify.rs`), and the fixed device slots (`slot.rs`). Its only device so far
-  is a loopback for tests (`test_device.rs`), attached with the hidden
-  `--virtio-test-device` flag.
+  (`notify.rs`), and the fixed device slots (`slot.rs`). Its devices are a disk
+  (`block.rs`, `--drive`) and a loopback for tests (`test_device.rs`, the hidden
+  `--virtio-test-device`).
 - **`crates/naos-macos/`**: placeholder for the Hypervisor.framework backend.
 
 Decisions and plans live under `docs/` and are managed with `docz`: ADRs,

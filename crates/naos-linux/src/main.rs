@@ -1,12 +1,14 @@
 //! CLI entry point for naos-linux.
 //!
-//! Parses the arguments (kernel, memory size, initramfs, command line),
+//! Parses the arguments (kernel, memory size, initramfs, command line, disk),
 //! builds the VMM, and runs it. Errors propagate via anyhow and are
 //! printed to stderr on exit.
 
 use std::path::PathBuf;
 
-use anyhow::Result;
+use std::fs::OpenOptions;
+
+use anyhow::{Context, Result};
 use clap::Parser;
 
 mod boot;
@@ -21,6 +23,7 @@ mod vcpu;
 mod virtio;
 mod vmm;
 
+use virtio::block::Block;
 use virtio::device::VirtioDevice;
 use virtio::test_device::TestDevice;
 
@@ -64,6 +67,11 @@ struct Args {
     #[arg(long)]
     cmdline: Option<String>,
 
+    /// Path to a raw disk image. The guest sees it as /dev/vda, and its
+    /// writes go to the file.
+    #[arg(long, visible_alias = "rootfs", value_name = "PATH")]
+    drive: Option<PathBuf>,
+
     /// Give the guest the loopback virtio device that naos's own tests use.
     /// Hidden from --help: no guest has a driver for it.
     #[arg(long, hide = true)]
@@ -85,7 +93,16 @@ impl Args {
 fn main() -> Result<()> {
     let args = Args::parse();
 
+    // The disk goes first, so that it is always in the first device slot.
     let mut devices: Vec<Box<dyn VirtioDevice>> = Vec::new();
+    if let Some(path) = &args.drive {
+        let image = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .with_context(|| format!("Failed to open the disk image {}", path.display()))?;
+        devices.push(Box::new(Block::new(image)?));
+    }
     if args.virtio_test_device {
         devices.push(Box::new(TestDevice::default()));
     }
@@ -108,6 +125,27 @@ mod tests {
     use std::path::PathBuf;
 
     #[test]
+    fn drive_and_rootfs_are_the_same_optional_flag() {
+        let args = Args::try_parse_from(["naos-linux", "--kernel", "/k"]).unwrap();
+        assert_eq!(args.drive, None);
+        for flag in ["--drive", "--rootfs"] {
+            let args = Args::try_parse_from(["naos-linux", "--kernel", "/k", flag, "/d"]).unwrap();
+            assert_eq!(args.drive, Some(PathBuf::from("/d")), "{flag}");
+        }
+        // One disk: giving both is giving the flag twice.
+        let both = [
+            "naos-linux",
+            "--kernel",
+            "/k",
+            "--drive",
+            "/a",
+            "--rootfs",
+            "/b",
+        ];
+        assert!(Args::try_parse_from(both).is_err());
+    }
+
+    #[test]
     fn the_test_device_is_off_unless_asked_for_and_hidden_from_help() {
         use clap::CommandFactory;
 
@@ -120,6 +158,9 @@ mod tests {
         let help = Args::command().render_long_help().to_string();
         assert!(help.contains("--initramfs"), "{help}");
         assert!(!help.contains("virtio"), "{help}");
+        // The disk flag is shown, with its other name.
+        assert!(help.contains("--drive <PATH>"), "{help}");
+        assert!(help.contains("rootfs"), "{help}");
     }
 
     #[test]
