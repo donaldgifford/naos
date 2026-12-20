@@ -33,7 +33,7 @@ docz create impl "Your Implementation Title"
 | ID | Title | Status | Date | Author | Link |
 |----|-------|--------|------|--------|------|
 | IMPL-0001 | Event loop and concurrency model | Completed | 2026-07-06 | Donald Gifford | [0001-event-loop-and-concurrency-model.md](0001-event-loop-and-concurrency-model.md) |
-| IMPL-0002 | Interactive serial console | In Progress | 2026-07-06 | Donald Gifford | [0002-interactive-serial-console.md](0002-interactive-serial-console.md) |
+| IMPL-0002 | Interactive serial console | Completed | 2026-07-06 | Donald Gifford | [0002-interactive-serial-console.md](0002-interactive-serial-console.md) |
 | IMPL-0003 | virtio-mmio device model | Draft | 2026-07-06 | Donald Gifford | [0003-virtio-mmio-device-model.md](0003-virtio-mmio-device-model.md) |
 | IMPL-0004 | Block storage via virtio-blk | Draft | 2026-07-06 | Donald Gifford | [0004-block-storage-via-virtio-blk.md](0004-block-storage-via-virtio-blk.md) |
 | IMPL-0005 | Guest networking and SSH | Draft | 2026-07-06 | Donald Gifford | [0005-guest-networking-and-ssh.md](0005-guest-networking-and-ssh.md) |

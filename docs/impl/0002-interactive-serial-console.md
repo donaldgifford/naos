@@ -1,7 +1,7 @@
 ---
 id: IMPL-0002
 title: "Interactive serial console"
-status: In Progress
+status: Completed
 author: Donald Gifford
 created: 2026-07-06
 ---
@@ -9,7 +9,7 @@ created: 2026-07-06
 
 # IMPL 0002: Interactive serial console
 
-**Status:** In Progress
+**Status:** Completed
 **Author:** Donald Gifford
 **Date:** 2026-07-06
 
@@ -53,7 +53,8 @@ serial console. Host stdin is routed into vm-superio's receive FIFO, the
 receive interrupt is delivered to the guest via KVM `irqfd` on GSI 4, and the
 host terminal runs in raw mode with a QEMU-style `Ctrl-a x` escape hatch. A
 busybox initramfs gives the guest a userspace, so `just run --initramfs ...`
-yields a shell prompt, runs commands, and exits 0 on `poweroff`.
+yields a shell prompt, runs commands, and exits 0 on `Ctrl-a x` or `reboot -f`.
+`poweroff` was meant to exit too and does not: see Phase 4.
 
 **Implements:** [[0002-interactive-serial-console]]
 
@@ -304,12 +305,12 @@ hand control to. Independent of IMPL 0001.
   and 2) nothing can be typed, so commands were run by passing a script to the
   shell on the kernel command line. The same method is now an automated test,
   `busybox_initramfs_runs_commands`, and CI builds the image for it.
-- [ ] `poweroff` exits 0. **It does not.** With no ACPI or other power-off
+- `poweroff` exits 0. **Dropped: it does not.** With no ACPI or other power-off
   method, the kernel turns `poweroff` into a halt: the vCPU sits in `HLT`
   inside KVM and naos keeps waiting. `halt` and a kernel panic without
   `panic=1` end the same way. `reboot -f` works and exits 0. Fixing this needs
   either a power-off device for the guest or a way for naos to notice a halted
-  guest, and is not planned here: once Phase 2 lands, `Ctrl-a x` is the way out.
+  guest, and is not planned here: `Ctrl-a x` (Phase 2) is the way out.
 
 #### Success Criteria
 
@@ -420,7 +421,7 @@ source design. These are implementation-level details only.
 | `crates/naos-linux/src/main.rs` | Modify | Add `--initramfs`, derive the interactive cmdline default, register the `term` module. |
 | `crates/naos-linux/src/kernel.rs` | Modify | Initramfs loader with top-down, page-aligned placement and an overlap/oversize guard, with tests. |
 | `crates/naos-linux/src/boot.rs` | Modify | `write_boot_params` writes `hdr.ramdisk_image`/`ramdisk_size` and `ext_ramdisk_image`/`ext_ramdisk_size`; zero when no initramfs. |
-| `crates/naos-linux/tests/interactive_e2e.rs` | Create | KVM-gated interactive e2e: prompt, `ls`, `uname -a`, `poweroff`, exit 0. |
+| `crates/naos-linux/tests/boot_e2e.rs` | Modify | KVM-gated interactive e2e on a pty: prompt, a command, Ctrl-C, `halt -f`, `Ctrl-a x`, exit 0. |
 | `crates/naos-linux/tests/boot_e2e.rs` | Modify | Keep the no-initramfs boot-to-panic case as a regression guard. |
 | `scripts/build-initramfs.sh` | Create | Build a static busybox from source and pack `testdata/initramfs.cpio.gz`. |
 | `scripts/build-test-kernel-x86_64.sh` | Modify | Add `CONFIG_BLK_DEV_INITRD`, `CONFIG_RD_GZIP`, `CONFIG_DEVTMPFS`, `CONFIG_DEVTMPFS_MOUNT`, `CONFIG_PROC_FS`, `CONFIG_SYSFS`. |

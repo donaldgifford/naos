@@ -47,6 +47,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Fix the vCPU wakeup protocol before M2
 - Mark IMPL-0001 in progress
 - Complete IMPL-0001 and move Phase 4 to its first users
+- Complete IMPL-0002
 
 ### Testing
 
