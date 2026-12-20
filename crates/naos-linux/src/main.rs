@@ -68,7 +68,9 @@ struct Args {
     cmdline: Option<String>,
 
     /// Path to a raw disk image. The guest sees it as /dev/vda, and its
-    /// writes go to the file.
+    /// writes go to the file. The kernel is told to use it as its root file
+    /// system ("root=/dev/vda rw"), which it does unless an initramfs or a
+    /// later root= in --cmdline says otherwise.
     #[arg(long, visible_alias = "rootfs", value_name = "PATH")]
     drive: Option<PathBuf>,
 
@@ -78,14 +80,27 @@ struct Args {
     virtio_test_device: bool,
 }
 
+/// Kernel parameters that make the disk the root file system, writable.
+/// The disk is always the first virtio-blk device, so it is `vda`.
+const ROOT_ON_DISK: &str = "root=/dev/vda rw";
+
 impl Args {
     /// The command line to boot with: the user's, or the default for this
     /// kind of boot.
-    fn cmdline(&self) -> &str {
-        match (&self.cmdline, &self.initramfs) {
+    ///
+    /// With a disk, the parameters that make it the root file system go in
+    /// front. In front, because the kernel hands whatever follows a `--` to
+    /// init, and because the last `root=` wins, so the user's does.
+    fn cmdline(&self) -> String {
+        let cmdline = match (&self.cmdline, &self.initramfs) {
             (Some(cmdline), _) => cmdline,
             (None, Some(_)) => CMDLINE_WITH_INITRAMFS,
             (None, None) => CMDLINE,
+        };
+        if self.drive.is_some() {
+            format!("{ROOT_ON_DISK} {cmdline}")
+        } else {
+            cmdline.to_owned()
         }
     }
 }
@@ -111,7 +126,7 @@ fn main() -> Result<()> {
         &args.kernel,
         args.initramfs.as_deref(),
         args.mem,
-        args.cmdline(),
+        &args.cmdline(),
         devices,
     )?;
 
@@ -181,6 +196,46 @@ mod tests {
         assert_eq!(
             args.cmdline(),
             "console=ttyS0 reboot=k pci=off rdinit=/init"
+        );
+    }
+
+    #[test]
+    fn a_drive_puts_the_root_parameters_in_front() {
+        // With the default command line.
+        let args = Args::try_parse_from(["naos-linux", "--kernel", "/k", "--drive", "/d"]).unwrap();
+        assert_eq!(
+            args.cmdline(),
+            "root=/dev/vda rw console=ttyS0 reboot=k panic=1 pci=off"
+        );
+
+        // In front of the user's text: before a `--`, and before a `root=`
+        // of the user's own, which the kernel then prefers.
+        let args = Args::try_parse_from([
+            "naos-linux",
+            "--kernel",
+            "/k",
+            "--rootfs",
+            "/d",
+            "--cmdline",
+            "root=/dev/vdb -- -c true",
+        ])
+        .unwrap();
+        assert_eq!(args.cmdline(), "root=/dev/vda rw root=/dev/vdb -- -c true");
+
+        // With an initramfs too, whose default still names its own init.
+        let args = Args::try_parse_from([
+            "naos-linux",
+            "--kernel",
+            "/k",
+            "--drive",
+            "/d",
+            "--initramfs",
+            "/i",
+        ])
+        .unwrap();
+        assert_eq!(
+            args.cmdline(),
+            "root=/dev/vda rw console=ttyS0 reboot=k pci=off rdinit=/init"
         );
     }
 

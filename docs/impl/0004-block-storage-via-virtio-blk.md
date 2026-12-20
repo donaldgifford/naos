@@ -405,31 +405,62 @@ image, inject `root=/dev/vda rw`, and reach a shell on the disk rootfs.
 
 #### Tasks
 
-- [ ] When a drive is present, add `root=/dev/vda rw` to the cmdline. Put it
+- [x] When a drive is present, add `root=/dev/vda rw` to the cmdline. Put it
       in front of the user's text, as `slot::cmdline` does with
       `virtio_mmio.device=`: after a `--` the kernel would hand it to init.
       In front also means that a `root=` the user gives comes later and
       wins.
-- [ ] Add an image-build script, a `justfile` recipe for it, and a section in
+- [x] Add an image-build script, a `justfile` recipe for it, and a section in
       `DEVELOPMENT.md`: make an ext4 image from the busybox tree that
       `scripts/build-initramfs.sh` leaves in `target/initramfs/rootfs`, with
       `mkfs.ext4 -d`. No mount and no root access (Open Question 5).
-- [ ] Make the kernel find an init on the disk. The busybox tree has `/init`,
+- [x] Make the kernel find an init on the disk. The busybox tree has `/init`,
       which is where an initramfs is looked up. For a disk root the kernel
       tries `/sbin/init`, `/etc/init`, `/bin/init` and `/bin/sh`. Either add
       `/sbin/init` to the image or inject `init=/init` with `root=/dev/vda`.
-- [ ] Add `EXT4_FS` to `KERNEL_OPTIONS` in
+- [x] Add `EXT4_FS` to `KERNEL_OPTIONS` in
       `scripts/build-test-kernel-x86_64.sh` and explain it in `DEVELOPMENT.md`
       next to the other options. `BLOCK` and `VIRTIO_BLK` arrive in Phase 1.
-- [ ] Add what the tests in Phase 5 need to `BUSYBOX_OPTIONS` in
+- [x] Add what the tests in Phase 5 need to `BUSYBOX_OPTIONS` in
       `scripts/build-initramfs.sh`: at least `SYNC`. The image has no `sync`
       or `dd` today.
-- [ ] Confirm the initramfs path ([[0002-interactive-serial-console]]) still
+- [x] Confirm the initramfs path ([[0002-interactive-serial-console]]) still
       works and that `--drive` and an initramfs may coexist. With both, the
       default cmdline carries `rdinit=/init`, so the initramfs wins unless its
       init switches root.
-- [ ] Manually verify a boot: `naos-linux --kernel <vmlinux> --drive rootfs.img`
+- [x] Manually verify a boot: `naos-linux --kernel <vmlinux> --drive rootfs.img`
       reaches the busybox shell, running from the ext4 rootfs.
+
+Notes from this phase:
+
+- **It boots.** `naos-linux --kernel testdata/vmlinux --drive
+  testdata/rootfs.ext4` mounts ext4 from `/dev/vda`, runs `/sbin/init` and
+  reaches the busybox shell. `a_guest_boots_from_the_disk_and_keeps_what_it_
+  writes` in `tests/boot_e2e.rs` does this on a terminal, writes a file,
+  reboots, and reads the file back on a second boot. The manual check became
+  a test because the image is cheap to build in CI.
+- **`root=/dev/vda rw` is added in `main.rs`**, in `Args::cmdline`, not in
+  `slot::cmdline`: it is about what the user asked to boot from, not about
+  where a device sits.
+- **Init on the disk is a symlink**, `/sbin/init` to `/init`, made by
+  `scripts/build-initramfs.sh`. One tree serves both images, and no
+  `init=` is injected.
+- **`/init` reopens `/dev/console`** after mounting devtmpfs. An initramfs
+  has a `/dev/console` when the kernel starts init. The ext4 image has an
+  empty `/dev`, because making a device node needs root, so init starts
+  with no input or output there.
+- **`scripts/build-rootfs-image.sh`** writes `testdata/rootfs.ext4`, 16 MiB,
+  with `mkfs.ext4 -d`. A fixed UUID, hash seed and `E2FSPROGS_FAKE_TIME`
+  make two runs give the same bytes. Files in the image belong to the user
+  who built it; the guest runs as root and does not care.
+- **CI** builds the disk image in the initramfs job and caches the two
+  together, under a hash of both scripts. This is the "disk image built and
+  cached in CI" task of Phase 5, done early because the boot test needs it.
+- **`--drive` with `--initramfs`** still boots the initramfs: the disk tests
+  from Phases 1 and 2 run that way, now with `root=/dev/vda rw` in front,
+  and pass unchanged.
+- A forced reboot does not write out the guest's cache. The test runs `sync`
+  first, and the second boot replays the ext4 journal.
 
 #### Success Criteria
 
@@ -456,7 +487,7 @@ boot, and prove that a guest flush makes writes survive a relaunch.
       not stop naos; a reset does, with exit 0.
 - [ ] Assert at the host level that the bytes are present in the raw image file
       after the guest's FLUSH, exercising `VIRTIO_BLK_F_FLUSH` end to end.
-- [ ] Build the disk image in CI the way the kernel and the initramfs are
+- [x] (Done in Phase 4, in the initramfs job.) Build the disk image in CI the way the kernel and the initramfs are
       built: a job that caches it under a hash of its build script, restored
       by the Test and Coverage jobs with `fail-on-cache-miss`. Without that
       the e2e tests skip in CI and prove nothing.

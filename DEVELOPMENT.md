@@ -148,6 +148,8 @@ an option without a reason:
 - **BLOCK / VIRTIO_BLK** — the kernel's block layer, which `tinyconfig` leaves
   out, and the driver for a virtio disk. Together they give a guest started with
   `--drive` its `/dev/vda`.
+- **EXT4_FS** — the file system on the disk image that `just rootfs` builds.
+  Without it the kernel finds `/dev/vda` but cannot mount it as its root.
 
 ### Upgrading the kernel
 
@@ -262,6 +264,35 @@ How a guest stops naos:
 
 To change what is in the image, edit `BUSYBOX_OPTIONS` or the `/init` text in
 `scripts/build-initramfs.sh`.
+
+### Booting from a disk
+
+Pass `--drive` (or `--rootfs`, the same flag) to give the guest a raw disk
+image. The guest sees it as `/dev/vda`, and what it writes goes to the file.
+
+naos puts `root=/dev/vda rw` in front of the kernel command line, so with no
+initramfs the kernel mounts the disk as its root file system and runs
+`/sbin/init` from it. To use the disk for something else, pass your own `root=`
+in `--cmdline`: the kernel takes the last one. With `--initramfs` as well, the
+initramfs is the root and the disk is only a disk.
+
+`just rootfs` builds a disk image to boot from: a 16 MiB ext4 file system
+holding the same busybox tree as the initramfs, written to
+`testdata/rootfs.ext4`. Run `just initramfs` first, because the script packs the
+tree that one leaves in `target/initramfs/rootfs`. It needs `mkfs.ext4` from
+e2fsprogs, which fills the image from the directory, so nothing is mounted and
+it does not need root.
+
+```bash
+just rootfs                                                   # Debian/Ubuntu
+nix-shell -p e2fsprogs --run ./scripts/build-rootfs-image.sh  # NixOS
+just run --kernel testdata/vmlinux --drive testdata/rootfs.ext4
+```
+
+You get the same shell as with the initramfs, but files you write are still
+there on the next boot. Run `sync` before `reboot -f`: a forced reboot does not
+write out what the guest has cached. Boot a copy if you want to keep the image
+as built.
 
 ## When it doesn't work
 

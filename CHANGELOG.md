@@ -24,6 +24,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Add a virtio disk that reports its size
 - Bound one pass over a virtqueue
 - Serve reads, writes and flushes on the virtio disk
+- Boot from the virtio disk
 
 ### Bug Fixes
 
@@ -87,4 +88,5 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Run the KVM tests on GitHub-hosted runners
 - Boot a pinned test kernel on every pull request
 - Build the docs in the lint job
+- Add an ext4 disk image to boot from
 
