@@ -49,6 +49,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Complete IMPL-0001 and move Phase 4 to its first users
 - Complete IMPL-0002
 - Refresh IMPL-0003 and IMPL-0004 against the current code
+- Build the IMPL-0004 disk image from the busybox tree
 
 ### Testing
 

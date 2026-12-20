@@ -55,7 +55,7 @@ virtio-mmio substrate. The device serves a block config space (capacity),
 parses `virtio_blk_req` chains off one split virtqueue, and services read,
 write, and flush requests against a raw host image, first with a synchronous
 file engine and then with an `io_uring` asynchronous engine driven by the
-event loop. The guest boots from `/dev/vda` to a serial login and its writes
+event loop. The guest boots from `/dev/vda` to a shell on the serial console and its writes
 survive across runs.
 
 **Implements:** [[0004-block-storage-via-virtio-blk]]
@@ -284,18 +284,21 @@ planned enhancement for high-latency, network-backed storage.
 ### Phase 4: Booting from a virtio-blk root filesystem
 
 Boot a real rootfs image from the block device end to end: build a raw ext4
-image, inject `root=/dev/vda rw`, and reach a serial login on the disk rootfs.
+image, inject `root=/dev/vda rw`, and reach a shell on the disk rootfs.
 
 #### Tasks
 
 - [ ] In `vmm.rs`, when a drive is present, append `root=/dev/vda rw` to the
       cmdline alongside the substrate's `virtio_mmio.device=<size>@<addr>:<irq>`
       clause; preserve an explicit `--cmdline` (append, do not override).
-- [ ] Add an image-build recipe to the `justfile` and `DEVELOPMENT.md`:
-      `truncate` to size, `mkfs.ext4 -F`, mount, unpack an Alpine `minirootfs`
-      tarball, set up a serial getty on `ttyS0`, unmount. Mounting needs root,
-      and the tests need the image in CI: see Open Question 5 before building
-      this.
+- [ ] Add an image-build script, a `justfile` recipe for it, and a section in
+      `DEVELOPMENT.md`: make an ext4 image from the busybox tree that
+      `scripts/build-initramfs.sh` leaves in `target/initramfs/rootfs`, with
+      `mkfs.ext4 -d`. No mount and no root access (Open Question 5).
+- [ ] Make the kernel find an init on the disk. The busybox tree has `/init`,
+      which is where an initramfs is looked up. For a disk root the kernel
+      tries `/sbin/init`, `/etc/init`, `/bin/init` and `/bin/sh`. Either add
+      `/sbin/init` to the image or inject `init=/init` with `root=/dev/vda`.
 - [ ] Add `BLOCK`, `VIRTIO_BLK` and `EXT4_FS` to `KERNEL_OPTIONS` in
       `scripts/build-test-kernel-x86_64.sh` and explain them in
       `DEVELOPMENT.md` next to the other options. CI rebuilds the kernel once.
@@ -304,11 +307,11 @@ image, inject `root=/dev/vda rw`, and reach a serial login on the disk rootfs.
       default cmdline carries `rdinit=/init`, so the initramfs wins unless its
       init switches root.
 - [ ] Manually verify a boot: `naos-linux --kernel <vmlinux> --drive rootfs.img`
-      reaches a serial login backed by the ext4 rootfs.
+      reaches the busybox shell, running from the ext4 rootfs.
 
 #### Success Criteria
 
-- The guest boots from `/dev/vda` through ext4 to a serial login shell.
+- The guest boots from `/dev/vda` through ext4 to the busybox shell.
 - Omitting `--drive` yields the prior initramfs or bare-boot behavior unchanged.
 
 ### Phase 5: Testing and durability
@@ -433,7 +436,7 @@ Added on 2026-12-20. Phase 4 was written before the busybox initramfs existed.
   may not want to give a build script.
 - **other** — *(write-in)*
 
-**Decision:** pending
+**Decision:** a — build the ext4 image from the busybox tree with `mkfs.ext4 -d`: no root access, no mount, no second download. Decided on 2026-12-20.
 
 ## File Changes
 
@@ -446,7 +449,8 @@ Added on 2026-12-20. Phase 4 was written before the busybox initramfs existed.
 | `crates/naos-linux/src/vmm.rs` | Modify | Open the image `O_RDWR`, construct and register `Block` with the transport, append `root=/dev/vda rw` when a drive is present. |
 | `crates/naos-linux/Cargo.toml` | Modify | Add `io-uring`; consume `virtio-queue` / `virtio-bindings` introduced by IMPL-0003. |
 | `crates/naos-linux/tests/block_e2e.rs` | Create | KVM-gated data-integrity and durability end-to-end tests; skip without `/dev/kvm` or the image artifact. |
-| `justfile` | Modify | Image-build recipe (see Open Question 5). |
+| `scripts/build-rootfs-image.sh` | Create | Make an ext4 image from the busybox tree with `mkfs.ext4 -d`. |
+| `justfile` | Modify | A recipe that runs the image-build script. |
 | `scripts/build-test-kernel-x86_64.sh` | Modify | Add `BLOCK`, `VIRTIO_BLK` and `EXT4_FS` to `KERNEL_OPTIONS`. |
 | `.github/workflows/ci.yml` | Modify | Build and cache the disk image for the Test and Coverage jobs. |
 | `DEVELOPMENT.md` | Modify | Document the image recipe and the new kernel options. |
