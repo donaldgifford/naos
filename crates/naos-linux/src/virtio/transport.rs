@@ -22,13 +22,20 @@
 //   0x034  QueueNumMax         R   the largest size that queue may have
 //   0x038  QueueNum            W   the size the driver chose
 //   0x044  QueueReady          RW  1 once the driver has set the queue up
+//   0x060  InterruptStatus     R   why the device interrupted
+//   0x064  InterruptACK        W   the reasons the driver has handled
 //   0x070  Status              RW  the status handshake
 //   0x080  QueueDescLow/High   W   where the descriptor table is
 //   0x090  QueueDriverLow/High W   where the available ring is
 //   0x0a0  QueueDeviceLow/High W   where the used ring is
+//   0x0fc  ConfigGeneration    R   always 0: no device changes its config
+//   0x100+ Config              RW  the device's own configuration space
 //
-// The interrupt registers arrive with IMPL-0003 Phase 3. Until then they read
-// as zero and ignore writes, like any register this file does not know.
+// One register is missing on purpose: QueueNotify (0x050), which the driver
+// writes to say a queue has new requests. KVM handles that write itself and
+// signals an eventfd, so it never reaches this file. See `notify.rs`.
+//
+// Any other register reads as zero and ignores writes.
 //
 // Queues
 // ------
@@ -36,6 +43,8 @@
 // see `queue.rs`. The driver tells the device where they are through the queue
 // registers, one queue at a time, after the features are settled and before
 // DRIVER_OK. The transport records that in a `virtio_queue::Queue` per queue.
+// At DRIVER_OK the device is given a copy of each queue, and from then on the
+// device's copies are the live ones.
 //
 // The status handshake (virtio 1.2 sections 2.1 and 3.1.1)
 // ---------------------------------------------------------
@@ -54,12 +63,15 @@
 // Any other change is a driver bug. The device answers it by setting
 // DEVICE_NEEDS_RESET, after which only a reset is accepted.
 
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
 use anyhow::{Context, Result};
 use virtio_bindings::virtio_config::VIRTIO_F_VERSION_1 as VERSION_1_BIT;
 use virtio_bindings::virtio_mmio as reg;
 use virtio_queue::{Queue, QueueT};
+use vm_memory::GuestMemoryMmap;
 
-use super::device::VirtioDevice;
+use super::device::{Interrupt, VirtioDevice};
 
 /// Status bits (virtio 1.2 section 2.1).
 pub mod status {
@@ -96,9 +108,25 @@ const VERSION: u32 = 2;
 /// `VendorID`: the bytes "naos". Drivers do not act on it.
 const VENDOR_ID: u32 = u32::from_le_bytes(*b"naos");
 
+/// The offset of the device's configuration space in its register block.
+const CONFIG_SPACE: u64 = reg::VIRTIO_MMIO_CONFIG as u64;
+
+/// Lock a transport.
+///
+/// The vCPU thread locks it for each register access, and the event-loop
+/// thread locks it to serve a queue. Like `serial::lock`, this tolerates a
+/// lock poisoned by a panic on the other thread.
+pub fn lock(transport: &Mutex<MmioTransport>) -> MutexGuard<'_, MmioTransport> {
+    transport.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// One virtio device's MMIO register block.
 pub struct MmioTransport {
     device: Box<dyn VirtioDevice>,
+    /// Guest memory, to hand to the device when it is activated.
+    mem: Arc<GuestMemoryMmap>,
+    /// The device's interrupt line, and the `InterruptStatus` register.
+    interrupt: Interrupt,
     /// `DeviceFeaturesSel` and `DriverFeaturesSel`, as last written.
     device_features_sel: u32,
     driver_features_sel: u32,
@@ -108,19 +136,21 @@ pub struct MmioTransport {
     status: u32,
     /// `QueueSel`, as last written.
     queue_sel: u32,
-    /// The device's queues, in the order of `VirtioDevice::queue_max_sizes`.
+    /// The device's queues as the driver configured them, in the order of
+    /// `VirtioDevice::queue_max_sizes`.
     queues: Vec<Queue>,
 }
 
 impl MmioTransport {
     /// Put `device` behind a register block, in the reset state.
     ///
-    /// Fails if the device asks for a queue size that is not a power of two.
+    /// Fails if the device asks for a queue size that is not a power of two,
+    /// or if the interrupt eventfd cannot be created.
     #[cfg_attr(
         not(test),
         expect(dead_code, reason = "no device is created until IMPL-0003 Phase 4")
     )]
-    pub fn new(device: Box<dyn VirtioDevice>) -> Result<Self> {
+    pub fn new(device: Box<dyn VirtioDevice>, mem: Arc<GuestMemoryMmap>) -> Result<Self> {
         let queues = device
             .queue_max_sizes()
             .iter()
@@ -129,6 +159,8 @@ impl MmioTransport {
             .context("A virtio device asked for an invalid queue size")?;
         Ok(Self {
             device,
+            mem,
+            interrupt: Interrupt::new().context("Failed to create a virtio interrupt eventfd")?,
             device_features_sel: 0,
             driver_features_sel: 0,
             driver_features: 0,
@@ -136,6 +168,56 @@ impl MmioTransport {
             queue_sel: 0,
             queues,
         })
+    }
+
+    /// The device's interrupt line, to bind to a guest interrupt.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "no device is created until IMPL-0003 Phase 4")
+    )]
+    pub fn interrupt(&self) -> &Interrupt {
+        &self.interrupt
+    }
+
+    /// How many queues the device has.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "no device is created until IMPL-0003 Phase 4")
+    )]
+    pub fn queue_count(&self) -> usize {
+        self.queues.len()
+    }
+
+    /// The driver kicked queue `index`: let the device serve it.
+    ///
+    /// Does nothing unless the device is running. A kick can arrive late,
+    /// after a reset, because it travels through an eventfd.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "no device is created until IMPL-0003 Phase 4")
+    )]
+    pub fn process_queue(&mut self, index: usize) {
+        if self.status != RUNNING || index >= self.queues.len() {
+            return;
+        }
+        if self.device.process_queue(index).is_err() {
+            self.fail();
+        }
+    }
+
+    /// The device cannot go on: tell the driver it needs a reset.
+    ///
+    /// A driver that is already running is told by interrupt (virtio 1.2
+    /// section 2.1.2). One that is still in the handshake reads `Status`
+    /// next anyway.
+    fn fail(&mut self) {
+        let running = self.status & status::DRIVER_OK != 0;
+        self.status |= status::DEVICE_NEEDS_RESET;
+        if running {
+            // If the eventfd cannot be written there is no way left to tell
+            // the guest, and the status bit is already set.
+            let _ = self.interrupt.signal_config_change();
+        }
     }
 
     /// The queue that `QueueSel` names, if the device has one there.
@@ -165,8 +247,13 @@ impl MmioTransport {
     /// Handle a guest read of `data.len()` bytes at `offset` in the block.
     ///
     /// Registers are 32 bits wide and must be read whole (virtio 1.2 section
-    /// 4.2.2.2). Any other access reads as zero.
+    /// 4.2.2.2). Any other access reads as zero. The device's configuration
+    /// space may be read at any width.
     pub fn read(&self, offset: u64, data: &mut [u8]) {
+        if let Some(config_offset) = offset.checked_sub(CONFIG_SPACE) {
+            self.device.read_config(config_offset, data);
+            return;
+        }
         let value = match u32::try_from(offset) {
             Ok(reg::VIRTIO_MMIO_MAGIC_VALUE) => MAGIC,
             Ok(reg::VIRTIO_MMIO_VERSION) => VERSION,
@@ -183,6 +270,7 @@ impl MmioTransport {
             Ok(reg::VIRTIO_MMIO_QUEUE_READY) => self
                 .selected_queue()
                 .map_or(0, |queue| queue.ready().into()),
+            Ok(reg::VIRTIO_MMIO_INTERRUPT_STATUS) => self.interrupt.status(),
             Ok(reg::VIRTIO_MMIO_STATUS) => self.status,
             _ => 0,
         };
@@ -197,6 +285,10 @@ impl MmioTransport {
     /// A write that is not 32 bits wide, or to a register that is read-only or
     /// unknown, is ignored.
     pub fn write(&mut self, offset: u64, data: &[u8]) {
+        if let Some(config_offset) = offset.checked_sub(CONFIG_SPACE) {
+            self.device.write_config(config_offset, data);
+            return;
+        }
         let Ok(bytes) = <[u8; 4]>::try_from(data) else {
             return;
         };
@@ -209,6 +301,7 @@ impl MmioTransport {
             reg::VIRTIO_MMIO_DRIVER_FEATURES_SEL => self.driver_features_sel = value,
             reg::VIRTIO_MMIO_DRIVER_FEATURES => self.write_driver_features(value),
             reg::VIRTIO_MMIO_STATUS => self.write_status(value),
+            reg::VIRTIO_MMIO_INTERRUPT_ACK => self.interrupt.acknowledge(value),
             reg::VIRTIO_MMIO_QUEUE_SEL => self.queue_sel = value,
             // A size that does not fit, is not a power of two, or is larger
             // than QueueNumMax leaves the size as it was.
@@ -275,9 +368,8 @@ impl MmioTransport {
             // Linux reads the status and writes it back with one more bit, so
             // rewriting the current value is normal.
             (current, new) if current == new => {}
-            (0, ACKNOWLEDGED) | (ACKNOWLEDGED, HAS_DRIVER) | (FEATURES_CHOSEN, RUNNING) => {
-                self.status = value;
-            }
+            (0, ACKNOWLEDGED) | (ACKNOWLEDGED, HAS_DRIVER) => self.status = value,
+            (FEATURES_CHOSEN, RUNNING) => self.activate(),
             (HAS_DRIVER, FEATURES_CHOSEN) => {
                 // The driver must accept VERSION_1 and nothing that was not
                 // offered. If it did not, FEATURES_OK stays clear, and the
@@ -288,12 +380,34 @@ impl MmioTransport {
                     self.status = value;
                 }
             }
-            _ => self.status |= status::DEVICE_NEEDS_RESET,
+            _ => self.fail(),
         }
     }
 
-    /// Return to the state of a new transport.
+    /// `DRIVER_OK`: give the device its queues and let it run.
+    fn activate(&mut self) {
+        // The device gets its own copy of each queue. The copies here keep
+        // answering the queue registers.
+        let queues: Result<Vec<Queue>, _> = self
+            .queues
+            .iter()
+            .map(|queue| Queue::try_from(queue.state()))
+            .collect();
+        // A queue's fields were each checked when the driver wrote them, so
+        // the copy is not expected to fail.
+        let Ok(queues) = queues else {
+            self.fail();
+            return;
+        };
+        self.status = RUNNING;
+        self.device
+            .activate(Arc::clone(&self.mem), queues, self.interrupt.clone());
+    }
+
+    /// Return to the state of a new transport, and tell the device.
     fn reset(&mut self) {
+        self.device.reset();
+        self.interrupt.clear();
         self.device_features_sel = 0;
         self.driver_features_sel = 0;
         self.driver_features = 0;
@@ -328,13 +442,16 @@ fn halves(features: u64) -> [u32; 2] {
 pub mod tests {
     use std::sync::{Arc, Mutex};
 
-    use virtio_queue::QueueT;
+    use anyhow::{Result, bail};
+    use virtio_bindings::virtio_mmio::{VIRTIO_MMIO_INT_CONFIG, VIRTIO_MMIO_INT_VRING};
+    use virtio_queue::{Queue, QueueT};
+    use vm_memory::{GuestAddress, GuestMemoryMmap};
 
     use super::{
         FEATURES_CHOSEN, MAGIC, MmioTransport, RUNNING, VENDOR_ID, VIRTIO_F_VERSION_1, halves,
         status,
     };
-    use crate::virtio::device::VirtioDevice;
+    use crate::virtio::device::{Interrupt, VirtioDevice};
 
     /// Register offsets, under the names the specification gives them.
     mod reg {
@@ -352,6 +469,8 @@ pub mod tests {
         pub const QUEUE_NUM_MAX: u64 = raw::VIRTIO_MMIO_QUEUE_NUM_MAX as u64;
         pub const QUEUE_NUM: u64 = raw::VIRTIO_MMIO_QUEUE_NUM as u64;
         pub const QUEUE_READY: u64 = raw::VIRTIO_MMIO_QUEUE_READY as u64;
+        pub const INTERRUPT_STATUS: u64 = raw::VIRTIO_MMIO_INTERRUPT_STATUS as u64;
+        pub const INTERRUPT_ACK: u64 = raw::VIRTIO_MMIO_INTERRUPT_ACK as u64;
         pub const STATUS: u64 = raw::VIRTIO_MMIO_STATUS as u64;
         pub const QUEUE_DESC_LOW: u64 = raw::VIRTIO_MMIO_QUEUE_DESC_LOW as u64;
         pub const QUEUE_DESC_HIGH: u64 = raw::VIRTIO_MMIO_QUEUE_DESC_HIGH as u64;
@@ -359,16 +478,36 @@ pub mod tests {
         pub const QUEUE_DRIVER_HIGH: u64 = raw::VIRTIO_MMIO_QUEUE_AVAIL_HIGH as u64;
         pub const QUEUE_DEVICE_LOW: u64 = raw::VIRTIO_MMIO_QUEUE_USED_LOW as u64;
         pub const QUEUE_DEVICE_HIGH: u64 = raw::VIRTIO_MMIO_QUEUE_USED_HIGH as u64;
+        pub const CONFIG_GENERATION: u64 = raw::VIRTIO_MMIO_CONFIG_GENERATION as u64;
+        pub const CONFIG: u64 = raw::VIRTIO_MMIO_CONFIG as u64;
     }
 
-    /// A device with a type, features and queues, that records what was
-    /// accepted.
+    /// What a `MockDevice` was asked to do, in order.
+    #[derive(Default)]
+    pub struct Log {
+        /// Every value passed to `ack_features`.
+        pub acked: Vec<u64>,
+        /// For each `activate`: every queue's (size, descriptor table, ready).
+        pub activations: Vec<Vec<(u16, u64, bool)>>,
+        /// The interrupt handle from the last `activate`.
+        pub interrupt: Option<Interrupt>,
+        /// Every index passed to `process_queue`.
+        pub processed: Vec<usize>,
+        pub resets: usize,
+        /// Every `write_config`: (offset, bytes).
+        pub config_writes: Vec<(u64, Vec<u8>)>,
+    }
+
+    /// A device with a type, features, queues and a config space, that
+    /// records what the transport asks of it.
     pub struct MockDevice {
         pub device_type: u32,
         pub features: u64,
         pub queue_max_sizes: Vec<u16>,
-        /// Every value passed to `ack_features`, in order.
-        pub acked: Arc<Mutex<Vec<u64>>>,
+        pub config: Vec<u8>,
+        /// Make `process_queue` fail.
+        pub broken: bool,
+        pub log: Arc<Mutex<Log>>,
     }
 
     impl MockDevice {
@@ -377,7 +516,9 @@ pub mod tests {
                 device_type,
                 features,
                 queue_max_sizes: vec![256, 64],
-                acked: Arc::default(),
+                config: b"CONFIG".to_vec(),
+                broken: false,
+                log: Arc::default(),
             }
         }
     }
@@ -390,22 +531,76 @@ pub mod tests {
             self.features
         }
         fn ack_features(&mut self, features: u64) {
-            self.acked.lock().unwrap().push(features);
+            self.log.lock().unwrap().acked.push(features);
         }
         fn queue_max_sizes(&self) -> &[u16] {
             &self.queue_max_sizes
         }
+        fn read_config(&self, offset: u64, data: &mut [u8]) {
+            for (byte, index) in data.iter_mut().zip(offset..) {
+                let index = usize::try_from(index).unwrap();
+                *byte = self.config.get(index).copied().unwrap_or(0);
+            }
+        }
+        fn write_config(&mut self, offset: u64, data: &[u8]) {
+            let mut log = self.log.lock().unwrap();
+            log.config_writes.push((offset, data.to_vec()));
+        }
+        fn activate(
+            &mut self,
+            _mem: Arc<GuestMemoryMmap>,
+            queues: Vec<Queue>,
+            interrupt: Interrupt,
+        ) {
+            let mut log = self.log.lock().unwrap();
+            log.activations.push(
+                queues
+                    .iter()
+                    .map(|queue| (queue.size(), queue.desc_table(), queue.ready()))
+                    .collect(),
+            );
+            log.interrupt = Some(interrupt);
+        }
+        fn process_queue(&mut self, index: usize) -> Result<()> {
+            self.log.lock().unwrap().processed.push(index);
+            if self.broken {
+                bail!("the mock device is broken");
+            }
+            Ok(())
+        }
+        fn reset(&mut self) {
+            self.log.lock().unwrap().resets += 1;
+        }
+    }
+
+    /// Guest memory for a transport that never touches it.
+    pub fn memory() -> Arc<GuestMemoryMmap> {
+        Arc::new(GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x1000)]).unwrap())
     }
 
     /// Two device-specific feature bits, one in each half of the 64.
     const LOW_FEATURE: u64 = 1 << 9;
     const HIGH_FEATURE: u64 = 1 << 40;
 
-    /// A transport over a mock device, and that device's record of acks.
-    fn transport(features: u64) -> (MmioTransport, Arc<Mutex<Vec<u64>>>) {
-        let device = MockDevice::new(2, features);
-        let acked = Arc::clone(&device.acked);
-        (MmioTransport::new(Box::new(device)).unwrap(), acked)
+    /// A transport over a mock device, and that device's log.
+    fn transport(features: u64) -> (MmioTransport, Arc<Mutex<Log>>) {
+        over(MockDevice::new(2, features))
+    }
+
+    fn over(device: MockDevice) -> (MmioTransport, Arc<Mutex<Log>>) {
+        let log = Arc::clone(&device.log);
+        let transport = MmioTransport::new(Box::new(device), memory()).unwrap();
+        (transport, log)
+    }
+
+    /// Walk the whole handshake, with one queue set up on the way.
+    fn start(transport: &mut MmioTransport) {
+        choose_features(transport);
+        write(transport, reg::QUEUE_NUM, 32);
+        write(transport, reg::QUEUE_DESC_LOW, 0x4000);
+        write(transport, reg::QUEUE_READY, 1);
+        write(transport, reg::STATUS, RUNNING);
+        assert_eq!(read(transport, reg::STATUS), RUNNING);
     }
 
     fn read(transport: &MmioTransport, offset: u64) -> u32 {
@@ -506,7 +701,7 @@ pub mod tests {
 
     #[test]
     fn the_handshake_advances_one_step_at_a_time() {
-        let (mut transport, acked) = transport(LOW_FEATURE | HIGH_FEATURE);
+        let (mut transport, log) = transport(LOW_FEATURE | HIGH_FEATURE);
         assert_eq!(read(&transport, reg::STATUS), 0);
 
         write(&mut transport, reg::STATUS, status::ACKNOWLEDGE);
@@ -524,15 +719,18 @@ pub mod tests {
 
         // The driver takes one of the two device features.
         write_features(&mut transport, HIGH_FEATURE | VIRTIO_F_VERSION_1);
-        assert!(acked.lock().unwrap().is_empty());
+        assert_eq!(log.lock().unwrap().acked, [] as [u64; 0]);
         write(&mut transport, reg::STATUS, FEATURES_CHOSEN);
         assert_eq!(read(&transport, reg::STATUS), FEATURES_CHOSEN);
-        assert_eq!(*acked.lock().unwrap(), [HIGH_FEATURE | VIRTIO_F_VERSION_1]);
+        assert_eq!(
+            log.lock().unwrap().acked,
+            [HIGH_FEATURE | VIRTIO_F_VERSION_1]
+        );
 
         write(&mut transport, reg::STATUS, RUNNING);
         assert_eq!(read(&transport, reg::STATUS), RUNNING);
         // The device heard about the features once.
-        assert_eq!(acked.lock().unwrap().len(), 1);
+        assert_eq!(log.lock().unwrap().acked.len(), 1);
     }
 
     #[test]
@@ -599,7 +797,7 @@ pub mod tests {
 
     #[test]
     fn features_ok_is_refused_without_version_1() {
-        let (mut transport, acked) = transport(LOW_FEATURE);
+        let (mut transport, log) = transport(LOW_FEATURE);
         acknowledge(&mut transport);
         write_features(&mut transport, LOW_FEATURE);
         write(&mut transport, reg::STATUS, FEATURES_CHOSEN);
@@ -608,12 +806,12 @@ pub mod tests {
             read(&transport, reg::STATUS),
             status::ACKNOWLEDGE | status::DRIVER
         );
-        assert!(acked.lock().unwrap().is_empty());
+        assert_eq!(log.lock().unwrap().acked, [] as [u64; 0]);
     }
 
     #[test]
     fn features_ok_is_refused_for_a_feature_that_was_not_offered() {
-        let (mut transport, acked) = transport(LOW_FEATURE);
+        let (mut transport, log) = transport(LOW_FEATURE);
         acknowledge(&mut transport);
         write_features(&mut transport, HIGH_FEATURE | VIRTIO_F_VERSION_1);
         write(&mut transport, reg::STATUS, FEATURES_CHOSEN);
@@ -621,7 +819,7 @@ pub mod tests {
             read(&transport, reg::STATUS),
             status::ACKNOWLEDGE | status::DRIVER
         );
-        assert!(acked.lock().unwrap().is_empty());
+        assert_eq!(log.lock().unwrap().acked, [] as [u64; 0]);
     }
 
     #[test]
@@ -637,24 +835,24 @@ pub mod tests {
         );
 
         // After FEATURES_OK: ignored, so the accepted set does not change.
-        let (mut late, acked) = transport(LOW_FEATURE);
+        let (mut late, log) = transport(LOW_FEATURE);
         acknowledge(&mut late);
         write_features(&mut late, VIRTIO_F_VERSION_1);
         write(&mut late, reg::STATUS, FEATURES_CHOSEN);
         write_features(&mut late, LOW_FEATURE | VIRTIO_F_VERSION_1);
         write(&mut late, reg::STATUS, RUNNING);
-        assert_eq!(*acked.lock().unwrap(), [VIRTIO_F_VERSION_1]);
+        assert_eq!(log.lock().unwrap().acked, [VIRTIO_F_VERSION_1]);
     }
 
     #[test]
     fn a_feature_window_other_than_0_or_1_is_ignored() {
-        let (mut transport, acked) = transport(0);
+        let (mut transport, log) = transport(0);
         acknowledge(&mut transport);
         write_features(&mut transport, VIRTIO_F_VERSION_1);
         write(&mut transport, reg::DRIVER_FEATURES_SEL, 2);
         write(&mut transport, reg::DRIVER_FEATURES, u32::MAX);
         write(&mut transport, reg::STATUS, FEATURES_CHOSEN);
-        assert_eq!(*acked.lock().unwrap(), [VIRTIO_F_VERSION_1]);
+        assert_eq!(log.lock().unwrap().acked, [VIRTIO_F_VERSION_1]);
     }
 
     #[test]
@@ -668,7 +866,7 @@ pub mod tests {
 
     #[test]
     fn writing_zero_resets_everything() {
-        let (mut transport, acked) = transport(LOW_FEATURE);
+        let (mut transport, log) = transport(LOW_FEATURE);
         acknowledge(&mut transport);
         write_features(&mut transport, LOW_FEATURE | VIRTIO_F_VERSION_1);
         write(&mut transport, reg::STATUS, FEATURES_CHOSEN);
@@ -691,7 +889,7 @@ pub mod tests {
             read(&transport, reg::STATUS),
             status::ACKNOWLEDGE | status::DRIVER
         );
-        assert_eq!(acked.lock().unwrap().len(), 1);
+        assert_eq!(log.lock().unwrap().acked.len(), 1);
     }
 
     #[test]
@@ -699,7 +897,10 @@ pub mod tests {
         for bad in [0, 3, 100] {
             let mut device = MockDevice::new(2, 0);
             device.queue_max_sizes = vec![256, bad];
-            assert!(MmioTransport::new(Box::new(device)).is_err(), "{bad}");
+            assert!(
+                MmioTransport::new(Box::new(device), memory()).is_err(),
+                "{bad}"
+            );
         }
     }
 
@@ -802,5 +1003,152 @@ pub mod tests {
         assert_eq!(queue.size(), 64);
         assert_ne!(queue.desc_table(), 0x1000);
         assert!(!queue.ready());
+    }
+
+    #[test]
+    fn driver_ok_activates_the_device_once_with_its_queues() {
+        let (mut transport, log) = transport(0);
+        choose_features(&mut transport);
+        assert_eq!(log.lock().unwrap().activations.len(), 0);
+
+        write(&mut transport, reg::QUEUE_NUM, 32);
+        write(&mut transport, reg::QUEUE_DESC_LOW, 0x4000);
+        write(&mut transport, reg::QUEUE_READY, 1);
+        assert_eq!(log.lock().unwrap().activations.len(), 0);
+
+        write(&mut transport, reg::STATUS, RUNNING);
+        // Queue 0 as the driver set it up, queue 1 left alone.
+        assert_eq!(
+            log.lock().unwrap().activations,
+            [vec![(32, 0x4000, true), (64, 0, false)]]
+        );
+
+        // Writing DRIVER_OK again is not a second activation.
+        write(&mut transport, reg::STATUS, RUNNING);
+        assert_eq!(log.lock().unwrap().activations.len(), 1);
+        // The transport still answers the queue registers.
+        assert_eq!(read(&transport, reg::QUEUE_READY), 1);
+    }
+
+    #[test]
+    fn a_reset_tells_the_device_and_a_new_handshake_activates_it_again() {
+        let (mut transport, log) = transport(0);
+        start(&mut transport);
+        assert_eq!(log.lock().unwrap().resets, 0);
+
+        write(&mut transport, reg::STATUS, 0);
+        assert_eq!(log.lock().unwrap().resets, 1);
+        assert_eq!(log.lock().unwrap().activations.len(), 1);
+
+        start(&mut transport);
+        assert_eq!(log.lock().unwrap().activations.len(), 2);
+    }
+
+    #[test]
+    fn a_kick_reaches_the_device_only_while_it_runs() {
+        let (mut transport, log) = transport(0);
+        assert_eq!(transport.queue_count(), 2);
+
+        // Before DRIVER_OK.
+        choose_features(&mut transport);
+        transport.process_queue(0);
+        assert_eq!(log.lock().unwrap().processed, [] as [usize; 0]);
+
+        write(&mut transport, reg::STATUS, RUNNING);
+        transport.process_queue(1);
+        transport.process_queue(0);
+        // A queue the device does not have.
+        transport.process_queue(2);
+        assert_eq!(log.lock().unwrap().processed, [1, 0]);
+
+        // After a reset.
+        write(&mut transport, reg::STATUS, 0);
+        transport.process_queue(0);
+        assert_eq!(log.lock().unwrap().processed, [1, 0]);
+    }
+
+    #[test]
+    fn a_device_that_fails_needs_a_reset_and_says_so_by_interrupt() {
+        let mut device = MockDevice::new(2, 0);
+        device.broken = true;
+        let (mut transport, log) = over(device);
+        start(&mut transport);
+
+        transport.process_queue(0);
+        assert_eq!(
+            read(&transport, reg::STATUS),
+            RUNNING | status::DEVICE_NEEDS_RESET
+        );
+        assert_eq!(
+            read(&transport, reg::INTERRUPT_STATUS),
+            VIRTIO_MMIO_INT_CONFIG
+        );
+        assert_eq!(transport.interrupt().irqfd().read().unwrap(), 1);
+
+        // It is not asked to serve anything else until it has been reset.
+        transport.process_queue(0);
+        assert_eq!(log.lock().unwrap().processed, [0]);
+    }
+
+    #[test]
+    fn a_handshake_error_does_not_interrupt() {
+        let (mut transport, _) = transport(0);
+        write(&mut transport, reg::STATUS, status::DRIVER);
+        assert_eq!(read(&transport, reg::STATUS), status::DEVICE_NEEDS_RESET);
+        assert_eq!(read(&transport, reg::INTERRUPT_STATUS), 0);
+        assert!(transport.interrupt().irqfd().read().is_err());
+    }
+
+    #[test]
+    fn the_driver_reads_and_acknowledges_the_devices_interrupts() {
+        let (mut transport, log) = transport(0);
+        start(&mut transport);
+        // The handle the device was given is the transport's own line.
+        let interrupt = log.lock().unwrap().interrupt.clone().unwrap();
+
+        interrupt.signal_used_buffer().unwrap();
+        assert_eq!(
+            read(&transport, reg::INTERRUPT_STATUS),
+            VIRTIO_MMIO_INT_VRING
+        );
+        assert_eq!(transport.interrupt().irqfd().read().unwrap(), 1);
+
+        write(&mut transport, reg::INTERRUPT_ACK, VIRTIO_MMIO_INT_VRING);
+        assert_eq!(read(&transport, reg::INTERRUPT_STATUS), 0);
+    }
+
+    #[test]
+    fn a_reset_clears_pending_interrupts() {
+        let (mut transport, log) = transport(0);
+        start(&mut transport);
+        let interrupt = log.lock().unwrap().interrupt.clone().unwrap();
+        interrupt.signal_used_buffer().unwrap();
+
+        write(&mut transport, reg::STATUS, 0);
+        assert_eq!(read(&transport, reg::INTERRUPT_STATUS), 0);
+    }
+
+    #[test]
+    fn the_config_space_belongs_to_the_device() {
+        let (mut transport, log) = transport(0);
+        // Any width, at any offset from 0x100, at any point in the handshake.
+        let mut whole = [0xAA_u8; 6];
+        transport.read(reg::CONFIG, &mut whole);
+        assert_eq!(&whole, b"CONFIG");
+        let mut byte = [0xAA_u8; 1];
+        transport.read(reg::CONFIG + 3, &mut byte);
+        assert_eq!(&byte, b"F");
+        // Past the end of what the device has.
+        let mut past = [0xAA_u8; 4];
+        transport.read(reg::CONFIG + 4, &mut past);
+        assert_eq!(&past, b"IG\0\0");
+
+        transport.write(reg::CONFIG + 2, &[7, 8]);
+        assert_eq!(log.lock().unwrap().config_writes, [(2, vec![7, 8])]);
+
+        // The register just below the config space is not part of it.
+        assert_eq!(read(&transport, reg::CONFIG_GENERATION), 0);
+        write(&mut transport, reg::CONFIG_GENERATION, 1);
+        assert_eq!(log.lock().unwrap().config_writes.len(), 1);
     }
 }

@@ -18,11 +18,11 @@
 // event-loop thread uses the devices too.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, ensure};
 
-use crate::virtio::transport::MmioTransport;
+use crate::virtio::transport::{self, MmioTransport};
 
 /// A device on the bus. The virtio-mmio transport is the only kind there is.
 pub type Device = Arc<Mutex<MmioTransport>>;
@@ -83,7 +83,7 @@ impl MmioBus {
     /// zeroes if there is none.
     pub fn read(&self, addr: u64, data: &mut [u8]) {
         match self.find(addr, data.len()) {
-            Some((device, offset)) => lock(device).read(offset, data),
+            Some((device, offset)) => transport::lock(device).read(offset, data),
             None => data.fill(0),
         }
     }
@@ -92,16 +92,9 @@ impl MmioBus {
     /// one.
     pub fn write(&self, addr: u64, data: &[u8]) {
         if let Some((device, offset)) = self.find(addr, data.len()) {
-            lock(device).write(offset, data);
+            transport::lock(device).write(offset, data);
         }
     }
-}
-
-/// Lock a device. Like `serial::lock`, this tolerates a lock poisoned by a
-/// panic on the other thread: a transport is register state, valid after any
-/// single access.
-fn lock(device: &Device) -> std::sync::MutexGuard<'_, MmioTransport> {
-    device.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 #[cfg(test)]
@@ -110,7 +103,7 @@ mod tests {
 
     use super::{Device, MmioBus};
     use crate::virtio::transport::MmioTransport;
-    use crate::virtio::transport::tests::MockDevice;
+    use crate::virtio::transport::tests::{MockDevice, memory};
 
     /// The offsets of two registers, and a value to recognise a device by.
     const DEVICE_ID: u64 = 0x008;
@@ -120,7 +113,7 @@ mod tests {
     /// A transport whose `DeviceID` register reads `device_type`.
     fn device(device_type: u32) -> Device {
         let device = Box::new(MockDevice::new(device_type, 0));
-        Arc::new(Mutex::new(MmioTransport::new(device).unwrap()))
+        Arc::new(Mutex::new(MmioTransport::new(device, memory()).unwrap()))
     }
 
     fn read(bus: &MmioBus, addr: u64) -> u32 {

@@ -448,11 +448,11 @@ mod tests {
 
     #[test]
     fn guest_mmio_reaches_the_device_on_the_bus() {
-        use crate::virtio::transport::tests::MockDevice;
+        use crate::virtio::transport::tests::{MockDevice, memory};
         use crate::virtio::transport::{MmioTransport, status};
 
         let device = Box::new(MockDevice::new(2, 0));
-        let transport = Arc::new(Mutex::new(MmioTransport::new(device).unwrap()));
+        let transport = Arc::new(Mutex::new(MmioTransport::new(device, memory()).unwrap()));
         let mut bus = MmioBus::default();
         bus.insert(MMIO_BASE, 0x1000, Arc::clone(&transport))
             .unwrap();
