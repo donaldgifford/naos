@@ -66,8 +66,10 @@ jobs:
           sudo apt-get install -y build-essential flex bison bc libelf-dev libssl-dev
           ./scripts/build-test-kernel-x86_64.sh
 
-  # Builds the busybox guest image the same way. It also checks that the build
-  # script works on Ubuntu, with glibc; the other supported host is NixOS.
+  # Builds the busybox guest image the same way, and the ext4 disk image made
+  # from the same tree. It also checks that the build scripts work on Ubuntu,
+  # with glibc; the other supported host is NixOS. mkfs.ext4 is on the runner
+  # already.
   initramfs:
     name: Test initramfs
     runs-on: ubuntu-latest
@@ -76,14 +78,17 @@ jobs:
       - uses: actions/cache@v6
         id: cache
         with:
-          path: testdata/initramfs.cpio.gz
-          key: test-initramfs-${{ hashFiles('scripts/build-initramfs.sh') }}
-      - name: Build the initramfs
+          path: |
+            testdata/initramfs.cpio.gz
+            testdata/rootfs.ext4
+          key: test-initramfs-${{ hashFiles('scripts/build-initramfs.sh', 'scripts/build-rootfs-image.sh') }}
+      - name: Build the initramfs and the disk image
         if: steps.cache.outputs.cache-hit != 'true'
         run: |
           sudo apt-get update
           sudo apt-get install -y build-essential bzip2 cpio
           ./scripts/build-initramfs.sh
+          ./scripts/build-rootfs-image.sh
 
   test:
     name: Test
@@ -110,11 +115,13 @@ jobs:
           path: testdata/vmlinux
           key: test-kernel-${{ hashFiles('scripts/build-test-kernel-x86_64.sh') }}
           fail-on-cache-miss: true
-      - name: Restore the test initramfs
+      - name: Restore the test initramfs and disk image
         uses: actions/cache/restore@v6
         with:
-          path: testdata/initramfs.cpio.gz
-          key: test-initramfs-${{ hashFiles('scripts/build-initramfs.sh') }}
+          path: |
+            testdata/initramfs.cpio.gz
+            testdata/rootfs.ext4
+          key: test-initramfs-${{ hashFiles('scripts/build-initramfs.sh', 'scripts/build-rootfs-image.sh') }}
           fail-on-cache-miss: true
       - name: Run tests
         run: just test
@@ -144,11 +151,13 @@ jobs:
           path: testdata/vmlinux
           key: test-kernel-${{ hashFiles('scripts/build-test-kernel-x86_64.sh') }}
           fail-on-cache-miss: true
-      - name: Restore the test initramfs
+      - name: Restore the test initramfs and disk image
         uses: actions/cache/restore@v6
         with:
-          path: testdata/initramfs.cpio.gz
-          key: test-initramfs-${{ hashFiles('scripts/build-initramfs.sh') }}
+          path: |
+            testdata/initramfs.cpio.gz
+            testdata/rootfs.ext4
+          key: test-initramfs-${{ hashFiles('scripts/build-initramfs.sh', 'scripts/build-rootfs-image.sh') }}
           fail-on-cache-miss: true
       - name: Generate coverage
         run: just coverage

@@ -231,6 +231,11 @@ fn boots_an_initramfs_and_runs_its_init() {
 }
 
 /// `testdata/initramfs.cpio.gz`: the busybox image from `just initramfs`.
+/// The ext4 disk image `just rootfs` builds from the same busybox tree.
+fn rootfs_image_path() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testdata/rootfs.ext4")
+}
+
 fn busybox_initramfs_path() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../testdata/initramfs.cpio.gz")
 }
@@ -553,7 +558,9 @@ fn terminal_settings(terminal: &OwnedFd) -> impl PartialEq + std::fmt::Debug + u
 
 impl Console {
     /// Start naos with the busybox image on a new pseudo-terminal.
-    fn boot(kernel: &std::path::Path, initramfs: &std::path::Path) -> Self {
+    /// Boot `kernel` on a new terminal. `flags` are the other arguments to
+    /// naos: what to boot from.
+    fn boot(kernel: &std::path::Path, flags: &[&str]) -> Self {
         let (mut controller, mut terminal) = (0, 0);
         // SAFETY: openpty writes one fd through each of the first two
         // pointers. The other three are optional and may be null.
@@ -579,7 +586,7 @@ impl Console {
         let stdio = || Stdio::from(terminal.try_clone().unwrap());
         let naos = Command::new(env!("CARGO_BIN_EXE_naos-linux"))
             .args(["--kernel", kernel.to_str().unwrap()])
-            .args(["--initramfs", initramfs.to_str().unwrap()])
+            .args(flags)
             .stdin(stdio())
             .stdout(stdio())
             .stderr(stdio())
@@ -672,7 +679,7 @@ fn a_terminal_session_types_commands_and_quits_with_ctrl_a_x() {
         return;
     }
 
-    let mut console = Console::boot(&kernel, &initramfs);
+    let mut console = Console::boot(&kernel, &["--initramfs", initramfs.to_str().unwrap()]);
     let cooked = terminal_settings(&console.terminal);
 
     console.wait_for("built-in shell");
@@ -709,4 +716,65 @@ fn a_terminal_session_types_commands_and_quits_with_ctrl_a_x() {
         console.fail(&format!("expected a clean exit, got {status:?}"));
     }
     assert_eq!(terminal_settings(&console.terminal), cooked);
+}
+
+// The disk as the root file system, with no initramfs: the kernel mounts
+// ext4 from /dev/vda and runs /sbin/init from it. What the guest writes is
+// still there on the next boot.
+#[test]
+fn a_guest_boots_from_the_disk_and_keeps_what_it_writes() {
+    let kernel = kernel_path();
+    let rootfs = rootfs_image_path();
+    if !kvm_accessible() || !kernel.exists() || !rootfs.exists() {
+        eprintln!(
+            "skipping boot_e2e: needs /dev/kvm access, a kernel at {}, and a disk image at {}",
+            kernel.display(),
+            rootfs.display()
+        );
+        return;
+    }
+
+    // Boot a copy: the guest writes to its disk.
+    let image = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("boots-from-the-disk.ext4");
+    std::fs::copy(&rootfs, &image).expect("failed to copy the disk image");
+    let flags = ["--drive", image.to_str().unwrap()];
+
+    let mut console = Console::boot(&kernel, &flags);
+    console.wait_for("Mounted root (ext4 filesystem)");
+    console.wait_for("Run /sbin/init as init process");
+    console.wait_for("built-in shell");
+    console.wait_for("# ");
+
+    // The root is the disk, mounted writable. The typed line is echoed with
+    // the `$(...)` unexpanded, so only the command's output can match.
+    console.type_keys(b"echo mounts=$(cat /proc/mounts)\r");
+    console.wait_for("mounts=/dev/root / ext4 rw");
+    console.wait_for("# ");
+
+    console.type_keys(b"echo kept-$(uname -r) > /root/note; sync; echo wrote-$(uname -r)\r");
+    console.wait_for("wrote-6.");
+    console.wait_for("# ");
+    console.type_keys(b"reboot -f\r");
+    let status = console.wait();
+    if !status.success() {
+        console.fail(&format!("expected a clean exit, got {status:?}"));
+    }
+
+    // A second boot from the same image finds the file, and a file system
+    // that needed no repair.
+    let mut console = Console::boot(&kernel, &flags);
+    console.wait_for("built-in shell");
+    console.wait_for("# ");
+    console.type_keys(b"cat /root/note\r");
+    console.wait_for("kept-6.");
+    console.wait_for("# ");
+    console.type_keys(b"reboot -f\r");
+    let status = console.wait();
+    if !status.success() {
+        console.fail(&format!("expected a clean exit, got {status:?}"));
+    }
+    let transcript = String::from_utf8_lossy(&console.transcript);
+    for bad in ["I/O error", "EXT4-fs error", "Kernel panic"] {
+        assert!(!transcript.contains(bad), "{bad:?} in:\n{transcript}");
+    }
 }
