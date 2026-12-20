@@ -28,7 +28,7 @@
 // PIC that nothing in a naos guest uses. More devices than that need an MP
 // table first.
 
-use anyhow::{Context, Result};
+use anyhow::{Result, ensure};
 
 use crate::memory::MMIO_WINDOW_BASE;
 
@@ -87,13 +87,14 @@ impl Slot {
 ///
 /// Fails if there are more devices than slots.
 pub fn cmdline(device_count: usize, cmdline: &str) -> Result<String> {
-    let mut parts = Vec::with_capacity(device_count + 1);
-    for index in 0..device_count {
-        let slot = Slot::new(index).with_context(|| {
-            format!("A VM can have at most {SLOT_COUNT} virtio devices, not {device_count}")
-        })?;
-        parts.push(slot.kernel_parameter());
-    }
+    ensure!(
+        device_count <= SLOT_COUNT,
+        "A VM can have at most {SLOT_COUNT} virtio devices, not {device_count}"
+    );
+    let mut parts: Vec<String> = (0..device_count)
+        .filter_map(Slot::new)
+        .map(Slot::kernel_parameter)
+        .collect();
     parts.push(cmdline.to_owned());
     Ok(parts.join(" "))
 }
@@ -185,5 +186,6 @@ mod tests {
         assert!(cmdline(SLOT_COUNT, "x").is_ok());
         let error = cmdline(SLOT_COUNT + 1, "x").unwrap_err();
         assert!(error.to_string().contains("at most 3"), "{error}");
+        assert!(cmdline(usize::MAX, "x").is_err());
     }
 }
