@@ -48,6 +48,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Mark IMPL-0001 in progress
 - Complete IMPL-0001 and move Phase 4 to its first users
 - Complete IMPL-0002
+- Refresh IMPL-0003 and IMPL-0004 against the current code
 
 ### Testing
 

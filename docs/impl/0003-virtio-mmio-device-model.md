@@ -95,47 +95,73 @@ foundation that block ([[0004-block-storage-via-virtio-blk]]) and net
 
 ## Current State
 
+Refreshed on 2026-12-20, after [[0001-event-loop-and-concurrency-model]] and
+[[0002-interactive-serial-console]] were completed.
+
 There is no virtio anywhere in the crate today. The relevant surfaces this IMPL
 must extend:
 
 - **MMIO exit handling.** `vcpu::run` (`crates/naos-linux/src/vcpu.rs`) handles
   only `IoOut`/`IoIn` (PIO), `Hlt`, `Shutdown`, and a reset request; any MMIO
-  exit falls through to the defensive `bail!("Unexpected vCPU exit")` arm. The
-  `run_errors_on_an_unhandled_exit` test deliberately triggers that arm by
-  reading `0x200000` (mapped by the boot page tables but backed by no memory
-  slot). Adding `MmioRead`/`MmioWrite` arms means that test must move to a
-  still-unmapped address.
+  exit falls through to the defensive `bail!("Unexpected vCPU exit")` arm. Two
+  tests trigger that arm on purpose with the `READ_UNBACKED` guest, which reads
+  `0x200000` (mapped by the boot page tables but backed by no memory slot):
+  `run_errors_on_an_unhandled_exit` and
+  `vcpu_thread_error_reaches_the_supervisor`. Adding `MmioRead`/`MmioWrite`
+  arms means both need another way to make the guest fail.
 - **Guest memory map.** `memory::build` (`memory.rs`) allocates one contiguous
   `GuestMemoryMmap` region from guest-physical `0`, sized by `--mem` MiB
   (default 256), with no MMIO hole. `boot.rs` identity-maps only the first 1 GiB
   (one PML4, one PDPT, one PD of 2 MiB pages) and sets the TSS at `0xFFFB_D000`
   (near 4 GiB) in `vmm.rs`. Nothing today reserves the proposed virtio window at
-  `0xd0000000`, and nothing bounds `--mem` away from it.
-- **Command line assembly.** `main.rs` defaults the cmdline to
-  `console=ttyS0 reboot=k panic=1 pci=off`; `vmm::Vmm::new` passes it straight to
-  `boot::write_cmdline` / `boot::write_boot_params`. There is no place today that
-  appends VMM-generated tokens to a user cmdline.
-- **IRQ infrastructure.** `vmm::Vmm::new` already calls `create_irq_chip`
-  (IOAPIC plus PIC) and `create_pit2` before vCPU creation, so GSI routing
-  exists; only the `register_irqfd` binding per device is new.
-- **Threading.** `vcpu::run` is still the synchronous single-thread blocking
-  `KVM_RUN` loop; the split into a vCPU thread and an event-loop thread is
-  delivered by [[0001-event-loop-and-concurrency-model]] (see Dependencies).
+  `0xd0000000`, and nothing bounds `--mem` away from it. An initramfs, when
+  given, is copied to the top of RAM.
+- **Guest memory sharing.** `Vmm` holds the memory as `Arc<GuestMemoryMmap>` and
+  the vCPU thread holds a second reference. It is not a `GuestMemoryAtomic` yet
+  (see Open Question 4).
+- **Command line assembly.** `Args::cmdline` in `main.rs` returns the user's
+  `--cmdline`, or one of two defaults: `console=ttyS0 reboot=k panic=1 pci=off`
+  without an initramfs and `console=ttyS0 reboot=k pci=off rdinit=/init` with
+  one. `vmm::Vmm::new` passes the result straight to `boot::write_cmdline` /
+  `boot::write_boot_params`. There is no place today that appends VMM-generated
+  tokens to it.
+- **IRQ infrastructure.** `vmm::Vmm::new` calls `create_irq_chip` (IOAPIC plus
+  PIC) and `create_pit2` before vCPU creation, so GSI routing exists. The crate
+  has one `irqfd` already: `serial::register_irq` binds the UART's eventfd to
+  GSI 4. Each virtio device needs the same binding on its own GSI.
+- **Threading.** The guest runs on the `vcpu0` thread and an `event-manager`
+  epoll loop runs on the `event-loop` thread. `event_loop::spawn` takes the
+  subscribers to serve, each an `Arc<Mutex<dyn MutEventSubscriber + Send>>`.
+  The stdin subscriber (`stdin.rs`) is the only one today.
+- **A device shared by both threads.** The serial device is the precedent: an
+  `Arc<Mutex<SerialDevice>>` that the vCPU thread locks for each port access
+  and the event loop locks to add input. `serial::lock` tolerates a poisoned
+  lock.
+- **Test kernel.** `scripts/build-test-kernel-x86_64.sh` builds Linux 6.12 from
+  `tinyconfig` plus an explicit `KERNEL_OPTIONS` list, and fails if an option
+  does not survive `olddefconfig`. No virtio option is in the list, and
+  `CONFIG_VIRTIO_MENU` is off. CI caches the kernel under a hash of the script.
+- **End-to-end tests.** `tests/boot_e2e.rs` boots real guests. A boot is
+  limited to 30 seconds, inside nextest's 60, so that a hung guest fails with
+  its console output. The file also has a pty-driven `Console` helper for
+  interactive sessions.
 
 ## Dependencies
 
-- **Hard dependency on [[0001-event-loop-and-concurrency-model]].** The data
-  plane requires the event-loop thread and the two eventfds it wires: a
-  queue-notify `ioeventfd` (guest writes to the QueueNotify register fire an
-  `EventFd` inside KVM with a datamatch on the queue index — no MMIO vmexit, no
-  `MmioBus` dispatch) and a used-ring `irqfd` (the backend writes an `EventFd`
-  bound to the device GSI and KVM injects the interrupt through the in-kernel
-  IOAPIC). Both are created, registered, and serviced by the event loop. By
-  contrast, the config-plane transport dispatch (probe, feature negotiation,
+- **[[0001-event-loop-and-concurrency-model]], completed.** It delivered the
+  event-loop thread, the subscriber entry point, and the shutdown protocol. It
+  handed two pieces to this IMPL, both in Phase 3: ioeventfd registration with
+  the GSI and address bookkeeping, and the `VirtioDevice` trait with
+  `InterruptStatus`. The data plane uses two eventfds: a queue-notify
+  `ioeventfd` (guest writes to the QueueNotify register fire an `EventFd`
+  inside KVM with a datamatch on the queue index — no MMIO vmexit, no `MmioBus`
+  dispatch) and a used-ring `irqfd` (the backend writes an `EventFd` bound to
+  the device GSI and KVM injects the interrupt through the in-kernel IOAPIC).
+  By contrast, the config-plane transport dispatch (probe, feature negotiation,
   status, reset) runs synchronously on the **vCPU thread** as the `MmioBus`
-  handler of an `MmioRead`/`MmioWrite` vmexit. This IMPL therefore lands after,
-  or is co-sequenced with, IMPL-0001; the coarse device state is shared across
-  those two threads behind the device mutex, with `InterruptStatus` atomic.
+  handler of an `MmioRead`/`MmioWrite` vmexit. The coarse device state is
+  shared across those two threads behind the device mutex, with
+  `InterruptStatus` atomic.
 - **New crates (rust-vmm).**
   - `virtio-queue` 0.17.0 — `Queue`/`QueueSync`, `QueueT`/`QueueOwnedT`,
     `DescriptorChain`, `Reader`/`Writer`. It depends on `vm-memory ^0.17.1`,
@@ -148,10 +174,16 @@ must extend:
     crates.io** (only `virtio-devices` plural and `dbs-virtio-devices` exist), so
     the `VirtioDevice` trait is defined in-crate rather than imported — see Open
     Questions.
-- **Guest kernel.** The guest must be built with `CONFIG_VIRTIO=y` and
-  `CONFIG_VIRTIO_MMIO=y` so `drivers/virtio/virtio_mmio.c` parses the
-  `virtio_mmio.device=` token and probes the window. Device-class symbols
-  (`CONFIG_VIRTIO_BLK`, `CONFIG_VIRTIO_NET`) belong to the consumer IMPLs.
+- **Guest kernel.** The test kernel needs three options added to
+  `KERNEL_OPTIONS` in `scripts/build-test-kernel-x86_64.sh`:
+  - `VIRTIO_MENU` — the menu that the other two sit under. It is off in
+    `tinyconfig`.
+  - `VIRTIO_MMIO` — `drivers/virtio/virtio_mmio.c`. It selects `VIRTIO`.
+  - `VIRTIO_MMIO_CMDLINE_DEVICES` — without it the kernel ignores the
+    `virtio_mmio.device=` token, and no device is ever probed.
+
+  Device-class symbols (`CONFIG_VIRTIO_BLK`, `CONFIG_VIRTIO_NET`) belong to the
+  consumer IMPLs.
 
 ## Implementation Phases
 
@@ -178,9 +210,10 @@ No queues or interrupts yet.
 - [ ] Replace the `bail!` MMIO fall-through in `vcpu::run` with `MmioRead`/
       `MmioWrite` arms that call `bus.read(addr, data)` / `bus.write(addr, data)`;
       thread a shared `MmioBus` handle into `vcpu::run` and `Vmm`.
-- [ ] Update the `run_errors_on_an_unhandled_exit` test to fault a still-unmapped
-      exit reason (a different unhandled `VcpuExit`, or an address the bus does
-      not back) now that MMIO no longer bails.
+- [ ] Give the two tests that use the `READ_UNBACKED` guest
+      (`run_errors_on_an_unhandled_exit` and
+      `vcpu_thread_error_reaches_the_supervisor`) another failing guest: a
+      different unhandled `VcpuExit`, now that MMIO no longer bails.
 - [ ] Write unit tests: adjacent range dispatch, unmapped-address no-op, offset
       translation at range edges; MagicValue/Version/DeviceID read back behind a
       mock device; the `Status` sequence advances only through
@@ -243,8 +276,9 @@ plus device as a coarse `Arc<Mutex<dyn VirtioDevice>>` with an atomic
       write to `Status`.
 - [ ] Register the QueueNotify `ioeventfd` (`VmFd::register_ioevent`, datamatch on
       queue index at the device's `0x050` register) and the GSI `irqfd`
-      (`VmFd::register_irqfd`) and subscribe `process_queue` to the event loop
-      from [[0001-event-loop-and-concurrency-model]].
+      (`VmFd::register_irqfd`, as `serial::register_irq` does for GSI 4) and
+      subscribe `process_queue` to the event loop by passing a subscriber to
+      `event_loop::spawn`.
 - [ ] Write tests: `activate` fires exactly once on `DRIVER_OK` and a `0` write
       resets (no KVM); `register_ioevent` and `register_irqfd` succeed against a
       real `VmFd` (KVM-gated, skips cleanly without `/dev/kvm`).
@@ -269,6 +303,9 @@ confirmed against the guest memory map.
       device and append it to the kernel cmdline in `vmm::Vmm::new`, preserving an
       explicit user `--cmdline` (append, never override) before
       `boot::write_cmdline`.
+- [ ] Add `VIRTIO_MENU`, `VIRTIO_MMIO` and `VIRTIO_MMIO_CMDLINE_DEVICES` to
+      `KERNEL_OPTIONS` in `scripts/build-test-kernel-x86_64.sh`, and to the list
+      of options explained in `DEVELOPMENT.md`. CI rebuilds the kernel once.
 - [ ] Guard the memory map: assert or reject a `--mem` whose RAM top would reach
       the virtio window base (or the TSS at `0xFFFB_D000`) so guest RAM cannot
       collide with the MMIO window.
@@ -372,6 +409,11 @@ it.
 
 **Decision:** a — share guest memory with the backend as `GuestMemoryAtomic<GuestMemoryMmap>`, confirming it composes with the single-region build and leaves `kernel::load`/`boot` (which take `&GuestMemoryMmap`) undisturbed.
 
+**Note, 2026-12-20:** IMPL-0001 already shares the memory with the vCPU thread
+as `Arc<GuestMemoryMmap>`, which is option b's shape. Check when Phase 2 lands
+whether `virtio-queue` 0.17 needs the atomic wrapper at all; if it does not,
+the `Arc` is enough and this decision should be revisited.
+
 ### 5. What the minimal test device should be
 
 - **a** (recommended) — A loopback/echo device with a single queue and empty
@@ -395,12 +437,14 @@ it.
 | `crates/naos-linux/src/virtio/device.rs` | Create | `VirtioDevice` trait and `Interrupt` handle (irqfd `EventFd` plus `Arc<AtomicU32>` `InterruptStatus`). |
 | `crates/naos-linux/src/virtio/queue.rs` | Create | Glue over `virtio-queue`: descriptor-chain walk honoring `NEXT`/`WRITE`, `add_used`. |
 | `crates/naos-linux/src/virtio/test_device.rs` | Create | Null/loopback `VirtioDevice` to drive the transport end to end. |
-| `crates/naos-linux/src/vcpu.rs` | Modify | Add `MmioRead`/`MmioWrite` arms routing to `MmioBus`; thread the bus handle in; retarget the unhandled-exit test. |
+| `crates/naos-linux/src/vcpu.rs` | Modify | Add `MmioRead`/`MmioWrite` arms routing to `MmioBus`; thread the bus handle in; retarget the two tests that rely on the MMIO error. |
 | `crates/naos-linux/src/vmm.rs` | Modify | Construct transports, register ioeventfd/irqfd, insert into the bus, subscribe to the event loop, append the discovery token. |
 | `crates/naos-linux/src/memory.rs` | Modify | Hand out `GuestMemoryAtomic<GuestMemoryMmap>` for cross-thread sharing; guard `--mem` against the MMIO window (pending Open Questions). |
 | `crates/naos-linux/src/main.rs` | Modify | Declare the `mmio` and `virtio` modules. |
 | `crates/naos-linux/tests/boot_e2e.rs` | Modify | Add a KVM-gated assertion that the guest probes the virtio-mmio device. |
 | `crates/naos-linux/Cargo.toml` | Modify | Add `virtio-queue` 0.17.0 and `virtio-bindings` 0.2.7 with rationale comments. |
+| `scripts/build-test-kernel-x86_64.sh` | Modify | Add `VIRTIO_MENU`, `VIRTIO_MMIO` and `VIRTIO_MMIO_CMDLINE_DEVICES` to `KERNEL_OPTIONS`. |
+| `DEVELOPMENT.md` | Modify | Explain the three new kernel options. |
 
 ## Testing Plan
 
@@ -434,7 +478,8 @@ it.
   [[0005-root-filesystem-initramfs-then-virtio-blk]]
 - Code: `crates/naos-linux/src/vcpu.rs` (exit dispatch), `vmm.rs` (init order,
   IRQ chip plus PIT), `memory.rs` (guest memory), `boot.rs` (cmdline, e820,
-  identity map), `main.rs` (CLI), `tests/boot_e2e.rs`
+  identity map), `main.rs` (CLI), `event_loop.rs` (subscribers), `serial.rs`
+  (the irqfd and shared-device precedent), `tests/boot_e2e.rs`
 - Crates: `virtio-queue` 0.17.0 (`QueueT`/`QueueOwnedT`, `DescriptorChain`),
   `virtio-bindings` 0.2.7 (constants), `vm-memory` 0.17.1
   (`GuestMemoryAtomic`), `kvm-ioctls` 0.25 (`register_ioevent`/`register_irqfd`)
