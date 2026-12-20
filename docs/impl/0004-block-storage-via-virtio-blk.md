@@ -1,7 +1,7 @@
 ---
 id: IMPL-0004
 title: "Block storage via virtio-blk"
-status: Draft
+status: In Progress
 author: Donald Gifford
 created: 2026-07-06
 ---
@@ -9,7 +9,7 @@ created: 2026-07-06
 
 # IMPL 0004: Block storage via virtio-blk
 
-**Status:** Draft
+**Status:** In Progress
 **Author:** Donald Gifford
 **Date:** 2026-07-06
 
@@ -525,7 +525,8 @@ nothing else in this plan needs (listed under Phase 3).
   Open Question 2's "default async".
 - **other** — *(write-in)*
 
-**Decision:** *(open)*
+**Decision:** a — Phases 1, 2, 4 and 5 first, on the synchronous engine, and
+Phase 3 last. Decided on 2026-12-20.
 
 ## File Changes
 
