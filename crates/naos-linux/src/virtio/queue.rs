@@ -29,7 +29,22 @@ use anyhow::{Context, Result, ensure};
 use virtio_queue::{DescriptorChain, Queue, QueueOwnedT, QueueT, Reader, Writer};
 use vm_memory::GuestMemoryMmap;
 
-/// Serve every request waiting on `queue`, and return how many there were.
+/// What one call to `serve_requests` did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Served {
+    /// How many requests were returned to the driver.
+    pub requests: usize,
+    /// The call stopped at its limit, and requests may still be waiting.
+    /// Call again, after letting the event loop do its other work.
+    pub more: bool,
+}
+
+/// Serve the requests waiting on `queue`: at most as many as the queue has
+/// entries, which is every request a driver can have waiting at one moment.
+///
+/// The limit is there for a driver that adds requests as fast as they are
+/// served. Without it this call would never return, and it runs on the
+/// event-loop thread, which also has the console to serve.
 ///
 /// `serve` is called once per request with its input and its room for an
 /// answer, and returns how many bytes of that room the driver should take as
@@ -60,9 +75,10 @@ pub fn serve_requests(
     queue: &mut Queue,
     mem: &GuestMemoryMmap,
     mut serve: impl FnMut(&mut Reader, &mut Writer) -> usize,
-) -> Result<usize> {
-    let mut served = 0;
-    loop {
+) -> Result<Served> {
+    let limit = usize::from(queue.size());
+    let mut requests = 0;
+    while requests < limit {
         // `Queue::pop_descriptor_chain` would be shorter, but it turns a
         // broken available ring into "no requests", and the queue would then
         // stall without anyone being told.
@@ -88,9 +104,12 @@ pub fn serve_requests(
         queue
             .add_used(mem, head, written)
             .context("Failed to return a request through the used ring")?;
-        served += 1;
+        requests += 1;
     }
-    Ok(served)
+    Ok(Served {
+        requests,
+        more: requests == limit,
+    })
 }
 
 /// Check one request and split it into its input and its room for an answer.
@@ -147,7 +166,7 @@ mod tests {
     use virtio_queue::{Queue, QueueT};
     use vm_memory::{Address, Bytes, GuestAddress, GuestMemoryMmap};
 
-    use super::serve_requests;
+    use super::{Served, serve_requests};
 
     /// Guest memory in these tests: 1 MiB from address 0. The queue's own
     /// structures sit at the start, and buffers from `BUFFERS` up.
@@ -193,7 +212,7 @@ mod tests {
             room.bytes_written()
         })
         .unwrap();
-        (served, inputs)
+        (served.requests, inputs)
     }
 
     #[test]
@@ -421,5 +440,57 @@ mod tests {
 
         let error = serve_requests(&mut queue, &mem, |_, _| panic!("served")).unwrap_err();
         assert!(error.to_string().contains("available ring"), "{error}");
+    }
+
+    #[test]
+    fn one_call_serves_at_most_a_queue_full_of_requests() {
+        let mem = memory();
+        let vq = MockSplitQueue::new(&mem, QUEUE_SIZE);
+        let request: Vec<RawDescriptor> = (0..QUEUE_SIZE)
+            .map(|_| descriptor(BUFFERS, 4, 0, 0))
+            .collect();
+        // A full queue.
+        vq.add_desc_chains(&request, 0).unwrap();
+        let mut queue: Queue = vq.create_queue().unwrap();
+        // The mock puts the used ring too close behind the available ring
+        // for a queue this full: its entries would overwrite the last
+        // available ones. Move it clear.
+        queue.set_used_ring_address(Some(0x8000), None);
+
+        // A driver that refills the queue while it is being served: every
+        // time a request is served, it makes the first one available again.
+        let avail_index = vq.avail_addr().checked_add(2).unwrap();
+        let mut made = QUEUE_SIZE;
+        let served = serve_requests(&mut queue, &mem, |_, _| {
+            made = made.wrapping_add(1);
+            mem.write_obj(made.to_le(), avail_index).unwrap();
+            0
+        })
+        .unwrap();
+        assert_eq!(
+            served,
+            Served {
+                requests: QUEUE_SIZE.into(),
+                more: true
+            }
+        );
+
+        // The next call picks up where this one stopped.
+        let served = serve_requests(&mut queue, &mem, |_, _| 0).unwrap();
+        assert_eq!(served.requests, usize::from(QUEUE_SIZE));
+    }
+
+    #[test]
+    fn a_call_that_empties_the_queue_says_so() {
+        let mem = memory();
+        let (_vq, mut queue) = one_request(&mem);
+        let served = serve_requests(&mut queue, &mem, |_, _| 0).unwrap();
+        assert_eq!(
+            served,
+            Served {
+                requests: 1,
+                more: false
+            }
+        );
     }
 }

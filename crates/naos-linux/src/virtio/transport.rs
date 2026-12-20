@@ -181,12 +181,17 @@ impl MmioTransport {
     ///
     /// Does nothing unless the device is running. A kick can arrive late,
     /// after a reset, because it travels through an eventfd.
-    pub fn process_queue(&mut self, index: usize) {
+    ///
+    /// Returns `true` if the device wants to be called again for this queue.
+    pub fn process_queue(&mut self, index: usize) -> bool {
         if self.status != RUNNING || index >= self.queues.len() {
-            return;
+            return false;
         }
-        if self.device.process_queue(index).is_err() {
+        if let Ok(more) = self.device.process_queue(index) {
+            more
+        } else {
             self.fail();
+            false
         }
     }
 
@@ -498,6 +503,8 @@ pub mod tests {
         pub config: Vec<u8>,
         /// Make `process_queue` fail.
         pub broken: bool,
+        /// How many more times `process_queue` says requests are waiting.
+        pub more: usize,
         pub log: Arc<Mutex<Log>>,
     }
 
@@ -509,6 +516,7 @@ pub mod tests {
                 queue_max_sizes: vec![256, 64],
                 config: b"CONFIG".to_vec(),
                 broken: false,
+                more: 0,
                 log: Arc::default(),
             }
         }
@@ -552,12 +560,14 @@ pub mod tests {
             );
             log.interrupt = Some(interrupt);
         }
-        fn process_queue(&mut self, index: usize) -> Result<()> {
+        fn process_queue(&mut self, index: usize) -> Result<bool> {
             self.log.lock().unwrap().processed.push(index);
             if self.broken {
                 bail!("the mock device is broken");
             }
-            Ok(())
+            let more = self.more > 0;
+            self.more = self.more.saturating_sub(1);
+            Ok(more)
         }
         fn reset(&mut self) {
             self.log.lock().unwrap().resets += 1;

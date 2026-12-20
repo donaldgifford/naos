@@ -69,11 +69,15 @@ pub trait VirtioDevice: Send {
     /// The driver has put requests on queue `index`. Called on the event-loop
     /// thread, and only between `activate` and `reset`.
     ///
+    /// Returns `true` if requests may still be waiting, because the device
+    /// stopped before the queue was empty. It is then called again, after the
+    /// event loop has done its other work.
+    ///
     /// # Errors
     ///
     /// An error means the device cannot go on, for example because a queue is
     /// unusable. The transport then tells the driver the device needs a reset.
-    fn process_queue(&mut self, index: usize) -> Result<()>;
+    fn process_queue(&mut self, index: usize) -> Result<bool>;
 
     /// The driver reset the device. Drop the queues and anything else that
     /// came from `activate` or `ack_features`.

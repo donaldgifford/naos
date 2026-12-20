@@ -75,9 +75,9 @@ impl VirtioDevice for TestDevice {
         });
     }
 
-    fn process_queue(&mut self, _index: usize) -> Result<()> {
+    fn process_queue(&mut self, _index: usize) -> Result<bool> {
         let Some(running) = &mut self.running else {
-            return Ok(());
+            return Ok(false);
         };
         let served = serve_requests(&mut running.queue, &running.mem, |input, answer| {
             // The copy ends with an error when the room runs out, having
@@ -86,13 +86,13 @@ impl VirtioDevice for TestDevice {
             let _ = io::copy(input, answer);
             answer.bytes_written()
         })?;
-        if served > 0 {
+        if served.requests > 0 {
             running
                 .interrupt
                 .signal_used_buffer()
                 .context("Failed to interrupt the guest")?;
         }
-        Ok(())
+        Ok(served.more)
     }
 
     fn reset(&mut self) {
