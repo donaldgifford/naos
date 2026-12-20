@@ -51,12 +51,13 @@ just run --kernel testdata/vmlinux --mem 256
 Arguments after `just test` go to nextest, so `just test page_tables` runs the
 tests whose name contains "page_tables".
 
-Tests that need KVM skip themselves when `/dev/kvm` is not accessible. The boot
-e2e tests also skip without `testdata/vmlinux`, and some of them without
-`testdata/initramfs.cpio.gz` or `testdata/rootfs.ext4`. CI provides all four and
-fails if any is missing. Locally, run `just kernel-linux`, `just initramfs` and
-`just rootfs` once, in that order, so that `just test` boots real guests. All
-three need build tools that mise does not install; see `DEVELOPMENT.md`.
+Tests that need KVM skip themselves when `/dev/kvm` is not accessible. The e2e
+tests (`tests/boot_e2e.rs`, `tests/block_e2e.rs`) also skip without
+`testdata/vmlinux`, and some of them without `testdata/initramfs.cpio.gz` or
+`testdata/rootfs.ext4`. CI provides all four and fails if any is missing.
+Locally, run `just kernel-linux`, `just initramfs` and `just rootfs` once, in
+that order, so that `just test` boots real guests. All three need build tools
+that mise does not install; see `DEVELOPMENT.md`.
 
 ## Development Environment
 

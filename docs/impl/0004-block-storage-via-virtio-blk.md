@@ -474,29 +474,60 @@ boot, and prove that a guest flush makes writes survive a relaunch.
 
 #### Tasks
 
-- [ ] Consolidate request-parsing and config-space unit tests (from phases 1
+- [x] Consolidate request-parsing and config-space unit tests (from phases 1
       and 2), including malformed-chain, unknown-type, and out-of-range cases.
-- [ ] Add a data-integrity end-to-end test (`tests/block_e2e.rs`, KVM-gated,
+- [x] Add a data-integrity end-to-end test (`tests/block_e2e.rs`, KVM-gated,
       skips cleanly without `/dev/kvm`): boot with a raw image, write and read
       back a known pattern from the guest, and assert it round-trips. Each
       test boots a private copy of the image, so that tests do not see each
       other's writes and the cached image stays as built.
-- [ ] Add a durability end-to-end test: boot, `echo hi > /root/persist`, `sync`,
+- [x] Add a durability end-to-end test: boot, `echo hi > /root/persist`, `sync`,
       `reboot -f`; relaunch against the same image; assert the file persists —
       the design's success criterion. The design says `poweroff`, which does
       not stop naos; a reset does, with exit 0.
-- [ ] Assert at the host level that the bytes are present in the raw image file
+- [x] Assert at the host level that the bytes are present in the raw image file
       after the guest's FLUSH, exercising `VIRTIO_BLK_F_FLUSH` end to end.
 - [x] (Done in Phase 4, in the initramfs job.) Build the disk image in CI the way the kernel and the initramfs are
       built: a job that caches it under a hash of its build script, restored
       by the Test and Coverage jobs with `fail-on-cache-miss`. Without that
       the e2e tests skip in CI and prove nothing.
-- [ ] Follow the conventions in `tests/boot_e2e.rs`: stop a guest after
+- [x] Follow the conventions in `tests/boot_e2e.rs`: stop a guest after
       `GUEST_TIMEOUT_SECS`, inside nextest's limit, and print its console on
       failure. A script can be run in the guest without typing, by passing it
       to the shell after `--` on the kernel command line.
-- [ ] Confirm `just ci` is clean and the e2e tests skip without KVM or the
+- [x] Confirm `just ci` is clean and the e2e tests skip without KVM or the
       image artifact.
+
+Notes from this phase:
+
+- **Unit tests needed no consolidation.** They already sit beside the code
+  they test: config space and whole requests in `block.rs`, ranges and
+  offsets in `block/engine.rs`. Line coverage of the three block files is
+  477 of 478; the one line is the answer to a `Writer::split_at` failure
+  that cannot happen, since the offset was just measured.
+- **Data integrity**, `a_guest_copy_across_the_disk_arrives_intact`: the
+  host fills the first 4 MiB of a raw 8 MiB disk with noise, the guest
+  copies it onto the second 4 MiB with `dd conv=fsync`, and the host
+  compares the two halves of the image file with the noise, sector by
+  sector. One copy checks reads and writes together, with no file system in
+  between and nothing to compute in the guest. `DD` joined
+  `BUSYBOX_OPTIONS` for it.
+- **Durability**, `a_synced_file_survives_a_relaunch`: on a copy of the ext4
+  image the guest writes a marker to `/root/persist`, syncs and resets. The
+  host then finds the marker in the image file, and a second boot reads the
+  file.
+- **What the flush check does and does not show.** The test asserts that
+  the driver took `VIRTIO_BLK_F_FLUSH` (`write_cache` reads `write back`),
+  and making `SyncEngine::flush` fail breaks both tests, so the guest does
+  send flush requests and their answers matter. What no test can show is
+  that `fsync` put the data on the disk under the image: the host reads the
+  image back through the same page cache. That would take a power cut.
+- **Shared test helpers** moved to `tests/common/mod.rs`: the paths of the
+  guest images, the KVM check and the guest time limit.
+- Five deliberate breakages were each caught by the new tests: FLUSH not
+  offered, flush failing, writes dropped, reads one sector off, and writes
+  past 6 MiB one sector off.
+- With the images moved away, both tests print why they skip and pass.
 
 #### Success Criteria
 

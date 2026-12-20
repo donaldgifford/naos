@@ -47,6 +47,8 @@ readonly BUSYBOX_OPTIONS=(
   UMOUNT
   MKDIR
   SYNC   # write cached data to the disk, when the root is one
+  DD     # copy raw blocks of a disk; the disk tests use it
+  FEATURE_DD_IBS_OBS # for dd's conv=fsync
   REBOOT # how a guest stops the VM
   POWEROFF
   HALT
