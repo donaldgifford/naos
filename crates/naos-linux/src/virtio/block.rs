@@ -17,34 +17,45 @@
 // The status byte is always the last byte of the request, whatever came
 // before it.
 //
-// Requests are served one at a time against the image file, by the
-// synchronous engine in `block/engine.rs`. A request that cannot be served
-// is answered with an error status. Nothing a guest sends stops the VM.
+// There are two ways of serving requests, called engines:
 //
-//   block/request.rs   reading what a request asks for
-//   block/engine.rs    doing it against the image file
+//   block/uring.rs    The default. Requests are handed to the kernel
+//                     through io_uring and answered when it finishes them,
+//                     so a slow disk does not hold up the event loop.
+//   block/engine.rs   One request at a time, each one waited for. Simple,
+//                     and works where io_uring is not allowed.
+//
+// Either way a request that cannot be served is answered with an error
+// status. Nothing a guest sends stops the VM.
+//
+//   block/request.rs  reading what a request asks for
 
 pub mod engine;
 pub mod request;
+pub mod uring;
 
 use std::fs::File;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
 use virtio_bindings::virtio_blk::VIRTIO_BLK_F_FLUSH;
 use virtio_bindings::virtio_ids::VIRTIO_ID_BLOCK;
 use virtio_queue::{Queue, Reader, Writer};
-use vm_memory::GuestMemoryMmap;
+use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
+use vmm_sys_util::eventfd::EventFd;
 
 use self::engine::SyncEngine;
-use self::request::Request;
+use self::request::{HEADER_LEN, Request};
+use self::uring::{Buffers, MAX_IN_FLIGHT, UringEngine};
 use super::device::{Interrupt, VirtioDevice};
-use super::queue::serve_requests;
+use super::queue::{Buffer, Taken, return_request, serve_requests, take_requests};
 
 /// The size of the device's queue. Linux sends one request per queue entry
 /// at most, so this is also how many requests can be waiting at once.
 const QUEUE_SIZE: u16 = 256;
+// The asynchronous engine has a slot for each.
+const _: () = assert!(QUEUE_SIZE as usize == MAX_IN_FLIGHT);
 
 /// Status bytes: `VIRTIO_BLK_S_OK`, `VIRTIO_BLK_S_IOERR` and
 /// `VIRTIO_BLK_S_UNSUPP`, which the bindings give as `u32`.
@@ -59,9 +70,35 @@ struct Running {
     interrupt: Interrupt,
 }
 
+/// How a disk serves its requests.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum EngineKind {
+    /// Through `io_uring`, without waiting for each request.
+    Uring,
+    /// One request at a time, each one waited for.
+    Sync,
+}
+
+enum Engine {
+    Sync(SyncEngine),
+    // Boxed: it is several times the size of the other one.
+    Uring(Box<UringEngine<InFlight>>),
+}
+
+/// What is remembered about a request while the kernel works on it.
+#[derive(Debug, Clone, Copy)]
+struct InFlight {
+    /// The request's first descriptor, to return it with.
+    head: u16,
+    /// Where its status byte goes.
+    status: GuestAddress,
+    /// The size of its writable part, status byte included.
+    room: usize,
+}
+
 /// A disk backed by a file.
 pub struct Block {
-    engine: SyncEngine,
+    engine: Engine,
     running: Option<Running>,
 }
 
@@ -72,13 +109,30 @@ impl Block {
     ///
     /// # Errors
     ///
-    /// Fails if the file's size cannot be read.
-    pub fn new(image: File) -> Result<Self> {
-        let engine = SyncEngine::new(image).context("Failed to read the size of the disk image")?;
+    /// Fails if the file's size cannot be read, or if `engine` is `Uring`
+    /// and the host does not allow `io_uring`.
+    pub fn new(image: File, engine: EngineKind) -> Result<Self> {
+        let engine = match engine {
+            EngineKind::Sync => Engine::Sync(
+                SyncEngine::new(image).context("Failed to read the size of the disk image")?,
+            ),
+            EngineKind::Uring => Engine::Uring(Box::new(UringEngine::new(image).context(
+                "Failed to set up io_uring for the disk. \
+                 Pass --drive-engine sync to do without it.",
+            )?)),
+        };
         Ok(Self {
             engine,
             running: None,
         })
+    }
+
+    /// The size of the disk in sectors.
+    fn capacity(&self) -> u64 {
+        match &self.engine {
+            Engine::Sync(engine) => engine.capacity(),
+            Engine::Uring(engine) => engine.capacity(),
+        }
     }
 }
 
@@ -87,13 +141,16 @@ impl Block {
 /// `input` is the request's readable part, from the header on. `data` is its
 /// writable part without the status byte: `data_room` bytes.
 fn serve(engine: &mut SyncEngine, input: &mut Reader, data: &mut Writer, data_room: usize) -> u8 {
-    let done = match request::parse(input, data_room) {
+    let mut header = [0_u8; HEADER_LEN];
+    if input.read_exact(&mut header).is_err() {
         // A header cut short. There is no telling what was wanted.
-        None => return STATUS_IOERR,
-        Some(Request::Unsupported) => return STATUS_UNSUPP,
-        Some(Request::Read { sector, len }) => engine.read(sector, len, data),
-        Some(Request::Write { sector, len }) => engine.write(sector, len, input),
-        Some(Request::Flush) => engine.flush(),
+        return STATUS_IOERR;
+    }
+    let done = match request::parse(header, input.available_bytes(), data_room) {
+        Request::Unsupported => return STATUS_UNSUPP,
+        Request::Read { sector, len } => engine.read(sector, len, data),
+        Request::Write { sector, len } => engine.write(sector, len, input),
+        Request::Flush => engine.flush(),
     };
     // Out of range, or the host could not do it. Either way the driver is
     // told and the guest carries on.
@@ -102,6 +159,169 @@ fn serve(engine: &mut SyncEngine, input: &mut Reader, data: &mut Writer, data_ro
     } else {
         STATUS_IOERR
     }
+}
+
+/// Serve the waiting requests one at a time, each one finished before the
+/// next is looked at.
+fn serve_pass(engine: &mut SyncEngine, running: &mut Running) -> Result<bool> {
+    let served = serve_requests(&mut running.queue, &running.mem, |input, answer| {
+        let room = answer.available_bytes();
+        // The status goes in the last writable byte. Cut it off, so that
+        // a read cannot run into it.
+        let Some(data_room) = room.checked_sub(1) else {
+            // No room for a status byte. There is nothing to say.
+            return 0;
+        };
+        let Ok(mut status) = answer.split_at(data_room) else {
+            return 0;
+        };
+        let outcome = serve(engine, input, answer, data_room);
+        let _ = status.write_all(&[outcome]);
+        // The whole room counts as written, as other device models
+        // report it: the status byte sits at its end.
+        room
+    })?;
+    if served.requests > 0 {
+        running
+            .interrupt
+            .signal_used_buffer()
+            .context("Failed to interrupt the guest")?;
+    }
+    Ok(served.more)
+}
+
+/// Take the status byte off the end of a request's writable buffers.
+/// Returns the buffers that are left, for data, and where the byte is.
+///
+/// Returns `None` if there is no writable byte at all.
+fn split_status(writable: &[Buffer]) -> Option<(Vec<Buffer>, GuestAddress)> {
+    let last = writable.iter().rposition(|buffer| buffer.len > 0)?;
+    let mut data = writable[..=last].to_vec();
+    let end = &mut data[last];
+    end.len -= 1;
+    // In guest memory, so the address cannot overflow: the queue code
+    // checked the whole buffer.
+    let status = GuestAddress(end.addr.0 + u64::from(end.len));
+    Some((data, status))
+}
+
+/// Read the header off the front of a request's readable buffers. Returns
+/// it, and the buffers that are left: the data of a write.
+///
+/// Returns `None` if the header is cut short.
+fn split_header(
+    mem: &GuestMemoryMmap,
+    readable: &[Buffer],
+) -> Option<([u8; HEADER_LEN], Vec<Buffer>)> {
+    let mut header = [0_u8; HEADER_LEN];
+    let mut filled = 0;
+    let mut payload = Vec::new();
+    for buffer in readable {
+        let take = (HEADER_LEN - filled).min(buffer.len as usize);
+        mem.read_slice(&mut header[filled..filled + take], buffer.addr)
+            .ok()?;
+        filled += take;
+        // `take` is at most 16, and at most the buffer's length.
+        let taken = u32::try_from(take).ok()?;
+        payload.push(Buffer {
+            addr: GuestAddress(buffer.addr.0 + u64::from(taken)),
+            len: buffer.len - taken,
+        });
+    }
+    (filled == HEADER_LEN).then_some((header, payload))
+}
+
+/// Start one request on the asynchronous engine.
+///
+/// Returns `None` if the kernel now has it. Returns the number of bytes
+/// written if it was answered here and now, which is every case but a read,
+/// write or flush that could be started.
+fn start(
+    engine: &mut UringEngine<InFlight>,
+    mem: &Arc<GuestMemoryMmap>,
+    request: &Taken,
+) -> Option<usize> {
+    let Some((data, status)) = split_status(&request.writable) else {
+        // No room for a status byte. There is nothing to say.
+        return Some(0);
+    };
+    let room = request.writable.iter().map(|b| b.len as usize).sum();
+    let tag = InFlight {
+        head: request.head,
+        status,
+        room,
+    };
+    // The whole room counts as written, as in the synchronous engine.
+    let answer = |code: u8| {
+        let _ = mem.write_obj(code, status);
+        Some(room)
+    };
+
+    let Some((header, payload)) = split_header(mem, &request.readable) else {
+        return answer(STATUS_IOERR);
+    };
+    let payload_len = payload.iter().map(|b| b.len as usize).sum();
+    let started = match request::parse(header, payload_len, room - 1) {
+        Request::Unsupported => return answer(STATUS_UNSUPP),
+        Request::Read { sector, .. } => match Buffers::new(mem, &data) {
+            Some(buffers) => engine.read(tag, sector, buffers),
+            None => Err(tag),
+        },
+        Request::Write { sector, .. } => match Buffers::new(mem, &payload) {
+            Some(buffers) => engine.write(tag, sector, buffers),
+            None => Err(tag),
+        },
+        Request::Flush => engine.flush(tag),
+    };
+    match started {
+        Ok(()) => None,
+        Err(_) => answer(STATUS_IOERR),
+    }
+}
+
+/// Hand as many waiting requests to the kernel as it has room for.
+fn start_pass(engine: &mut UringEngine<InFlight>, running: &mut Running) -> Result<bool> {
+    let room = MAX_IN_FLIGHT - engine.in_flight();
+    let mut answered = false;
+    let mem = &running.mem;
+    let taken = take_requests(&mut running.queue, mem, room, |request| {
+        let now = start(engine, mem, &request);
+        answered |= now.is_some();
+        now
+    });
+    // Whatever was started goes to the kernel, even if the queue then
+    // turned out to be unusable.
+    engine
+        .submit()
+        .context("Failed to submit disk requests to io_uring")?;
+    let taken = taken?;
+    if answered {
+        running
+            .interrupt
+            .signal_used_buffer()
+            .context("Failed to interrupt the guest")?;
+    }
+    // Stopped at the limit with room left: there may be more to take.
+    // With no room left, the next completion comes back here.
+    Ok(taken.more && engine.in_flight() < MAX_IN_FLIGHT)
+}
+
+/// Return the requests the kernel has finished to the driver.
+fn finish(running: &mut Running, done: &[(InFlight, bool)]) -> Result<()> {
+    for (request, ok) in done {
+        // A host error, or a short read or write. The driver is told and
+        // the guest carries on.
+        let code = if *ok { STATUS_OK } else { STATUS_IOERR };
+        let _ = running.mem.write_obj(code, request.status);
+        return_request(&mut running.queue, &running.mem, request.head, request.room)?;
+    }
+    if !done.is_empty() {
+        running
+            .interrupt
+            .signal_used_buffer()
+            .context("Failed to interrupt the guest")?;
+    }
+    Ok(())
 }
 
 impl VirtioDevice for Block {
@@ -125,7 +345,7 @@ impl VirtioDevice for Block {
         // `struct virtio_blk_config` starts with the capacity, 8 bytes,
         // little-endian. Every later field belongs to a feature this device
         // does not offer, and reads as zero.
-        let capacity = self.engine.capacity().to_le_bytes();
+        let capacity = self.capacity().to_le_bytes();
         let start = usize::try_from(offset).unwrap_or(usize::MAX);
         for (index, byte) in data.iter_mut().enumerate() {
             *byte = start
@@ -149,37 +369,41 @@ impl VirtioDevice for Block {
     }
 
     fn process_queue(&mut self, _index: usize) -> Result<bool> {
-        let Self { engine, running } = self;
-        let Some(running) = running else {
+        let Some(running) = &mut self.running else {
             return Ok(false);
         };
-        let served = serve_requests(&mut running.queue, &running.mem, |input, answer| {
-            let room = answer.available_bytes();
-            // The status goes in the last writable byte. Cut it off, so that
-            // a read cannot run into it.
-            let Some(data_room) = room.checked_sub(1) else {
-                // No room for a status byte. There is nothing to say.
-                return 0;
-            };
-            let Ok(mut status) = answer.split_at(data_room) else {
-                return 0;
-            };
-            let outcome = serve(engine, input, answer, data_room);
-            let _ = status.write_all(&[outcome]);
-            // The whole room counts as written, as other device models
-            // report it: the status byte sits at its end.
-            room
-        })?;
-        if served.requests > 0 {
-            running
-                .interrupt
-                .signal_used_buffer()
-                .context("Failed to interrupt the guest")?;
+        match &mut self.engine {
+            Engine::Sync(engine) => serve_pass(engine, running),
+            Engine::Uring(engine) => start_pass(engine, running),
         }
-        Ok(served.more)
+    }
+
+    fn event(&self) -> Option<&EventFd> {
+        match &self.engine {
+            Engine::Sync(_) => None,
+            Engine::Uring(engine) => Some(engine.event()),
+        }
+    }
+
+    // The kernel has finished some requests.
+    fn process_event(&mut self) -> Result<bool> {
+        let (Engine::Uring(engine), Some(running)) = (&mut self.engine, &mut self.running) else {
+            return Ok(false);
+        };
+        finish(running, &engine.completed())?;
+        // There is room again for requests that had to wait.
+        start_pass(engine, running)
     }
 
     fn reset(&mut self) {
+        if let Engine::Uring(engine) = &mut self.engine {
+            // The driver may reuse its buffers as soon as the reset is
+            // over, so the kernel has to be done with them first. This
+            // waits for the disk, on the vCPU thread: a reset is rare, and
+            // there is no later moment at which it would be safe.
+            // The results have nowhere to go: the queue is gone.
+            engine.drain();
+        }
         self.running = None;
     }
 }
@@ -194,9 +418,11 @@ pub mod tests {
     use virtio_queue::desc::RawDescriptor;
     use virtio_queue::desc::split::Descriptor;
     use virtio_queue::mock::MockSplitQueue;
+    use virtio_queue::{Queue, QueueT};
     use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
 
-    use super::Block;
+    use super::uring::tests::wait_for;
+    use super::{Block, EngineKind, uring};
     use crate::virtio::device::{Interrupt, VirtioDevice};
 
     /// A file of `len` bytes that goes away when it is closed.
@@ -245,7 +471,7 @@ pub mod tests {
 
     #[test]
     fn it_is_a_block_device_with_one_queue_that_offers_flush() {
-        let block = Block::new(image(4096)).unwrap();
+        let block = Block::new(image(4096), EngineKind::Sync).unwrap();
         assert_eq!(block.device_type(), 2);
         assert_eq!(block.queue_max_sizes(), [256]);
         assert_eq!(block.device_features(), 1 << 9);
@@ -253,7 +479,7 @@ pub mod tests {
 
     #[test]
     fn the_capacity_is_the_file_size_in_sectors() {
-        let block = Block::new(image(8 * 1024 * 1024)).unwrap();
+        let block = Block::new(image(8 * 1024 * 1024), EngineKind::Sync).unwrap();
         assert_eq!(config(&block, 0, 8), 16384_u64.to_le_bytes());
         // The driver may read it in two halves, or a byte at a time.
         assert_eq!(config(&block, 0, 4), 16384_u32.to_le_bytes());
@@ -264,7 +490,7 @@ pub mod tests {
     #[test]
     fn a_partial_last_sector_is_not_part_of_the_disk() {
         for (len, sectors) in [(0, 0_u64), (511, 0), (512, 1), (1023, 1), (1024, 2)] {
-            let block = Block::new(image(len)).unwrap();
+            let block = Block::new(image(len), EngineKind::Sync).unwrap();
             assert_eq!(config(&block, 0, 8), sectors.to_le_bytes(), "{len}");
         }
     }
@@ -272,7 +498,7 @@ pub mod tests {
     #[test]
     fn the_rest_of_the_config_space_reads_as_zero() {
         // A size with every byte of the capacity set, to tell it from zero.
-        let block = Block::new(image(0x0101 * 512)).unwrap();
+        let block = Block::new(image(0x0101 * 512), EngineKind::Sync).unwrap();
         assert_eq!(config(&block, 8, 52), [0; 52]);
         // A read that starts in the capacity and runs past it.
         assert_eq!(config(&block, 6, 4), [0, 0, 0, 0]);
@@ -282,7 +508,7 @@ pub mod tests {
 
     #[test]
     fn a_config_write_changes_nothing() {
-        let mut block = Block::new(image(4096)).unwrap();
+        let mut block = Block::new(image(4096), EngineKind::Sync).unwrap();
         block.write_config(0, &[0xFF; 8]);
         assert_eq!(config(&block, 0, 8), 8_u64.to_le_bytes());
     }
@@ -344,6 +570,15 @@ pub mod tests {
             interrupt.clone(),
         );
         assert!(!block.process_queue(0).unwrap());
+        // A request the kernel was given comes back through the device's
+        // eventfd, as it would on the event loop.
+        if let Some(event) = block.event().map(|event| event.try_clone().unwrap()) {
+            while u16::from_le(vq.used().idx().load()) == 0 {
+                wait_for(&event);
+                event.read().unwrap();
+                assert!(!block.process_event().unwrap());
+            }
+        }
         block.reset();
 
         assert_eq!(u16::from_le(vq.used().idx().load()), 1);
@@ -363,16 +598,29 @@ pub mod tests {
         data
     }
 
+    /// A disk for each engine this host can run, so that every test of a
+    /// request holds for both.
+    fn disks(sectors: u8) -> Vec<(Block, File)> {
+        let mut kinds = vec![EngineKind::Sync];
+        if uring::tests::available() {
+            kinds.push(EngineKind::Uring);
+        }
+        kinds
+            .into_iter()
+            .map(|kind| numbered(sectors, kind))
+            .collect()
+    }
+
     /// An image of `sectors` sectors where every byte is its sector's
     /// number, and a second handle to look at it with.
-    fn numbered(sectors: u8) -> (Block, File) {
+    fn numbered(sectors: u8, kind: EngineKind) -> (Block, File) {
         let file = image(u64::from(sectors) * 512);
         for sector in 0..sectors {
             file.write_all_at(&[sector; 512], u64::from(sector) * 512)
                 .unwrap();
         }
         let check = file.try_clone().unwrap();
-        (Block::new(file).unwrap(), check)
+        (Block::new(file, kind).unwrap(), check)
     }
 
     const READ: u32 = 0;
@@ -382,184 +630,345 @@ pub mod tests {
 
     #[test]
     fn a_read_fills_the_room_with_the_sectors_asked_for() {
-        let (mut block, _) = numbered(8);
-        let mem = memory();
-        header(&mem, READ, 2);
-        let written = serve_one(
-            &mut block,
-            &mem,
-            &[(HEADER, 16, false), (DATA, 1024, true), (STATUS, 1, true)],
-        );
-        assert_eq!(written, 1025);
-        assert_eq!(bytes(&mem, DATA, 512), [2; 512]);
-        assert_eq!(bytes(&mem, DATA + 512, 512), [3; 512]);
-        assert_eq!(byte(&mem, DATA + 1024), UNTOUCHED);
-        assert_eq!(byte(&mem, STATUS), 0);
+        for (mut block, _) in disks(8) {
+            let mem = memory();
+            header(&mem, READ, 2);
+            let written = serve_one(
+                &mut block,
+                &mem,
+                &[(HEADER, 16, false), (DATA, 1024, true), (STATUS, 1, true)],
+            );
+            assert_eq!(written, 1025);
+            assert_eq!(bytes(&mem, DATA, 512), [2; 512]);
+            assert_eq!(bytes(&mem, DATA + 512, 512), [3; 512]);
+            assert_eq!(byte(&mem, DATA + 1024), UNTOUCHED);
+            assert_eq!(byte(&mem, STATUS), 0);
+        }
     }
 
     #[test]
     fn a_read_may_be_scattered_and_share_a_buffer_with_the_status() {
-        let (mut block, _) = numbered(8);
-        let mem = memory();
-        header(&mem, READ, 6);
-        // Two sectors over three buffers, the last of which also holds the
-        // status byte. The header is in two pieces too.
-        let written = serve_one(
-            &mut block,
-            &mem,
-            &[
-                (HEADER, 4, false),
-                (HEADER + 4, 12, false),
-                (DATA, 100, true),
-                (DATA + 0x1000, 412, true),
-                (DATA + 0x2000, 513, true),
-            ],
-        );
-        assert_eq!(written, 1025);
-        assert_eq!(bytes(&mem, DATA, 100), [6; 100]);
-        assert_eq!(bytes(&mem, DATA + 0x1000, 412), [6; 412]);
-        assert_eq!(bytes(&mem, DATA + 0x2000, 512), [7; 512]);
-        assert_eq!(byte(&mem, DATA + 0x2000 + 512), 0);
+        for (mut block, _) in disks(8) {
+            let mem = memory();
+            header(&mem, READ, 6);
+            // Two sectors over three buffers, the last of which also holds the
+            // status byte. The header is in two pieces too.
+            let written = serve_one(
+                &mut block,
+                &mem,
+                &[
+                    (HEADER, 4, false),
+                    (HEADER + 4, 12, false),
+                    (DATA, 100, true),
+                    (DATA + 0x1000, 412, true),
+                    (DATA + 0x2000, 513, true),
+                ],
+            );
+            assert_eq!(written, 1025);
+            assert_eq!(bytes(&mem, DATA, 100), [6; 100]);
+            assert_eq!(bytes(&mem, DATA + 0x1000, 412), [6; 412]);
+            assert_eq!(bytes(&mem, DATA + 0x2000, 512), [7; 512]);
+            assert_eq!(byte(&mem, DATA + 0x2000 + 512), 0);
+        }
     }
 
     #[test]
     fn a_write_lands_on_the_image_at_its_sector() {
-        let (mut block, check) = numbered(8);
-        let mem = memory();
-        header(&mem, WRITE_REQUEST, 5);
-        mem.write_slice(&[0xAB; 1024], GuestAddress(DATA)).unwrap();
-        let written = serve_one(
-            &mut block,
-            &mem,
-            &[(HEADER, 16, false), (DATA, 1024, false), (STATUS, 1, true)],
-        );
-        // Only the status byte is the device's to write.
-        assert_eq!(written, 1);
-        assert_eq!(byte(&mem, STATUS), 0);
+        for (mut block, check) in disks(8) {
+            let mem = memory();
+            header(&mem, WRITE_REQUEST, 5);
+            mem.write_slice(&[0xAB; 1024], GuestAddress(DATA)).unwrap();
+            let written = serve_one(
+                &mut block,
+                &mem,
+                &[(HEADER, 16, false), (DATA, 1024, false), (STATUS, 1, true)],
+            );
+            // Only the status byte is the device's to write.
+            assert_eq!(written, 1);
+            assert_eq!(byte(&mem, STATUS), 0);
 
-        let mut whole = [0_u8; 8 * 512];
-        check.read_exact_at(&mut whole, 0).unwrap();
-        for (sector, data) in whole.chunks(512).enumerate() {
-            let expected = if sector == 5 || sector == 6 {
-                0xAB
-            } else {
-                u8::try_from(sector).unwrap()
-            };
-            assert_eq!(data, [expected; 512], "sector {sector}");
+            let mut whole = [0_u8; 8 * 512];
+            check.read_exact_at(&mut whole, 0).unwrap();
+            for (sector, data) in whole.chunks(512).enumerate() {
+                let expected = if sector == 5 || sector == 6 {
+                    0xAB
+                } else {
+                    u8::try_from(sector).unwrap()
+                };
+                assert_eq!(data, [expected; 512], "sector {sector}");
+            }
         }
     }
 
     #[test]
     fn a_flush_is_answered_with_ok() {
-        let (mut block, _) = numbered(8);
-        let mem = memory();
-        header(&mem, FLUSH, 0);
-        let written = serve_one(&mut block, &mem, &[(HEADER, 16, false), (STATUS, 1, true)]);
-        assert_eq!(written, 1);
-        assert_eq!(byte(&mem, STATUS), 0);
+        for (mut block, _) in disks(8) {
+            let mem = memory();
+            header(&mem, FLUSH, 0);
+            let written = serve_one(&mut block, &mem, &[(HEADER, 16, false), (STATUS, 1, true)]);
+            assert_eq!(written, 1);
+            assert_eq!(byte(&mem, STATUS), 0);
+        }
     }
 
     #[test]
     fn a_request_type_the_device_does_not_serve_is_unsupported() {
-        let (mut block, _) = numbered(8);
-        let mem = memory();
-        for request_type in [GET_ID, 2, 11, u32::MAX] {
-            header(&mem, request_type, 0);
-            serve_one(
-                &mut block,
-                &mem,
-                &[(HEADER, 16, false), (DATA, 512, true), (STATUS, 1, true)],
-            );
-            assert_eq!(byte(&mem, STATUS), 2, "type {request_type}");
-            assert_eq!(bytes(&mem, DATA, 512), [UNTOUCHED; 512]);
+        for (mut block, _) in disks(8) {
+            let mem = memory();
+            for request_type in [GET_ID, 2, 11, u32::MAX] {
+                header(&mem, request_type, 0);
+                serve_one(
+                    &mut block,
+                    &mem,
+                    &[(HEADER, 16, false), (DATA, 512, true), (STATUS, 1, true)],
+                );
+                assert_eq!(byte(&mem, STATUS), 2, "type {request_type}");
+                assert_eq!(bytes(&mem, DATA, 512), [UNTOUCHED; 512]);
+            }
         }
     }
 
     #[test]
     fn a_request_outside_the_disk_is_an_io_error_and_changes_nothing() {
-        let (mut block, check) = numbered(8);
-        let mem = memory();
-        let image_before = {
-            let mut whole = [0_u8; 8 * 512];
-            check.read_exact_at(&mut whole, 0).unwrap();
-            whole
-        };
-        // Past the end, straddling the end, and a sector number that would
-        // overflow as a byte offset.
-        for sector in [8, 7, u64::MAX, u64::MAX / 512 + 1] {
-            header(&mem, READ, sector);
-            serve_one(
-                &mut block,
-                &mem,
-                &[(HEADER, 16, false), (DATA, 1024, true), (STATUS, 1, true)],
-            );
-            assert_eq!(byte(&mem, STATUS), 1, "read at {sector}");
-            assert_eq!(bytes(&mem, DATA, 1024), [UNTOUCHED; 1024]);
+        for (mut block, check) in disks(8) {
+            let mem = memory();
+            let image_before = {
+                let mut whole = [0_u8; 8 * 512];
+                check.read_exact_at(&mut whole, 0).unwrap();
+                whole
+            };
+            // Past the end, straddling the end, and a sector number that would
+            // overflow as a byte offset.
+            for sector in [8, 7, u64::MAX, u64::MAX / 512 + 1] {
+                header(&mem, READ, sector);
+                serve_one(
+                    &mut block,
+                    &mem,
+                    &[(HEADER, 16, false), (DATA, 1024, true), (STATUS, 1, true)],
+                );
+                assert_eq!(byte(&mem, STATUS), 1, "read at {sector}");
+                assert_eq!(bytes(&mem, DATA, 1024), [UNTOUCHED; 1024]);
 
-            header(&mem, WRITE_REQUEST, sector);
-            serve_one(
-                &mut block,
-                &mem,
-                &[(HEADER, 16, false), (DATA, 1024, false), (STATUS, 1, true)],
-            );
-            assert_eq!(byte(&mem, STATUS), 1, "write at {sector}");
+                header(&mem, WRITE_REQUEST, sector);
+                serve_one(
+                    &mut block,
+                    &mem,
+                    &[(HEADER, 16, false), (DATA, 1024, false), (STATUS, 1, true)],
+                );
+                assert_eq!(byte(&mem, STATUS), 1, "write at {sector}");
+            }
+            let mut image_after = [0_u8; 8 * 512];
+            check.read_exact_at(&mut image_after, 0).unwrap();
+            assert_eq!(image_before, image_after);
+            assert_eq!(check.metadata().unwrap().len(), 8 * 512);
         }
-        let mut image_after = [0_u8; 8 * 512];
-        check.read_exact_at(&mut image_after, 0).unwrap();
-        assert_eq!(image_before, image_after);
-        assert_eq!(check.metadata().unwrap().len(), 8 * 512);
     }
 
     #[test]
     fn data_that_is_not_whole_sectors_is_an_io_error() {
-        let (mut block, _) = numbered(8);
-        let mem = memory();
-        header(&mem, READ, 0);
-        serve_one(
-            &mut block,
-            &mem,
-            &[(HEADER, 16, false), (DATA, 500, true), (STATUS, 1, true)],
-        );
-        assert_eq!(byte(&mem, STATUS), 1);
+        for (mut block, _) in disks(8) {
+            let mem = memory();
+            header(&mem, READ, 0);
+            serve_one(
+                &mut block,
+                &mem,
+                &[(HEADER, 16, false), (DATA, 500, true), (STATUS, 1, true)],
+            );
+            assert_eq!(byte(&mem, STATUS), 1);
+        }
     }
 
     #[test]
     fn a_header_cut_short_is_an_io_error() {
-        let (mut block, _) = numbered(8);
-        let mem = memory();
-        header(&mem, READ, 0);
-        let written = serve_one(
-            &mut block,
-            &mem,
-            &[(HEADER, 15, false), (DATA, 512, true), (STATUS, 1, true)],
-        );
-        assert_eq!(written, 513);
-        assert_eq!(byte(&mem, STATUS), 1);
-        assert_eq!(bytes(&mem, DATA, 512), [UNTOUCHED; 512]);
+        for (mut block, _) in disks(8) {
+            let mem = memory();
+            header(&mem, READ, 0);
+            let written = serve_one(
+                &mut block,
+                &mem,
+                &[(HEADER, 15, false), (DATA, 512, true), (STATUS, 1, true)],
+            );
+            assert_eq!(written, 513);
+            assert_eq!(byte(&mem, STATUS), 1);
+            assert_eq!(bytes(&mem, DATA, 512), [UNTOUCHED; 512]);
+        }
     }
 
     #[test]
     fn a_request_with_no_room_for_a_status_is_returned_empty() {
-        let (mut block, check) = numbered(8);
-        let mem = memory();
-        header(&mem, WRITE_REQUEST, 0);
-        let written = serve_one(&mut block, &mem, &[(HEADER, 16, false), (DATA, 512, false)]);
-        assert_eq!(written, 0);
-        // And the write was not done: the driver could not have been told.
-        let mut first = [0xFF_u8; 512];
-        check.read_exact_at(&mut first, 0).unwrap();
-        assert_eq!(first, [0; 512]);
+        for (mut block, check) in disks(8) {
+            let mem = memory();
+            header(&mem, WRITE_REQUEST, 0);
+            let written = serve_one(&mut block, &mem, &[(HEADER, 16, false), (DATA, 512, false)]);
+            assert_eq!(written, 0);
+            // And the write was not done: the driver could not have been told.
+            let mut first = [0xFF_u8; 512];
+            check.read_exact_at(&mut first, 0).unwrap();
+            assert_eq!(first, [0; 512]);
+        }
     }
 
     #[test]
     fn nothing_is_served_before_activation_or_after_a_reset() {
-        let (mut block, _) = numbered(8);
-        let mem = memory();
+        for (mut block, _) in disks(8) {
+            let mem = memory();
+            assert!(!block.process_queue(0).unwrap());
+            header(&mem, FLUSH, 0);
+            serve_one(&mut block, &mem, &[(HEADER, 16, false), (STATUS, 1, true)]);
+            // `serve_one` resets the device, which lets go of guest memory.
+            assert_eq!(Arc::strong_count(&mem), 1);
+            assert!(!block.process_queue(0).unwrap());
+        }
+    }
+
+    /// A running disk on the asynchronous engine, with `requests` read
+    /// requests of one sector each waiting on its queue. Request `n` reads
+    /// sector `n % 8` into the 512 bytes at `DATA + n * 0x400`, with its
+    /// status byte right after.
+    fn uring_disk_with_reads(
+        mem: &Arc<GuestMemoryMmap>,
+        requests: u16,
+    ) -> (Block, MockSplitQueue<'_, GuestMemoryMmap>, Interrupt) {
+        let (mut block, _) = numbered(8, EngineKind::Uring);
+        let vq = MockSplitQueue::create(&**mem, GuestAddress(0x20_0000), 256);
+        for n in 0..requests {
+            let header = 0x10_0000 + u64::from(n) * 16;
+            let mut bytes = [0_u8; 16];
+            bytes[8..].copy_from_slice(&u64::from(n % 8).to_le_bytes());
+            mem.write_slice(&bytes, GuestAddress(header)).unwrap();
+            let data = DATA + u64::from(n) * 0x400;
+            let descriptors = [
+                RawDescriptor::from(Descriptor::new(header, 16, NEXT, n * 2 + 1)),
+                RawDescriptor::from(Descriptor::new(data, 513, WRITE, 0)),
+            ];
+            vq.add_desc_chains(&descriptors, n * 2).unwrap();
+        }
+        let interrupt = Interrupt::new().unwrap();
+        let mut queue: Queue = vq.create_queue().unwrap();
+        // Clear of the available ring, which the mock puts too close.
+        queue.set_used_ring_address(Some(0x30_0000), None);
+        block.activate(Arc::clone(mem), vec![queue], interrupt.clone());
+        (block, vq, interrupt)
+    }
+
+    fn big_memory() -> Arc<GuestMemoryMmap> {
+        let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x40_0000)]).unwrap();
+        // Where the requests' answers go.
+        mem.write_slice(&vec![UNTOUCHED; 0x4_0000], GuestAddress(DATA))
+            .unwrap();
+        Arc::new(mem)
+    }
+
+    /// How many requests the device has returned, read from the used ring
+    /// at `0x30_0000`.
+    fn returned(mem: &GuestMemoryMmap) -> u16 {
+        u16::from_le(mem.read_obj(GuestAddress(0x30_0002)).unwrap())
+    }
+
+    #[test]
+    fn requests_given_to_the_kernel_come_back_through_the_event() {
+        if !uring::tests::available() {
+            return;
+        }
+        let mem = big_memory();
+        let (mut block, _vq, interrupt) = uring_disk_with_reads(&mem, 100);
+        let event = block.event().unwrap().try_clone().unwrap();
+
         assert!(!block.process_queue(0).unwrap());
-        header(&mem, FLUSH, 0);
-        serve_one(&mut block, &mem, &[(HEADER, 16, false), (STATUS, 1, true)]);
-        // `serve_one` resets the device, which lets go of guest memory.
+        while returned(&mem) < 100 {
+            wait_for(&event);
+            event.read().unwrap();
+            assert!(!block.process_event().unwrap());
+        }
+        assert_eq!(interrupt.status(), 1);
+        for n in 0..100_u64 {
+            let data = DATA + n * 0x400;
+            let sector = u8::try_from(n % 8).unwrap();
+            assert_eq!(bytes(&mem, data, 512), [sector; 512], "request {n}");
+            assert_eq!(byte(&mem, data + 512), 0, "status of request {n}");
+        }
+        // Each was returned once, with its whole room as the length. The
+        // kernel may finish them in any order.
+        let mut heads: Vec<u32> = (0..100_u64)
+            .map(|n| {
+                let entry = GuestAddress(0x30_0004 + n * 8);
+                let (head, len): (u32, u32) = (
+                    mem.read_obj(entry).unwrap(),
+                    mem.read_obj(GuestAddress(entry.0 + 4)).unwrap(),
+                );
+                assert_eq!(u32::from_le(len), 513);
+                u32::from_le(head)
+            })
+            .collect();
+        heads.sort_unstable();
+        let expected: Vec<u32> = (0..100).map(|n| n * 2).collect();
+        assert_eq!(heads, expected);
+    }
+
+    #[test]
+    fn a_reset_waits_for_the_kernel_and_returns_nothing() {
+        if !uring::tests::available() {
+            return;
+        }
+        let mem = big_memory();
+        let (mut block, _vq, interrupt) = uring_disk_with_reads(&mem, 50);
+        assert!(!block.process_queue(0).unwrap());
+        block.reset();
+
+        // Nothing still holds guest memory: the kernel is done with it.
         assert_eq!(Arc::strong_count(&mem), 1);
+        // The driver asked for a reset, not for answers. What the kernel
+        // had not been seen to finish was dropped.
+        let returned = returned(&mem);
+        assert!(returned <= 50);
+        assert_eq!(interrupt.status(), u32::from(returned > 0));
+        assert!(!block.process_event().unwrap());
+        assert_eq!(self::returned(&mem), returned);
+    }
+
+    #[test]
+    fn requests_beyond_what_the_engine_holds_wait_for_room() {
+        if !uring::tests::available() {
+            return;
+        }
+        let mem = big_memory();
+        let (mut block, vq, _interrupt) = uring_disk_with_reads(&mem, 1);
+        let event = block.event().unwrap().try_clone().unwrap();
+        // Not what a driver may do: the same request made available again
+        // and again while it is still being worked on. Every slot of the
+        // available ring names it.
+        let ring = vq.avail_addr().0 + 4;
+        for slot in 0..256_u64 {
+            mem.write_obj(0_u16, GuestAddress(ring + slot * 2)).unwrap();
+        }
+        let offer = |total: u16| {
+            mem.write_obj(total.to_le(), GuestAddress(vq.avail_addr().0 + 2))
+                .unwrap();
+        };
+
+        // A queue's worth fills the engine. Nothing has been collected
+        // from the kernel yet, so nothing has been returned.
+        offer(256);
         assert!(!block.process_queue(0).unwrap());
+        assert_eq!(returned(&mem), 0);
+        // A second queue's worth has to wait: the engine has no room, and
+        // the kick neither takes any of it nor asks to be called again.
+        offer(512);
+        assert!(!block.process_queue(0).unwrap());
+        assert_eq!(returned(&mem), 0);
+
+        // Completions make room, and the rest is taken from there with no
+        // further kick.
+        while returned(&mem) < 512 {
+            wait_for(&event);
+            event.read().unwrap();
+            if block.process_event().unwrap() {
+                event.write(1).unwrap();
+            }
+        }
+        assert_eq!(bytes(&mem, DATA, 512), [0; 512]);
+        assert_eq!(byte(&mem, DATA + 512), 0);
+        block.reset();
+        assert_eq!(Arc::strong_count(&mem), 1);
     }
 }

@@ -25,6 +25,9 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Bound one pass over a virtqueue
 - Serve reads, writes and flushes on the virtio disk
 - Boot from the virtio disk
+- Take a request off a virtqueue and return it later
+- Let a virtio device have an eventfd of its own
+- Serve the virtio disk through io_uring
 
 ### Bug Fixes
 

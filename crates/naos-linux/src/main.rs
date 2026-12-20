@@ -23,7 +23,7 @@ mod vcpu;
 mod virtio;
 mod vmm;
 
-use virtio::block::Block;
+use virtio::block::{Block, EngineKind};
 use virtio::device::VirtioDevice;
 use virtio::test_device::TestDevice;
 
@@ -74,6 +74,12 @@ struct Args {
     #[arg(long, visible_alias = "rootfs", value_name = "PATH")]
     drive: Option<PathBuf>,
 
+    /// How the disk's requests are served. "uring" hands them to the kernel
+    /// through `io_uring` and does not wait for each. "sync" does one at a
+    /// time, and works on hosts that do not allow `io_uring`.
+    #[arg(long, value_enum, default_value = "uring", value_name = "ENGINE")]
+    drive_engine: EngineKind,
+
     /// Give the guest the loopback virtio device that naos's own tests use.
     /// Hidden from --help: no guest has a driver for it.
     #[arg(long, hide = true)]
@@ -116,7 +122,7 @@ fn main() -> Result<()> {
             .write(true)
             .open(path)
             .with_context(|| format!("Failed to open the disk image {}", path.display()))?;
-        devices.push(Box::new(Block::new(image)?));
+        devices.push(Box::new(Block::new(image, args.drive_engine)?));
     }
     if args.virtio_test_device {
         devices.push(Box::new(TestDevice::default()));
@@ -135,7 +141,7 @@ fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::Args;
+    use super::{Args, EngineKind};
     use clap::Parser;
     use std::path::PathBuf;
 
@@ -196,6 +202,22 @@ mod tests {
         assert_eq!(
             args.cmdline(),
             "console=ttyS0 reboot=k pci=off rdinit=/init"
+        );
+    }
+
+    #[test]
+    fn the_drive_engine_is_io_uring_unless_sync_is_asked_for() {
+        let args = Args::try_parse_from(["naos-linux", "--kernel", "/k"]).unwrap();
+        assert_eq!(args.drive_engine, EngineKind::Uring);
+        for (name, kind) in [("uring", EngineKind::Uring), ("sync", EngineKind::Sync)] {
+            let args =
+                Args::try_parse_from(["naos-linux", "--kernel", "/k", "--drive-engine", name])
+                    .unwrap();
+            assert_eq!(args.drive_engine, kind);
+        }
+        assert!(
+            Args::try_parse_from(["naos-linux", "--kernel", "/k", "--drive-engine", "aio"])
+                .is_err()
         );
     }
 

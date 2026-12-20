@@ -276,6 +276,12 @@ initramfs the kernel mounts the disk as its root file system and runs
 in `--cmdline`: the kernel takes the last one. With `--initramfs` as well, the
 initramfs is the root and the disk is only a disk.
 
+Disk requests go to the kernel through `io_uring`, so a slow disk does not hold
+up the console. Some hosts do not allow it: an old kernel, a container's
+system-call filter, or the `kernel.io_uring_disabled` sysctl. naos then stops
+with an error at startup, and `--drive-engine sync` makes it serve requests one
+at a time instead.
+
 `just rootfs` builds a disk image to boot from: a 16 MiB ext4 file system
 holding the same busybox tree as the initramfs, written to
 `testdata/rootfs.ext4`. Run `just initramfs` first, because the script packs the

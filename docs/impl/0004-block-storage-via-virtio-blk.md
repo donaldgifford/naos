@@ -368,27 +368,78 @@ added before the engine itself (see Open Question 6 for when):
 
 #### Tasks
 
-- [ ] Add the `io-uring` dependency and implement `UringEngine`: build an
+- [x] Add the `io-uring` dependency and implement `UringEngine`: build an
       `IoUring`, and translate each request into an `opcode::Read` /
       `opcode::Write` / `opcode::Fsync` submission-queue entry, encoding the
       request head index in the SQE `user_data`.
-- [ ] Register a completion `EventFd` on the ring
+- [x] Register a completion `EventFd` on the ring
       (`Submitter::register_eventfd`) and subscribe it to the event loop as a
       second `Subscriber`, so a batch of completions wakes the device (integration
       detail in Open Questions).
-- [ ] On the completion wake, drain the completion queue, map each CQE's
+- [x] On the completion wake, drain the completion queue, map each CQE's
       `user_data` back to its pending chain, write the status byte, `add_used`,
       and `interrupt.signal_used_buffer()`.
-- [ ] Add a per-disk cache mode: buffered by default, `O_DIRECT`
+- [ ] (Not done yet; see the notes.) Add a per-disk cache mode: buffered by default, `O_DIRECT`
       (`OpenOptions` `custom_flags(O_DIRECT)`) as an opt-in for block devices and
       network-backed storage; keep honoring guest FLUSH and do NOT add a periodic
       host `fsync`.
-- [ ] Wire the engine choice through the drive configuration (default async;
+- [x] Wire the engine choice through the drive configuration (default async;
       keep the synchronous engine selectable per Open Questions).
-- [ ] Write unit tests exercising the async submit/complete path against a temp
+- [x] Write unit tests exercising the async submit/complete path against a temp
       image where KVM is not required (drive the engine directly, poll the
       completion eventfd), asserting the same data-integrity invariants as the
       synchronous engine.
+
+Notes from this phase:
+
+- **The engine works, and is the default.** `block/uring.rs`. A guest boots
+  from the disk on it, and the data-integrity and durability tests in
+  `tests/block_e2e.rs` run once on each engine.
+- **The direct cache mode is not done.** It is a separate piece of work
+  with its own risk, the bounce buffer of Open Question 3, and nothing in
+  this phase depends on it. The disk is opened buffered, as before. Guest
+  flushes are honored and no periodic `fsync` runs.
+- **Engine choice:** `--drive-engine uring` (the default) or `sync`. Where
+  the host does not allow `io_uring`, naos stops with an error that names
+  the flag. It does not fall back by itself: which engine ran would then
+  depend on the host, silently.
+- **No `BlockEngine` trait.** The two engines do not have the same shape:
+  one returns a status, the other returns nothing and reports later. `Block`
+  holds an enum of the two and has a function for each. A trait over both
+  would have to be the asynchronous shape with the synchronous engine
+  pretending.
+- **The three additions to the device model:**
+  - `queue::take_requests` hands a request over as guest addresses and
+    `queue::return_request` gives it back later. Each descriptor is read
+    from guest memory once, so the guest rewriting its descriptors while a
+    request is in flight changes nothing.
+  - `uring::Buffers` turns those addresses into host `iovec`s and holds the
+    `Arc` that keeps guest memory mapped. The kernel reads and writes guest
+    memory directly: no copy, and no allocation sized by the guest. A
+    request's scattered buffers are one `readv` or `writev`.
+  - `VirtioDevice::event` and `process_event`: a device's own eventfd, which
+    `QueueNotifier` watches next to the kicks.
+- **`user_data` is a slot number, not the head index.** A misbehaving driver
+  can make the same head available twice, and two operations must not share
+  an entry.
+- **At most 256 requests are in flight**, the size of the queue and of the
+  ring. Requests beyond that wait on the queue, and each completion takes
+  more of them.
+- **Reset waits for the kernel.** The driver may reuse its buffers once a
+  reset returns, so `reset` blocks until every operation in flight is
+  finished. That is on the vCPU thread with the device locked. On a disk
+  that hangs, it hangs.
+- **Dropping the engine waits too.** If the ring stops answering, the
+  buffers are leaked and the engine refuses new work.
+- **Known limits.** A short read or write is answered as an I/O error and
+  not retried; on a regular file it means the file shrank. One request over
+  2 GiB, which Linux does not send, fails on this engine and works on the
+  synchronous one.
+- **Checks.** Fourteen deliberate breakages, each caught by a test, after
+  two tests were added for one that was not (a failed operation reported as
+  success). An independent review of the `unsafe` code found one real
+  defect, fixed: after a failed drain, abandoned slots could be reused
+  while the kernel still owned them.
 
 #### Success Criteria
 
@@ -652,7 +703,8 @@ Phase 3 last. Decided on 2026-12-20.
 |------|--------|-------------|
 | `crates/naos-linux/src/virtio/block.rs` | Create | The `Block` device: `VirtioDevice` impl, `virtio_blk_config` config space, capacity, `activate`/`process_queue`. |
 | `crates/naos-linux/src/virtio/block/request.rs` | Create | Parse one request (a `Reader` and a `Writer`) into a typed `virtio_blk_req` (header, data, status byte); reject malformed ones. |
-| `crates/naos-linux/src/virtio/block/engine.rs` | Create | `SyncEngine` (`pread`/`pwrite`/`fsync`). Phase 3 adds `UringEngine` (`io_uring` submit + eventfd completion) and the interface the two share. |
+| `crates/naos-linux/src/virtio/block/engine.rs` | Create | `SyncEngine` (`pread`/`pwrite`/`fsync`). |
+| `crates/naos-linux/src/virtio/block/uring.rs` | Create | `UringEngine` (`io_uring` submit + eventfd completion). |
 | `crates/naos-linux/src/main.rs` | Modify | Add `--drive <PATH>` with a `--rootfs` alias to `Args`; open the image, construct `Block`, and pass it to `Vmm::new` with the other devices. |
 | `crates/naos-linux/src/vmm.rs` | Modify | Add `root=/dev/vda rw` to the cmdline when a drive is present. Registering the device needs no change. |
 | `crates/naos-linux/src/virtio/queue.rs`, `device.rs`, `notify.rs` | Modify | Bound a pass over a queue (Phase 2); requests completed later and a device's own eventfds (Phase 3). |
@@ -675,17 +727,17 @@ Phase 3 last. Decided on 2026-12-20.
       and a temp image — correct byte offset, used-ring length, status byte, and
       rejection of malformed chains, unknown types, and out-of-range LBAs;
       FLUSH calls `sync_all` (no KVM).
-- [ ] Async-engine unit tests: submit/complete over the completion eventfd
+- [x] Async-engine unit tests: submit/complete over the completion eventfd
       against a temp image, matching the synchronous data-integrity invariants
       (no KVM).
-- [ ] Data-integrity e2e (**KVM-gated**): boot from a raw image, write and read
+- [x] Data-integrity e2e (**KVM-gated**): boot from a raw image, write and read
       back a known pattern from the guest, assert it round-trips.
-- [ ] Durability e2e (**KVM-gated**): write, `sync`, `reboot -f`, relaunch against
+- [x] Durability e2e (**KVM-gated**): write, `sync`, `reboot -f`, relaunch against
       the same image, assert the file persists; confirm the bytes are present in
       the host image file after FLUSH.
 - [x] Handshake e2e (**KVM-gated**): the guest's `virtio_blk` binds the device
       and reports the image's size.
-- [ ] Regression: with no `--drive`, the existing `boot_e2e` behavior is unchanged
+- [x] Regression: with no `--drive`, the existing `boot_e2e` behavior is unchanged
       (**KVM-gated**).
 
 ## References
