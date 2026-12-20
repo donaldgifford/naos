@@ -20,6 +20,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Activate a virtio device and give it an interrupt
 - Carry virtio kicks and interrupts through KVM
 - Give virtio devices a slot and tell the guest about it
+- Add a loopback virtio device for tests
 
 ### Bug Fixes
 
@@ -31,6 +32,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - *(naos-linux)* Report the vCPU's own APIC ID in CPUID
 - Give the test kernel the KVM clock
 - Report an unusable virtqueue instead of stalling
+- Check the virtio device count before building the command line
 
 ### Refactor
 
@@ -58,6 +60,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Refresh IMPL-0003 and IMPL-0004 against the current code
 - Build the IMPL-0004 disk image from the busybox tree
 - Start IMPL-0003
+- Record IMPL-0003 Phase 5 and the interrupt-line limit
 
 ### Testing
 
@@ -65,6 +68,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Fail a hung guest before nextest kills the test
 - Fail the vCPU tests with a breakpoint, not an MMIO read
 - Build the test kernel with the virtio-mmio driver
+- Run guests against the loopback virtio device
 
 ### Miscellaneous Tasks
 

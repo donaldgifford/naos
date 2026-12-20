@@ -442,19 +442,46 @@ it.
 
 #### Tasks
 
-- [ ] Add `src/virtio/test_device.rs`: a minimal loopback/echo `VirtioDevice`
+- [x] Add `src/virtio/test_device.rs`: a minimal loopback/echo `VirtioDevice`
       with one queue and empty config space that, on `process_queue`, copies each
       readable buffer into the chain's writable buffer, `add_used`s it, and signals
-      the `Interrupt` (final shape pending Open Questions).
-- [ ] Wire an opt-in path (a hidden flag or test-only constructor) to instantiate
-      the test device so the transport runs end to end without a real backend.
-- [ ] Add a virtqueue round-trip test that notifies the queue and asserts the used
-      ring and the loopback buffer contents.
-- [ ] Add a KVM-gated integration test (extend `tests/boot_e2e.rs`) asserting the
+      the `Interrupt`. Its device type is `0xffff`, which no guest driver
+      claims.
+- [x] Wire an opt-in path (a hidden flag or test-only constructor) to instantiate
+      the test device so the transport runs end to end without a real backend:
+      `--virtio-test-device`, hidden from `--help`.
+- [x] Add a virtqueue round-trip test that notifies the queue and asserts the used
+      ring and the loopback buffer contents. There are two: one through the
+      transport without KVM, and one with a guest (see the notes).
+- [x] Add a KVM-gated integration test (extend `tests/boot_e2e.rs`) asserting the
       guest probes the virtio-mmio device (its banner appears in kernel output)
-      without crashing.
-- [ ] Confirm `cargo clippy`, `cargo fmt --check`, and the full suite pass; the
+      without crashing. A second test asserts that a guest without the flag
+      has no device.
+- [x] Confirm `cargo clippy`, `cargo fmt --check`, and the full suite pass; the
       KVM-gated and e2e tests skip cleanly without `/dev/kvm`.
+
+Notes from this phase:
+
+- **What the Linux guest proves.** Linux has no driver for the test device.
+  The e2e test boots the busybox image with the flag and reads the guest's
+  own sysfs: the kernel registered the device at `0xd0000000`, interrupt 5,
+  read device type `0xffff` and vendor `0x736f616e` ("naos"), reset the
+  device and set `ACKNOWLEDGE`. That is discovery and the register path, with
+  a real kernel on the other end. It is not the data path.
+- **What proves the data path.** `a_guest_kick_is_served_and_the_interrupt_
+  reaches_the_guest` in `vmm.rs` runs a hand-written guest of about 60 bytes
+  under KVM. The host brings the device up and queues one request. The guest
+  programs its interrupt controller, writes `QueueNotify`, and halts. Its
+  interrupt handler reads `InterruptStatus` from the device, stores it, and
+  resets. The test then finds the stored value is "used buffer", the used
+  ring holds the request, and the answer buffer holds the input. If the
+  interrupt never arrives the guest halts forever and the test fails after
+  five seconds.
+- **What nothing proves yet.** A Linux virtio driver completing the handshake
+  and doing I/O against this transport. That needs a device Linux drives, and
+  virtio-blk (IMPL-0004) is the first.
+- The plan names no performance checkpoint, so no profiling was done. The
+  data path has no real device to measure until IMPL-0004.
 
 #### Success Criteria
 
@@ -558,7 +585,7 @@ implemented**. It is the owner's to confirm or reverse.
 | `crates/naos-linux/src/vcpu.rs` | Modify | Add `MmioRead`/`MmioWrite` arms routing to `MmioBus`; thread the bus handle in; retarget the two tests that rely on the MMIO error. |
 | `crates/naos-linux/src/vmm.rs` | Modify | Construct transports, register ioeventfd/irqfd, insert into the bus, subscribe to the event loop, append the discovery token. |
 | `crates/naos-linux/src/memory.rs` | Modify | Guard `--mem` against the MMIO window. The `GuestMemoryAtomic` change was not made: see Open Question 4. |
-| `crates/naos-linux/src/main.rs` | Modify | Declare the `mmio` and `virtio` modules. |
+| `crates/naos-linux/src/main.rs` | Modify | Declare the `mmio` and `virtio` modules; add the hidden `--virtio-test-device` flag. |
 | `crates/naos-linux/tests/boot_e2e.rs` | Modify | Add a KVM-gated assertion that the guest probes the virtio-mmio device. |
 | `crates/naos-linux/Cargo.toml` | Modify | Add `virtio-queue` 0.17.0 and `virtio-bindings` 0.2.7 with rationale comments. |
 | `scripts/build-test-kernel-x86_64.sh` | Modify | Add `VIRTIO_MENU`, `VIRTIO_MMIO` and `VIRTIO_MMIO_CMDLINE_DEVICES` to `KERNEL_OPTIONS`. |
@@ -566,20 +593,20 @@ implemented**. It is the owner's to confirm or reverse.
 
 ## Testing Plan
 
-- [ ] `MmioBus` routing: adjacent-range dispatch, unmapped-address no-op, edge
+- [x] `MmioBus` routing: adjacent-range dispatch, unmapped-address no-op, edge
       offset translation (no KVM).
-- [ ] Transport registers: MagicValue/Version/DeviceID constants, full 64-bit
+- [x] Transport registers: MagicValue/Version/DeviceID constants, full 64-bit
       feature windowing, legal-only `Status` sequence, `activate` once on
       `DRIVER_OK`, reset on `0` (no KVM).
-- [ ] Virtqueue plumbing: hand-built descriptor chains honor `NEXT`/`WRITE`,
+- [x] Virtqueue plumbing: hand-built descriptor chains honor `NEXT`/`WRITE`,
       correct `(head, len)` in the used ring, malformed chains rejected (no KVM).
-- [ ] Cmdline token render and append-not-override; RAM-versus-window guard
+- [x] Cmdline token render and add-not-override; RAM-versus-window guard
       rejects an over-large `--mem` (no KVM).
-- [ ] KVM-gated: `register_ioevent` and `register_irqfd` succeed against a real
+- [x] KVM-gated: `register_ioevent` and `register_irqfd` succeed against a real
       `VmFd`; skips cleanly without `/dev/kvm`.
-- [ ] Virtqueue round-trip through the loopback device: notify, then assert used
+- [x] Virtqueue round-trip through the loopback device: notify, then assert used
       ring plus buffer contents (no KVM for the ring logic).
-- [ ] KVM-gated e2e (`tests/boot_e2e.rs`): the guest kernel probes the device in
+- [x] KVM-gated e2e (`tests/boot_e2e.rs`): the guest kernel probes the device in
       its boot log without crashing; skips without `/dev/kvm` or a test kernel.
 
 ## References
