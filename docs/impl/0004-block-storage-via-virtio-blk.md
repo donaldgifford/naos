@@ -1,7 +1,7 @@
 ---
 id: IMPL-0004
 title: "Block storage via virtio-blk"
-status: Draft
+status: In Progress
 author: Donald Gifford
 created: 2026-07-06
 ---
@@ -9,7 +9,7 @@ created: 2026-07-06
 
 # IMPL 0004: Block storage via virtio-blk
 
-**Status:** Draft
+**Status:** In Progress
 **Author:** Donald Gifford
 **Date:** 2026-07-06
 
@@ -201,38 +201,62 @@ rollout step.
 
 #### Tasks
 
-- [ ] Add `BLOCK` and `VIRTIO_BLK` to `KERNEL_OPTIONS` in
+- [x] Add `BLOCK` and `VIRTIO_BLK` to `KERNEL_OPTIONS` in
       `scripts/build-test-kernel-x86_64.sh` and explain them in
       `DEVELOPMENT.md`. Moved here from Phase 4: without them no guest has a
       driver, and this phase's first success criterion cannot be checked.
-- [ ] Add a `virtio::block` module (`src/virtio/block.rs`) defining `Block`,
+- [x] Add a `virtio::block` module (`src/virtio/block.rs`) defining `Block`,
       owning the backing `std::fs::File` and the computed capacity.
-- [ ] Implement `device_type` returning `VIRTIO_ID_BLOCK` (2), and
+- [x] Implement `device_type` returning `VIRTIO_ID_BLOCK` (2), and
       `device_features` returning `VIRTIO_BLK_F_FLUSH` (from
       `virtio-bindings`). The transport adds `VIRTIO_F_VERSION_1`.
-- [ ] Implement `read_config` over `virtio_blk_config`: serve
+- [x] Implement `read_config` over `virtio_blk_config`: serve
       `capacity = file_len / 512` little-endian at the capacity offset, truncate
       a trailing partial sector, and read every other field back as zero.
       `write_config` ignores writes: nothing in the space is writable.
-- [ ] Implement `queue_max_sizes` returning a single queue, `activate` and
+- [x] Implement `queue_max_sizes` returning a single queue, `activate` and
       `reset` (keep, then drop, the queue, memory and interrupt), and a
       `process_queue` that returns every request with `VIRTIO_BLK_S_IOERR`.
       It must return them: the driver reads the partition table while it
       probes, and a request that never comes back hangs the boot.
-- [ ] Add `--drive <PATH>` with a `--rootfs` alias to `Args` in `main.rs`
+- [x] Add `--drive <PATH>` with a `--rootfs` alias to `Args` in `main.rs`
       (optional; `clap` `visible_alias`), shaped so it can later grow into a
       repeatable spec string.
-- [ ] In `main.rs`, when a drive is given, open the image with
+- [x] In `main.rs`, when a drive is given, open the image with
       `OpenOptions::new().read(true).write(true)` (`O_RDWR`), construct
       `Block`, and push it onto the device vector. It is pushed first, so the
       disk is always in slot 0.
-- [ ] Write unit tests for the config space (capacity from a temp file of known
+- [x] Write unit tests for the config space (capacity from a temp file of known
       length, partial-sector truncation, zero for other fields) and for the CLI
       (`--drive` and `--rootfs` parse to the same field; both optional).
-- [ ] Add a KVM-gated e2e test: boot the busybox initramfs with `--drive` and
+- [x] Add a KVM-gated e2e test: boot the busybox initramfs with `--drive` and
       assert from the guest's sysfs that `virtio_blk` bound the device (status
       `DRIVER_OK`) and that `/sys/block/vda/size` is the image's size in
       sectors. This is the first Linux driver to finish the handshake.
+
+Notes from this phase:
+
+- **A Linux driver runs against the transport, and it worked first time.**
+  The guest's `virtio_blk` negotiates `FLUSH` and `VERSION_1`, sets up its
+  queue, reaches `DRIVER_OK`, reads the capacity, and reads sector 0 to look
+  for a partition table. The request comes back through the queue and
+  interrupt 5 with an I/O error, which the kernel logs
+  (`I/O error, dev vda, sector 0`, then `unable to read partition table`)
+  before carrying on. Those two lines are expected until Phase 2.
+- **`serve_requests` changed.** Its closure now returns the length to report
+  in the used ring. It used to be taken from the `Writer`, which is wrong for
+  a block device: the status byte is the last byte of the room whether or not
+  the data before it was written. The device reports the whole room, as QEMU
+  does.
+- **The no-root boot ends differently.** With a block layer the kernel
+  panics with `VFS: Unable to mount root fs` where it used to say
+  `No working init found`. `boots_to_init_panic_and_exits_zero` accepts
+  either, and `DEVELOPMENT.md` shows the new one.
+- `read_config` builds the capacity by hand and does not use
+  `virtio_blk_config`: one field is served, and the rest read as zero.
+- `--drive` and `--rootfs` cannot both be given. One disk for now.
+- Unit tests make their image in the system's temporary directory and unlink
+  it at once. No `tempfile` dependency.
 
 #### Success Criteria
 
@@ -525,7 +549,8 @@ nothing else in this plan needs (listed under Phase 3).
   Open Question 2's "default async".
 - **other** — *(write-in)*
 
-**Decision:** *(open)*
+**Decision:** a — Phases 1, 2, 4 and 5 first, on the synchronous engine, and
+Phase 3 last. Decided on 2026-12-20.
 
 ## File Changes
 
@@ -548,9 +573,9 @@ nothing else in this plan needs (listed under Phase 3).
 
 ## Testing Plan
 
-- [ ] Config-space unit tests: capacity from a temp file of known length,
+- [x] Config-space unit tests: capacity from a temp file of known length,
       partial-sector truncation, zero for unadvertised fields (no KVM).
-- [ ] CLI unit tests: `--drive` and `--rootfs` parse to the same optional field
+- [x] CLI unit tests: `--drive` and `--rootfs` parse to the same optional field
       (no KVM).
 - [ ] Request-parsing unit tests: IN/OUT/FLUSH over hand-built descriptor chains
       and a temp image — correct byte offset, used-ring length, status byte, and
@@ -564,7 +589,7 @@ nothing else in this plan needs (listed under Phase 3).
 - [ ] Durability e2e (**KVM-gated**): write, `sync`, `reboot -f`, relaunch against
       the same image, assert the file persists; confirm the bytes are present in
       the host image file after FLUSH.
-- [ ] Handshake e2e (**KVM-gated**): the guest's `virtio_blk` binds the device
+- [x] Handshake e2e (**KVM-gated**): the guest's `virtio_blk` binds the device
       and reports the image's size.
 - [ ] Regression: with no `--drive`, the existing `boot_e2e` behavior is unchanged
       (**KVM-gated**).

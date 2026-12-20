@@ -145,6 +145,9 @@ an option without a reason:
   `virtio_mmio.device=` kernel parameter that tells it where they are. naos has
   no PCI bus, ACPI tables or device tree, so that parameter is the only way a
   guest can find a device. `VIRTIO_MENU` only makes the other two selectable.
+- **BLOCK / VIRTIO_BLK** — the kernel's block layer, which `tinyconfig` leaves
+  out, and the driver for a virtio disk. Together they give a guest started with
+  `--drive` its `/dev/vda`.
 
 ### Upgrading the kernel
 
@@ -180,11 +183,13 @@ A minimal expected trace looks roughly like:
 [    0.000000] Command line: console=ttyS0 reboot=k panic=1 pci=off
 [    0.000000] BIOS-provided physical RAM map:
 ...
-[    0.123456] Run /init as init process
-[    0.123789] Kernel panic - not syncing: No working init found.
+[    0.123456] No filesystem could mount root, tried:
+[    0.123789] Kernel panic - not syncing: VFS: Unable to mount root fs on "" or unknown-block(0,0)
 ```
 
-If you see those lines, the MVP works.
+If you see those lines, the boot works: the kernel got as far as it can with
+nothing to boot into. A kernel built without a block layer ends with
+`No working init found` instead.
 
 ### Booting with an initramfs
 

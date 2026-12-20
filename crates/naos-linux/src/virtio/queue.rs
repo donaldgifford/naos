@@ -32,9 +32,14 @@ use vm_memory::GuestMemoryMmap;
 /// Serve every request waiting on `queue`, and return how many there were.
 ///
 /// `serve` is called once per request with its input and its room for an
-/// answer. Whatever it leaves unwritten stays as the driver left it. Each
-/// request is then returned to the driver through the used ring, with the
-/// number of bytes written.
+/// answer, and returns how many bytes of that room the driver should take as
+/// written. Whatever it leaves unwritten stays as the driver left it. Each
+/// request is then returned to the driver through the used ring, with that
+/// length.
+///
+/// The length is the device's to say because a device does not always fill
+/// the room from the front: a block device writes its status into the last
+/// byte whether or not it wrote the data before it.
 ///
 /// A malformed request is returned with a length of zero, without calling
 /// `serve`. The guest caused it, so it is not an error here.
@@ -54,7 +59,7 @@ use vm_memory::GuestMemoryMmap;
 pub fn serve_requests(
     queue: &mut Queue,
     mem: &GuestMemoryMmap,
-    mut serve: impl FnMut(&mut Reader, &mut Writer),
+    mut serve: impl FnMut(&mut Reader, &mut Writer) -> usize,
 ) -> Result<usize> {
     let mut served = 0;
     loop {
@@ -74,14 +79,11 @@ pub fn serve_requests(
             "A request starts at descriptor {head}, outside the table"
         );
         let written = match split(mem, chain) {
-            Ok((mut input, mut answer)) => {
-                serve(&mut input, &mut answer);
-                answer.bytes_written()
-            }
+            Ok((mut input, mut answer)) => serve(&mut input, &mut answer),
             Err(_) => 0,
         };
         // A chain is at most 2^32 - 1 bytes long, which the crate enforces
-        // while walking it, so this cannot fail.
+        // while walking it, so an honest device cannot fail this.
         let written = u32::try_from(written).context("A request's answer is over 4 GiB")?;
         queue
             .add_used(mem, head, written)
@@ -188,6 +190,7 @@ mod tests {
             inputs.push(bytes);
             // A short write is fine: the room may be smaller than the answer.
             let _ = room.write(answer).unwrap();
+            room.bytes_written()
         })
         .unwrap();
         (served, inputs)
@@ -370,7 +373,7 @@ mod tests {
         let mut queue: Queue = vq.create_queue().unwrap();
         queue.set_used_ring_address(Some(MEM_SIZE), None);
 
-        let error = serve_requests(&mut queue, &mem, |_, _| {}).unwrap_err();
+        let error = serve_requests(&mut queue, &mem, |_, _| 0).unwrap_err();
         assert!(error.to_string().contains("used ring"), "{error}");
     }
 
