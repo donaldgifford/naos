@@ -136,6 +136,10 @@ an option without a reason:
   in the busybox image is.
 - **PROC_FS / SYSFS / DEVTMPFS** — the three filesystems that `/init` mounts.
   `ps` and `free` read `/proc`, and devtmpfs fills `/dev` with device nodes.
+- **HYPERVISOR_GUEST / PARAVIRT / KVM_GUEST** — let the guest ask KVM for the
+  TSC frequency and use `kvm-clock`. Without them the kernel times the TSC
+  against the emulated PIT, and that measurement fails when the host is busy
+  (issue #17).
 
 ### Upgrading the kernel
 
