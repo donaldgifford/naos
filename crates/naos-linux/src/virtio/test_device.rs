@@ -84,6 +84,7 @@ impl VirtioDevice for TestDevice {
             // written what fits. That is the answer the driver gets, so the
             // error is not one.
             let _ = io::copy(input, answer);
+            answer.bytes_written()
         })?;
         if served > 0 {
             running
