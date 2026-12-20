@@ -42,6 +42,7 @@ created: 2026-07-06
   - [3. Direct cache mode alignment with guest buffers](#3-direct-cache-mode-alignment-with-guest-buffers)
   - [4. Disk image format for tests](#4-disk-image-format-for-tests)
   - [5. What the root filesystem image is built from](#5-what-the-root-filesystem-image-is-built-from)
+  - [6. When to build the asynchronous engine](#6-when-to-build-the-asynchronous-engine)
 - [File Changes](#file-changes)
 - [Testing Plan](#testing-plan)
 - [References](#references)
@@ -68,8 +69,8 @@ survive across runs.
   type 2 (`VIRTIO_ID_BLOCK`), feature bits `VIRTIO_F_VERSION_1` and
   `VIRTIO_BLK_F_FLUSH`, and a `virtio_blk_config` config space serving capacity.
 - Request parsing (virtio 1.2 §5.2.6): the 16-byte `virtio_blk_req` header,
-  scattered data segments, and the trailing status byte, over the substrate's
-  `DescriptorChain` iteration.
+  scattered data segments, and the trailing status byte, over the `Reader`
+  and `Writer` that `serve_requests` provides.
 - Servicing `VIRTIO_BLK_T_IN`, `VIRTIO_BLK_T_OUT`, and `VIRTIO_BLK_T_FLUSH`
   against a raw image file opened `O_RDWR`.
 - Two host I/O engines behind one interface: a synchronous `pread`/`pwrite`
@@ -96,69 +97,88 @@ survive across runs.
 
 ## Current State
 
-Refreshed on 2026-12-20, after [[0001-event-loop-and-concurrency-model]] and
-[[0002-interactive-serial-console]] were completed.
+Refreshed on 2026-12-20, after [[0003-virtio-mmio-device-model]] was completed.
 
-The crate boots a `vmlinux` ELF to an interactive serial console and has no
-virtio and no block device.
+The crate boots a `vmlinux` ELF to an interactive serial console and has a
+virtio-mmio device model with one device, a loopback for tests. It has no
+block device.
 
-- **CLI.** `main.rs` parses `--kernel`, `--mem`, `--initramfs` and `--cmdline`
-  into `Args`; there is no drive or rootfs flag. `Args::cmdline` returns the
-  user's `--cmdline`, or one of two defaults:
-  `console=ttyS0 reboot=k panic=1 pci=off` without an initramfs and
-  `console=ttyS0 reboot=k pci=off rdinit=/init` with one. Nothing appends to
-  the result.
-- **Init order.** `Vmm::new` in `vmm.rs` opens `/dev/kvm`, creates the VM, sets
-  the TSS address, creates the in-kernel IRQ chip and PIT, builds and registers
-  guest memory, loads the kernel and the optional initramfs, writes the cmdline
-  and `boot_params`, creates the serial device and its irqfd, then creates and
-  configures the vCPU.
+- **CLI.** `main.rs` parses `--kernel`, `--mem`, `--initramfs`, `--cmdline`
+  and the hidden `--virtio-test-device` into `Args`; there is no drive or
+  rootfs flag. `Args::cmdline` returns the user's `--cmdline`, or one of two
+  defaults: `console=ttyS0 reboot=k panic=1 pci=off` without an initramfs and
+  `console=ttyS0 reboot=k pci=off rdinit=/init` with one.
+- **Devices.** `main` builds a `Vec<Box<dyn VirtioDevice>>` and hands it to
+  `Vmm::new`. For each device `Vmm::new` takes the next slot, wraps the
+  device in an `MmioTransport`, registers its eventfds with KVM, puts it on
+  the `MmioBus`, and adds a `virtio_mmio.device=` parameter in front of the
+  command line. A new device needs no change to `vmm.rs` for any of that.
+- **Slots.** Three, at `0xd0000000`, `0xd0001000` and `0xd0002000`, on
+  interrupts 5, 6 and 7 (`virtio/slot.rs` says why only three). The first
+  device in the vector gets slot 0. `--mem` is capped at 3328 MiB.
+- **The device trait** (`virtio/device.rs`): `device_type`,
+  `device_features`, `ack_features`, `queue_max_sizes`, `read_config`,
+  `write_config`, `activate`, `process_queue` and `reset`. The transport
+  adds `VIRTIO_F_VERSION_1` to the features itself. `activate` hands over a
+  copy of each `Queue`, an `Arc<GuestMemoryMmap>` and an `Interrupt`.
+  `process_queue` returns a `Result`, and an error marks the device
+  `DEVICE_NEEDS_RESET`.
+- **Queues** (`virtio/queue.rs`): `serve_requests(queue, mem, |input,
+  answer| ...)` takes each waiting request, hands the device a `Reader` over
+  its readable buffers and a `Writer` over its writable ones, and returns
+  the request through the used ring when the closure returns. It checks the
+  chain, so a device never sees a malformed one.
 - **Threads.** `Vmm::run` starts the `vcpu0` thread and the `event-loop`
-  thread, and joins both. `vcpu::run` handles PIO, `Hlt`, `Shutdown`, and a
-  reset request and treats any other exit (including MMIO) as an error.
+  thread, and joins both. Register accesses run on the vCPU thread and
+  `process_queue` on the event-loop thread, under one lock per device.
+- **What no test has shown.** A Linux virtio driver has never completed the
+  handshake against this transport or done I/O through it. The test device
+  has no Linux driver. virtio-blk is the first device that does, so Phase 1
+  is where a mismatch with the real driver would show.
 - **Root filesystem.** `just initramfs` builds a static busybox image,
   `testdata/initramfs.cpio.gz`, with no root access and no network beyond the
-  busybox source. Its unpacked tree is left in `target/initramfs/rootfs`.
+  busybox source. Its unpacked tree is left in `target/initramfs/rootfs`. The
+  image has few applets: no `sync`, `dd`, `head` or `wc`.
 - **How a guest stops naos.** A reset does: `reboot -f` ends naos with exit 0.
   `poweroff` and `halt` do **not**. The guest has no power-off method, so the
   kernel halts the CPU and naos keeps running until `Ctrl-a x`.
 - **Test kernel.** Built from `tinyconfig` plus the `KERNEL_OPTIONS` list in
-  `scripts/build-test-kernel-x86_64.sh`. `CONFIG_BLOCK` is off, so the kernel
-  has no block layer at all today.
+  `scripts/build-test-kernel-x86_64.sh`, which now includes `VIRTIO_MMIO` and
+  `VIRTIO_MMIO_CMDLINE_DEVICES`. `CONFIG_BLOCK` is off, so the kernel has no
+  block layer at all today.
 - **Test artifacts in CI.** The kernel and the initramfs are each built by a
   CI job and cached under a hash of their build script. The Test and Coverage
   jobs fail if either is missing.
 
-This IMPL adds the first real virtio device on top of the virtio-mmio substrate
-delivered by [[0003-virtio-mmio-device-model]] (the `MmioBus`, the transport
-register model, the `VirtioDevice` trait, `Interrupt`, and the `virtio-queue`
-glue). The block device plugs into that transport and never touches a transport
+The block device plugs into the transport and never touches a transport
 register, the rings, or the irqfd ioctl directly.
 
 ## Dependencies
 
-- **[[0003-virtio-mmio-device-model]]** — hard dependency. This device
-  implements that substrate's `VirtioDevice` trait (identity, feature bits,
-  config space, `activate`, `process_queue`) and is registered into the
-  `MmioBus`. It relies on the transport for feature negotiation, the status
-  handshake, the QueueNotify ioeventfd, `DescriptorChain` iteration, and the
-  `Interrupt` used-ring signal. Without the substrate there is no transport for
-  the device to attach to.
+- **[[0003-virtio-mmio-device-model]]**
+  — completed. This device implements its `VirtioDevice` trait (identity,
+  feature bits, config space, `activate`, `process_queue`, `reset`) and is
+  passed to `Vmm::new`. It relies on the transport for feature negotiation,
+  the status handshake and the QueueNotify ioeventfd, on `serve_requests` for
+  the rings, and on `Interrupt` for the used-buffer interrupt.
 - **[[0001-event-loop-and-concurrency-model]]** — completed. The data
   plane runs on the epoll event loop (`event-manager` `EventManager` /
   `Subscriber`): a guest kick wakes `process_queue` through the substrate's
   ioeventfd, and the `io_uring` engine's completion eventfd is a second event-loop
   subscriber, passed to `event_loop::spawn` like the stdin subscriber.
   Completions are injected through the substrate's irqfd.
-- **New crate: `io-uring`** (the tokio-rs `io-uring` crate, 0.7.x) — the async
+- **New crate: `io-uring`** (the tokio-rs `io-uring` crate; 0.7.17 is current
+  on 2026-12-20) — the async
   block engine's submission/completion queues and eventfd completion signal (see
   Open Questions for the exact version pin and integration).
-- **Reused from IMPL-0003:** `virtio-queue` (`Queue`, `DescriptorChain`) and
-  `virtio-bindings` (`virtio_blk` constants and `virtio_blk_config`). These are
-  added by the substrate; this device consumes them.
+- **Already in `Cargo.toml`:** `virtio-queue` 0.17.0 (`Queue`, `Reader`,
+  `Writer`) and `virtio-bindings` 0.2.7 (`virtio_blk` constants and
+  `virtio_blk_config`).
+- **A build tool:** `mkfs.ext4` from e2fsprogs, for the disk image. mise does
+  not install it.
 - **Guest kernel:** three options added to `KERNEL_OPTIONS` in
-  `scripts/build-test-kernel-x86_64.sh`, on top of the substrate's
-  `VIRTIO_MENU`, `VIRTIO_MMIO` and `VIRTIO_MMIO_CMDLINE_DEVICES`:
+  `scripts/build-test-kernel-x86_64.sh`, on top of `VIRTIO_MENU`,
+  `VIRTIO_MMIO` and `VIRTIO_MMIO_CMDLINE_DEVICES`, which are already there:
   - `BLOCK` — the block layer. It is off in `tinyconfig`, and both options
     below depend on it.
   - `VIRTIO_BLK` — the block front-end that exposes `/dev/vda`.
@@ -181,30 +201,43 @@ rollout step.
 
 #### Tasks
 
+- [ ] Add `BLOCK` and `VIRTIO_BLK` to `KERNEL_OPTIONS` in
+      `scripts/build-test-kernel-x86_64.sh` and explain them in
+      `DEVELOPMENT.md`. Moved here from Phase 4: without them no guest has a
+      driver, and this phase's first success criterion cannot be checked.
 - [ ] Add a `virtio::block` module (`src/virtio/block.rs`) defining `Block`,
       owning the backing `std::fs::File` and the computed capacity.
 - [ ] Implement `device_type` returning `VIRTIO_ID_BLOCK` (2), and
-      `device_features`/`ack_features` advertising `VIRTIO_F_VERSION_1` plus
-      `VIRTIO_BLK_F_FLUSH` (from `virtio-bindings`).
-- [ ] Implement `read_config`/`write_config` over `virtio_blk_config`: serve
+      `device_features` returning `VIRTIO_BLK_F_FLUSH` (from
+      `virtio-bindings`). The transport adds `VIRTIO_F_VERSION_1`.
+- [ ] Implement `read_config` over `virtio_blk_config`: serve
       `capacity = file_len / 512` little-endian at the capacity offset, truncate
       a trailing partial sector, and read every other field back as zero.
-- [ ] Implement `queue_max_sizes` returning a single queue, and stub `activate`
-      and `process_queue` (store the queue/memory/interrupt; complete nothing).
+      `write_config` ignores writes: nothing in the space is writable.
+- [ ] Implement `queue_max_sizes` returning a single queue, `activate` and
+      `reset` (keep, then drop, the queue, memory and interrupt), and a
+      `process_queue` that returns every request with `VIRTIO_BLK_S_IOERR`.
+      It must return them: the driver reads the partition table while it
+      probes, and a request that never comes back hangs the boot.
 - [ ] Add `--drive <PATH>` with a `--rootfs` alias to `Args` in `main.rs`
       (optional; `clap` `visible_alias`), shaped so it can later grow into a
-      repeatable spec string; thread the path into `Vmm::new`.
-- [ ] In `vmm.rs`, when a drive is present, open the image with
-      `OpenOptions::new().read(true).write(true)` (`O_RDWR`), construct `Block`,
-      and register it with the substrate transport.
+      repeatable spec string.
+- [ ] In `main.rs`, when a drive is given, open the image with
+      `OpenOptions::new().read(true).write(true)` (`O_RDWR`), construct
+      `Block`, and push it onto the device vector. It is pushed first, so the
+      disk is always in slot 0.
 - [ ] Write unit tests for the config space (capacity from a temp file of known
       length, partial-sector truncation, zero for other fields) and for the CLI
       (`--drive` and `--rootfs` parse to the same field; both optional).
+- [ ] Add a KVM-gated e2e test: boot the busybox initramfs with `--drive` and
+      assert from the guest's sysfs that `virtio_blk` bound the device (status
+      `DRIVER_OK`) and that `/sys/block/vda/size` is the image's size in
+      sectors. This is the first Linux driver to finish the handshake.
 
 #### Success Criteria
 
 - With `--drive`, a guest kernel built `CONFIG_VIRTIO_BLK=y` binds `virtio_blk`
-  and shows a `/dev/vda` of the right size in `dmesg` without crashing.
+  and shows a `/dev/vda` of the right size without crashing or hanging.
 - Without `--drive`, the boot path is byte-for-byte the prior behavior.
 - Config-space and CLI unit tests pass with no KVM.
 
@@ -217,22 +250,33 @@ reference implementation the async engine is validated against.
 
 #### Tasks
 
-- [ ] Add a `virtio::block::request` submodule that parses one `DescriptorChain`
-      into a typed request: 16-byte header (`type`, reserved, `sector`), the
-      device-readable or device-writable data segments, and the trailing
-      device-writable status byte; reject malformed chains.
+- [ ] Add a `virtio::block::request` submodule that parses one request, as
+      `serve_requests` presents it, into a typed request: the 16-byte header
+      (`type`, reserved, `sector`) from the front of the `Reader`, the data
+      from the rest of the `Reader` or from the `Writer`, and the status byte
+      from the last byte of the `Writer` (`Writer::split_at`). A request with
+      a short header or no room for the status byte is malformed.
 - [ ] Define a `BlockEngine` interface (submit an IN/OUT/FLUSH against the file,
       report completion) so the engine is swappable in phase 3.
 - [ ] Implement `SyncEngine`: IN via `read_exact_at(buf, sector * 512)`, OUT via
       `write_all_at(buf, sector * 512)` (`FileExt` positioned I/O), FLUSH via
       `File::sync_all`; range-check every LBA against capacity first.
-- [ ] Implement `process_queue`: iterate `queue.iter()`, service each chain,
-      write the status byte (`VIRTIO_BLK_S_OK` / `S_IOERR` / `S_UNSUPP`),
-      `add_used(head, bytes_written)`, then `interrupt.signal()` once per batch.
+- [ ] Implement `process_queue` with `serve_requests`: service each request,
+      write the status byte (`VIRTIO_BLK_S_OK` / `S_IOERR` / `S_UNSUPP`), then
+      `interrupt.signal_used_buffer()` once per batch. `serve_requests`
+      publishes the used-ring entry with the bytes written.
+- [ ] Bound one pass. `serve_requests` serves until the queue is empty, with
+      the device's lock held on the event-loop thread, so a guest that
+      refills the queue as fast as it is served delays `Ctrl-a x` (a known
+      limit from IMPL-0003). Serve at most one queue's worth of requests per
+      call and, if more are waiting, have the pass run again from the event
+      loop. That needs a way for a device to ask for it, which the trait
+      does not have yet.
 - [ ] Ensure a bad request is failed back to the guest, never allowed to abort
       the VM: out-of-range LBA or host I/O error yields `S_IOERR`, an unknown
       `type` yields `S_UNSUPP`.
-- [ ] Write request-parsing unit tests over a hand-built `GuestMemoryMmap` and a
+- [ ] Write request-parsing unit tests over a hand-built `GuestMemoryMmap`
+      (`virtio_queue::mock::MockSplitQueue`, as `test_device.rs` uses it) and a
       temp image: assert IN/OUT/FLUSH land bytes at `sector * 512`, report the
       right used-ring length, set the right status byte, and reject malformed
       chains, unknown types, and out-of-range LBAs; assert FLUSH calls `sync_all`.
@@ -249,6 +293,23 @@ Add an `io_uring`-backed engine behind the same `BlockEngine` interface, driven
 by the event loop so a slow op never stalls the I/O thread. This is the design's
 planned enhancement for high-latency, network-backed storage.
 
+What IMPL-0003 built does not cover this phase, and three things have to be
+added before the engine itself (see Open Question 6 for when):
+
+- **A request that outlives the call.** `serve_requests` returns a request
+  to the driver as soon as the closure returns. An asynchronous request has
+  to be taken off the queue now and returned later, from a different call.
+  `queue.rs` needs a second shape for that.
+- **Guest buffers held across calls.** `Reader` and `Writer` borrow guest
+  memory for the length of the closure. A submission that the kernel
+  completes later needs the buffers' host addresses kept as raw pointers
+  until then, which is `unsafe` and needs its own argument for why the
+  memory is still mapped and the guest cannot make the host misbehave.
+- **A second eventfd per device.** The transport owns the device, and the
+  event loop reaches it only through `QueueNotifier`, which knows about
+  kicks. The completion eventfd needs a way in: a trait method that exposes
+  a device's own eventfds and one that handles them.
+
 #### Tasks
 
 - [ ] Add the `io-uring` dependency and implement `UringEngine`: build an
@@ -261,7 +322,7 @@ planned enhancement for high-latency, network-backed storage.
       detail in Open Questions).
 - [ ] On the completion wake, drain the completion queue, map each CQE's
       `user_data` back to its pending chain, write the status byte, `add_used`,
-      and `interrupt.signal()`.
+      and `interrupt.signal_used_buffer()`.
 - [ ] Add a per-disk cache mode: buffered by default, `O_DIRECT`
       (`OpenOptions` `custom_flags(O_DIRECT)`) as an opt-in for block devices and
       network-backed storage; keep honoring guest FLUSH and do NOT add a periodic
@@ -288,9 +349,11 @@ image, inject `root=/dev/vda rw`, and reach a shell on the disk rootfs.
 
 #### Tasks
 
-- [ ] In `vmm.rs`, when a drive is present, append `root=/dev/vda rw` to the
-      cmdline alongside the substrate's `virtio_mmio.device=<size>@<addr>:<irq>`
-      clause; preserve an explicit `--cmdline` (append, do not override).
+- [ ] When a drive is present, add `root=/dev/vda rw` to the cmdline. Put it
+      in front of the user's text, as `slot::cmdline` does with
+      `virtio_mmio.device=`: after a `--` the kernel would hand it to init.
+      In front also means that a `root=` the user gives comes later and
+      wins.
 - [ ] Add an image-build script, a `justfile` recipe for it, and a section in
       `DEVELOPMENT.md`: make an ext4 image from the busybox tree that
       `scripts/build-initramfs.sh` leaves in `target/initramfs/rootfs`, with
@@ -299,9 +362,12 @@ image, inject `root=/dev/vda rw`, and reach a shell on the disk rootfs.
       which is where an initramfs is looked up. For a disk root the kernel
       tries `/sbin/init`, `/etc/init`, `/bin/init` and `/bin/sh`. Either add
       `/sbin/init` to the image or inject `init=/init` with `root=/dev/vda`.
-- [ ] Add `BLOCK`, `VIRTIO_BLK` and `EXT4_FS` to `KERNEL_OPTIONS` in
-      `scripts/build-test-kernel-x86_64.sh` and explain them in
-      `DEVELOPMENT.md` next to the other options. CI rebuilds the kernel once.
+- [ ] Add `EXT4_FS` to `KERNEL_OPTIONS` in
+      `scripts/build-test-kernel-x86_64.sh` and explain it in `DEVELOPMENT.md`
+      next to the other options. `BLOCK` and `VIRTIO_BLK` arrive in Phase 1.
+- [ ] Add what the tests in Phase 5 need to `BUSYBOX_OPTIONS` in
+      `scripts/build-initramfs.sh`: at least `SYNC`. The image has no `sync`
+      or `dd` today.
 - [ ] Confirm the initramfs path ([[0002-interactive-serial-console]]) still
       works and that `--drive` and an initramfs may coexist. With both, the
       default cmdline carries `rdinit=/init`, so the initramfs wins unless its
@@ -325,7 +391,9 @@ boot, and prove that a guest flush makes writes survive a relaunch.
       and 2), including malformed-chain, unknown-type, and out-of-range cases.
 - [ ] Add a data-integrity end-to-end test (`tests/block_e2e.rs`, KVM-gated,
       skips cleanly without `/dev/kvm`): boot with a raw image, write and read
-      back a known pattern from the guest, and assert it round-trips.
+      back a known pattern from the guest, and assert it round-trips. Each
+      test boots a private copy of the image, so that tests do not see each
+      other's writes and the cached image stays as built.
 - [ ] Add a durability end-to-end test: boot, `echo hi > /root/persist`, `sync`,
       `reboot -f`; relaunch against the same image; assert the file persists —
       the design's success criterion. The design says `poweroff`, which does
@@ -438,16 +506,39 @@ Added on 2026-12-20. Phase 4 was written before the busybox initramfs existed.
 
 **Decision:** a — build the ext4 image from the busybox tree with `mkfs.ext4 -d`: no root access, no mount, no second download. Decided on 2026-12-20.
 
+### 6. When to build the asynchronous engine
+
+Added on 2026-12-20. Phase 3 sits between the synchronous engine and the first
+boot from a disk, and it needs three additions to the device model that
+nothing else in this plan needs (listed under Phase 3).
+
+- **a** (recommended) — Do Phases 1, 2, 4 and 5 first, on the synchronous
+  engine, and Phase 3 last. The goal of this plan, a guest that boots from
+  `/dev/vda` and keeps its writes, is reached and tested before the device
+  model is changed again, and the asynchronous engine is then checked against
+  end-to-end tests that already pass.
+- **b** — Keep the order as written. The asynchronous engine is the default
+  from the first boot, at the cost of changing the trait and adding `unsafe`
+  before any Linux driver has run against the transport.
+- **c** — Take Phase 3 out of this plan and give it its own, once something
+  shows the synchronous engine is too slow. Reverses design decision and
+  Open Question 2's "default async".
+- **other** — *(write-in)*
+
+**Decision:** *(open)*
+
 ## File Changes
 
 | File | Action | Description |
 |------|--------|-------------|
 | `crates/naos-linux/src/virtio/block.rs` | Create | The `Block` device: `VirtioDevice` impl, `virtio_blk_config` config space, capacity, `activate`/`process_queue`. |
-| `crates/naos-linux/src/virtio/block/request.rs` | Create | Parse one `DescriptorChain` into a typed `virtio_blk_req` (header, data segments, status byte); reject malformed chains. |
+| `crates/naos-linux/src/virtio/block/request.rs` | Create | Parse one request (a `Reader` and a `Writer`) into a typed `virtio_blk_req` (header, data, status byte); reject malformed ones. |
 | `crates/naos-linux/src/virtio/block/engine.rs` | Create | The `BlockEngine` interface plus `SyncEngine` (`pread`/`pwrite`/`fsync`) and `UringEngine` (`io_uring` submit + eventfd completion). |
-| `crates/naos-linux/src/main.rs` | Modify | Add `--drive <PATH>` with a `--rootfs` alias to `Args`; thread the path into `Vmm::new`. |
-| `crates/naos-linux/src/vmm.rs` | Modify | Open the image `O_RDWR`, construct and register `Block` with the transport, append `root=/dev/vda rw` when a drive is present. |
-| `crates/naos-linux/Cargo.toml` | Modify | Add `io-uring`; consume `virtio-queue` / `virtio-bindings` introduced by IMPL-0003. |
+| `crates/naos-linux/src/main.rs` | Modify | Add `--drive <PATH>` with a `--rootfs` alias to `Args`; open the image, construct `Block`, and pass it to `Vmm::new` with the other devices. |
+| `crates/naos-linux/src/vmm.rs` | Modify | Add `root=/dev/vda rw` to the cmdline when a drive is present. Registering the device needs no change. |
+| `crates/naos-linux/src/virtio/queue.rs`, `device.rs`, `notify.rs` | Modify | Bound a pass over a queue (Phase 2); requests completed later and a device's own eventfds (Phase 3). |
+| `scripts/build-initramfs.sh` | Modify | Add the applets the e2e tests need, `sync` at least. |
+| `crates/naos-linux/Cargo.toml` | Modify | Add `io-uring`. |
 | `crates/naos-linux/tests/block_e2e.rs` | Create | KVM-gated data-integrity and durability end-to-end tests; skip without `/dev/kvm` or the image artifact. |
 | `scripts/build-rootfs-image.sh` | Create | Make an ext4 image from the busybox tree with `mkfs.ext4 -d`. |
 | `justfile` | Modify | A recipe that runs the image-build script. |
@@ -473,6 +564,8 @@ Added on 2026-12-20. Phase 4 was written before the busybox initramfs existed.
 - [ ] Durability e2e (**KVM-gated**): write, `sync`, `reboot -f`, relaunch against
       the same image, assert the file persists; confirm the bytes are present in
       the host image file after FLUSH.
+- [ ] Handshake e2e (**KVM-gated**): the guest's `virtio_blk` binds the device
+      and reports the image's size.
 - [ ] Regression: with no `--drive`, the existing `boot_e2e` behavior is unchanged
       (**KVM-gated**).
 
@@ -489,9 +582,10 @@ Added on 2026-12-20. Phase 4 was written before the busybox initramfs existed.
   [[0005-root-filesystem-initramfs-then-virtio-blk]]
 - Virtio 1.2 spec: §5.2 (block device), §5.2.2 (device ID 2), §5.2.4 (config and
   `capacity`), §5.2.5 (feature bits), §5.2.6 (`virtio_blk_req` format)
-- Crate docs: `io-uring` (async engine), `virtio-queue` (`DescriptorChain`),
+- Crate docs: `io-uring` (async engine), `virtio-queue` (`Reader`, `Writer`),
   `virtio-bindings` (`virtio_blk` constants), `vm-memory` (guest buffer access)
-- Current code: `crates/naos-linux/src/main.rs` (CLI), `vmm.rs` (init order and
-  cmdline assembly), `boot.rs` (`write_cmdline` / `write_boot_params`),
+- Current code: `crates/naos-linux/src/main.rs` (CLI and the device vector),
+  `vmm.rs` (init order), `virtio/` (the device model; `test_device.rs` is the
+  smallest example of a device), `virtio/slot.rs` (cmdline assembly), `boot.rs` (`write_cmdline` / `write_boot_params`),
   `tests/boot_e2e.rs` (e2e harness pattern)
 - Guest kernel config: `CONFIG_VIRTIO_BLK`, `CONFIG_EXT4_FS`
