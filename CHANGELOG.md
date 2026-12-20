@@ -17,6 +17,9 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Add the MMIO bus and the virtio-mmio register file
 - Add the virtio-mmio queue registers
 - Serve requests from a virtqueue
+- Activate a virtio device and give it an interrupt
+- Carry virtio kicks and interrupts through KVM
+- Give virtio devices a slot and tell the guest about it
 
 ### Bug Fixes
 
@@ -60,6 +63,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Add unit + integration test suite for naos-linux
 - Fail a hung guest before nextest kills the test
 - Fail the vCPU tests with a breakpoint, not an MMIO read
+- Build the test kernel with the virtio-mmio driver
 
 ### Miscellaneous Tasks
 

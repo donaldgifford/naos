@@ -19,11 +19,6 @@
 // line (an irqfd) makes KVM raise that interrupt in the guest whenever the
 // device writes the eventfd, with no trip through the vCPU thread either.
 
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "no device is created until IMPL-0003 Phase 4")
-)]
-
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
@@ -105,7 +100,7 @@ impl MutEventSubscriber for QueueNotifier {
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use std::sync::atomic::AtomicBool;
     use std::sync::{Arc, Mutex};
     use std::thread;
@@ -271,7 +266,7 @@ mod tests {
 
     /// The interrupt lines the guest's first interrupt controller has seen
     /// raised and has not yet delivered, one bit per line.
-    fn pending_interrupts(vm: &VmFd) -> u8 {
+    pub fn pending_interrupts(vm: &VmFd) -> u8 {
         let mut chip = kvm_irqchip {
             chip_id: KVM_IRQCHIP_PIC_MASTER,
             ..Default::default()

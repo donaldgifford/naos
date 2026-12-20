@@ -146,10 +146,6 @@ impl MmioTransport {
     ///
     /// Fails if the device asks for a queue size that is not a power of two,
     /// or if the interrupt eventfd cannot be created.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "no device is created until IMPL-0003 Phase 4")
-    )]
     pub fn new(device: Box<dyn VirtioDevice>, mem: Arc<GuestMemoryMmap>) -> Result<Self> {
         let queues = device
             .queue_max_sizes()
@@ -171,19 +167,11 @@ impl MmioTransport {
     }
 
     /// The device's interrupt line, to bind to a guest interrupt.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "no device is created until IMPL-0003 Phase 4")
-    )]
     pub fn interrupt(&self) -> &Interrupt {
         &self.interrupt
     }
 
     /// How many queues the device has.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "no device is created until IMPL-0003 Phase 4")
-    )]
     pub fn queue_count(&self) -> usize {
         self.queues.len()
     }
@@ -192,10 +180,6 @@ impl MmioTransport {
     ///
     /// Does nothing unless the device is running. A kick can arrive late,
     /// after a reset, because it travels through an eventfd.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "no device is created until IMPL-0003 Phase 4")
-    )]
     pub fn process_queue(&mut self, index: usize) {
         if self.status != RUNNING || index >= self.queues.len() {
             return;

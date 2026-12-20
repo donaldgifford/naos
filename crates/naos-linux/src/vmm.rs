@@ -20,6 +20,10 @@ use crate::mmio::MmioBus;
 use crate::serial::SerialDevice;
 use crate::stdin::StdinSubscriber;
 use crate::term::RawTermGuard;
+use crate::virtio::device::VirtioDevice;
+use crate::virtio::notify::QueueNotifier;
+use crate::virtio::slot::{self, SLOT_SIZE, Slot};
+use crate::virtio::transport::MmioTransport;
 use crate::{boot, event_loop, kernel, memory, serial, vcpu};
 
 /// Index of the first and only vCPU.
@@ -39,9 +43,11 @@ pub struct Vmm {
     // The serial device. The vCPU thread handles the guest's port accesses
     // and the event-loop thread adds input from stdin.
     serial: Arc<Mutex<SerialDevice>>,
-    // Routes the guest's MMIO accesses to devices. Empty until a virtio
-    // device exists. Moves to the vCPU thread.
+    // Routes the guest's MMIO accesses to the virtio devices. Moves to the
+    // vCPU thread.
     mmio_bus: MmioBus,
+    // Serve the virtio devices' queues. Move to the event-loop thread.
+    queue_notifiers: Vec<Subscriber>,
 
     // The VM fd. Must outlive the vCPU.
     _vm: VmFd,
@@ -57,6 +63,10 @@ pub struct Vmm {
 impl Vmm {
     /// Create and fully initialize the VMM.
     ///
+    /// `devices` are the guest's virtio devices. Each gets the next free slot
+    /// (see `virtio/slot.rs`), and a kernel parameter that announces it is
+    /// added in front of `cmdline`.
+    ///
     /// After this returns, the vCPU is configured and ready to run.
     /// Call `self.run()` to start executing guest code.
     pub fn new(
@@ -64,8 +74,12 @@ impl Vmm {
         initramfs_path: Option<&Path>,
         mem_mib: u64,
         cmdline: &str,
+        devices: Vec<Box<dyn VirtioDevice>>,
     ) -> Result<Self> {
         let mem_bytes = mem_mib * 1024 * 1024;
+        // Checked first, so that too many devices fails before anything is
+        // set up. With no devices this is `cmdline` unchanged.
+        let cmdline = &slot::cmdline(devices.len(), cmdline)?;
 
         // --- Step 1: Open /dev/kvm ---
         // Kvm::new() opens /dev/kvm and checks the API version.
@@ -82,7 +96,8 @@ impl Vmm {
         // Required on Intel (VT-x) before creating vCPUs. The Task State
         // Segment is a legacy x86 structure that KVM needs a guest physical
         // address for. 0xFFFB_D000 is a conventional address in the high
-        // area that won't conflict with guest RAM (our RAM ends at 256 MiB).
+        // area that won't conflict with guest RAM (`memory::build` keeps RAM
+        // below 0xd000_0000).
         // On AMD (SVM), this ioctl is a no-op but doesn't error.
         //
         // KVM API docs: KVM_SET_TSS_ADDR, section 4.4.
@@ -90,10 +105,8 @@ impl Vmm {
             .context("Failed to set TSS address")?;
 
         // --- Step 4: Create in-kernel IRQ chip ---
-        // Sets up the emulated PIC (8259) and IOAPIC inside KVM.
-        // Not strictly needed for the MVP (no devices raise interrupts),
-        // but creating it now costs nothing and some kernel configurations
-        // probe for it during early boot.
+        // Sets up the emulated PIC (8259) and IOAPIC inside KVM. The serial
+        // port and the virtio devices raise their interrupts through it.
         //
         // Must be done before creating vCPUs.
         vm.create_irq_chip()
@@ -136,6 +149,11 @@ impl Vmm {
         let serial_dev = serial::create().context("Failed to create serial device")?;
         serial::register_irq(&vm, &serial_dev)?;
 
+        // --- Step 8b: Create the virtio devices ---
+        // After the IRQ chip, which their interrupts need, and after guest
+        // memory, which they read requests from.
+        let (mmio_bus, queue_notifiers) = attach_devices(&vm, &guest_mem, devices)?;
+
         // --- Step 9: Create and configure the vCPU ---
         // create_vcpu takes the vCPU index, which is also the APIC ID that KVM
         // gives the vCPU's local APIC.
@@ -162,7 +180,8 @@ impl Vmm {
         Ok(Self {
             vcpu,
             serial: Arc::new(Mutex::new(serial_dev)),
-            mmio_bus: MmioBus::default(),
+            mmio_bus,
+            queue_notifiers,
             _vm: vm,
             guest_mem,
             _kvm: kvm,
@@ -172,7 +191,8 @@ impl Vmm {
     /// Run the VM until the guest halts or an error occurs.
     ///
     /// The guest runs on the vCPU thread. The event-loop thread forwards stdin
-    /// to the guest's serial port, and stops the VM on Ctrl-a x. The calling
+    /// to the guest's serial port, stops the VM on Ctrl-a x, and serves the
+    /// virtio devices' queues. The calling
     /// thread supervises: it starts both, waits for both, and returns the
     /// guest's result. Takes `self` because the vCPU moves away for good: a VM
     /// runs once.
@@ -194,6 +214,9 @@ impl Vmm {
             .context("Failed to set up serial input")?,
         ));
 
+        let mut subscribers = self.queue_notifiers;
+        subscribers.push(stdin);
+
         // Raw mode before anything reads stdin, and restored when this
         // function returns, by which time both threads have been joined.
         let _raw_term = RawTermGuard::new(libc::STDIN_FILENO)
@@ -203,7 +226,7 @@ impl Vmm {
             exit_evt
                 .try_clone()
                 .context("Failed to clone the exit eventfd")?,
-            vec![stdin],
+            subscribers,
         )?;
 
         // Nothing below may return before both threads are joined, or the VM
@@ -224,6 +247,32 @@ impl Vmm {
 
         supervise(event_loop, vcpu, &stop_flag)
     }
+}
+
+/// Give each device a slot and connect it to the VM.
+///
+/// Returns the bus that routes the guest's register accesses to the devices,
+/// and one event-loop subscriber per device, which serves its queues. With no
+/// devices both are empty, and nothing is asked of KVM.
+///
+/// The VM must already have its in-kernel interrupt controller.
+fn attach_devices(
+    vm: &VmFd,
+    guest_mem: &Arc<GuestMemoryMmap>,
+    devices: Vec<Box<dyn VirtioDevice>>,
+) -> Result<(MmioBus, Vec<Subscriber>)> {
+    let mut bus = MmioBus::default();
+    let mut queue_notifiers: Vec<Subscriber> = Vec::with_capacity(devices.len());
+    for (index, device) in devices.into_iter().enumerate() {
+        let slot = Slot::new(index).context("Too many virtio devices")?;
+        let transport = MmioTransport::new(device, Arc::clone(guest_mem))?;
+        let transport = Arc::new(Mutex::new(transport));
+        let notifier = QueueNotifier::register(vm, Arc::clone(&transport), slot.base, slot.gsi)
+            .with_context(|| format!("Failed to connect virtio device {index} to KVM"))?;
+        bus.insert(slot.base, SLOT_SIZE, transport)?;
+        queue_notifiers.push(Arc::new(Mutex::new(notifier)));
+    }
+    Ok((bus, queue_notifiers))
 }
 
 /// Wait for both threads, making sure that neither outlives the other.
@@ -272,9 +321,101 @@ pub fn join_thread(handle: JoinHandle<Result<()>>, name: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use std::thread;
+    use std::time::{Duration, Instant};
 
-    use super::join_thread;
+    use kvm_ioctls::{Kvm, VmFd};
+
+    use super::{attach_devices, join_thread};
+    use crate::virtio::device::VirtioDevice;
+    use crate::virtio::notify::tests::pending_interrupts;
+    use crate::virtio::slot::{self, Slot};
+    use crate::virtio::transport::tests::{MockDevice, memory};
+    use crate::virtio::transport::{self};
+
+    /// A VM, with or without an interrupt controller. Returns `None`, so
+    /// that the test can skip, when `/dev/kvm` is not accessible.
+    fn vm(irq_chip: bool) -> Option<VmFd> {
+        let Ok(kvm) = Kvm::new() else {
+            eprintln!("skipping attach test: /dev/kvm not accessible");
+            return None;
+        };
+        let vm = kvm.create_vm().unwrap();
+        if irq_chip {
+            vm.create_irq_chip().unwrap();
+        }
+        Some(vm)
+    }
+
+    fn mock(device_type: u32) -> Box<dyn VirtioDevice> {
+        Box::new(MockDevice::new(device_type, 0))
+    }
+
+    #[test]
+    fn no_devices_asks_nothing_of_kvm() {
+        // No interrupt controller: binding an interrupt would fail.
+        let Some(vm) = vm(false) else {
+            return;
+        };
+        let (bus, queue_notifiers) = attach_devices(&vm, &memory(), Vec::new()).unwrap();
+        assert!(bus.find(Slot::new(0).unwrap().base, 4).is_none());
+        assert_eq!(queue_notifiers.len(), 0);
+    }
+
+    #[test]
+    fn a_device_cannot_be_attached_without_an_interrupt_controller() {
+        let Some(vm) = vm(false) else {
+            return;
+        };
+        let Err(error) = attach_devices(&vm, &memory(), vec![mock(2)]) else {
+            panic!("attaching a device succeeded");
+        };
+        assert!(
+            format!("{error:#}").contains("virtio device 0"),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn each_device_gets_the_slot_its_kernel_parameter_names() {
+        let Some(vm) = vm(true) else {
+            return;
+        };
+        let devices = vec![mock(2), mock(1)];
+        let cmdline = slot::cmdline(devices.len(), "quiet").unwrap();
+        let (bus, queue_notifiers) = attach_devices(&vm, &memory(), devices).unwrap();
+        assert_eq!(queue_notifiers.len(), 2);
+
+        for (index, device_type) in [(0, 2_u8), (1, 1)] {
+            let slot = Slot::new(index).unwrap();
+            // The address the kernel is told is where the device answers.
+            let parameter = format!("virtio_mmio.device=0x1000@{:#x}:{}", slot.base, slot.gsi);
+            assert!(cmdline.contains(&parameter), "{cmdline}");
+            let mut device_id = [0xFF_u8; 4];
+            bus.read(slot.base + 0x008, &mut device_id);
+            assert_eq!(device_id, [device_type, 0, 0, 0]);
+
+            // And the interrupt it is told is the one the device raises.
+            let (transport, _) = bus.find(slot.base, 4).unwrap();
+            let interrupt = transport::lock(transport).interrupt().clone();
+            interrupt.signal_used_buffer().unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while pending_interrupts(&vm) & (1 << slot.gsi) == 0 {
+                assert!(
+                    Instant::now() < deadline,
+                    "interrupt {} not raised",
+                    slot.gsi
+                );
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+        // Nothing past the second slot.
+        assert!(bus.find(Slot::new(2).unwrap().base, 4).is_none());
+        // The transports are shared with the event loop's subscribers.
+        let (transport, _) = bus.find(Slot::new(0).unwrap().base, 4).unwrap();
+        assert_eq!(Arc::strong_count(transport), 2);
+    }
 
     #[test]
     fn a_thread_panic_becomes_an_error() {

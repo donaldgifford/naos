@@ -82,6 +82,7 @@ fn main() -> Result<()> {
         args.initramfs.as_deref(),
         args.mem,
         args.cmdline(),
+        Vec::new(),
     )?;
 
     vmm.run()

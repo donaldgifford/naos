@@ -144,10 +144,6 @@ impl Interrupt {
     }
 
     /// The eventfd to bind to the device's interrupt line.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "no device is created until IMPL-0003 Phase 4")
-    )]
     pub fn irqfd(&self) -> &EventFd {
         &self.irqfd
     }

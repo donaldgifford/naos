@@ -12,8 +12,10 @@
 //   device.rs      the trait a device implements to sit behind a transport
 //   queue.rs       taking requests off a virtqueue and handing them back
 //   notify.rs      the eventfds that carry kicks and interrupts through KVM
+//   slot.rs        where devices sit in the guest, and how it finds them
 
 pub mod device;
 pub mod notify;
 pub mod queue;
+pub mod slot;
 pub mod transport;

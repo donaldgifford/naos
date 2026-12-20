@@ -366,25 +366,50 @@ confirmed against the guest memory map.
 
 #### Tasks
 
-- [ ] Add a fixed device-slot array (base `0xd0000000`, `0x1000` stride, GSI from
+- [x] Add a fixed device-slot array (base `0xd0000000`, `0x1000` stride, GSI from
       5 per slot — pending the memory-map confirmation in Open Questions); a
-      device claims the next free slot at construction.
-- [ ] Generate the `virtio_mmio.device=<size>@<addr>:<irq>` token per configured
-      device and append it to the kernel cmdline in `vmm::Vmm::new`, preserving an
-      explicit user `--cmdline` (append, never override) before
-      `boot::write_cmdline`.
-- [ ] Add `VIRTIO_MENU`, `VIRTIO_MMIO` and `VIRTIO_MMIO_CMDLINE_DEVICES` to
+      device claims the next free slot at construction. `Slot` in
+      `src/virtio/slot.rs`. There are three slots: see the notes.
+- [x] Generate the `virtio_mmio.device=<size>@<addr>:<irq>` token per configured
+      device and add it to the kernel cmdline in `vmm::Vmm::new`, preserving an
+      explicit user `--cmdline` (add, never override) before
+      `boot::write_cmdline`. The tokens go in front of the user's text, not
+      after it: see the notes.
+- [x] Add `VIRTIO_MENU`, `VIRTIO_MMIO` and `VIRTIO_MMIO_CMDLINE_DEVICES` to
       `KERNEL_OPTIONS` in `scripts/build-test-kernel-x86_64.sh`, and to the list
       of options explained in `DEVELOPMENT.md`. CI rebuilds the kernel once.
-- [ ] Guard the memory map: assert or reject a `--mem` whose RAM top would reach
+- [x] Guard the memory map: assert or reject a `--mem` whose RAM top would reach
       the virtio window base (or the TSS at `0xFFFB_D000`) so guest RAM cannot
-      collide with the MMIO window.
-- [ ] In `vmm::Vmm::new`, after the IRQ-chip/PIT/memory steps, construct each
+      collide with the MMIO window. `memory::build` rejects more than 3328 MiB.
+- [x] In `vmm::Vmm::new`, after the IRQ-chip/PIT/memory steps, construct each
       transport, register its eventfds, insert it into the `MmioBus`, and subscribe
       it to the event loop; do none of this when no device is configured.
-- [ ] Write tests: the token renders exactly (`0x1000@0xd0000000:5` shape); the
-      cmdline appends rather than replaces; the RAM-versus-window guard rejects an
+      `Vmm::new` takes the devices as a `Vec<Box<dyn VirtioDevice>>`, and
+      `attach_devices` does the work.
+- [x] Write tests: the token renders exactly (`0x1000@0xd0000000:5` shape); the
+      cmdline adds rather than replaces; the RAM-versus-window guard rejects an
       over-large `--mem`.
+
+Notes from this phase:
+
+- **Three slots, on interrupts 5, 6 and 7.** A naos guest runs on the two 8259
+  PICs, not the IOAPIC: naos writes no MP table and no ACPI tables, so Linux
+  does not find the IOAPIC (`/proc/interrupts` in a guest shows `XT-PIC`).
+  That leaves 16 lines, and 5 to 7 are the ones on the first PIC with no
+  fixed use. The design's "GSIs from 5" assumed the IOAPIC's 24. A fourth
+  device needs an MP table first. This is a limit the owner should know about
+  before IMPL-0004 and IMPL-0005.
+- **The tokens go first, not last.** A command line may end with
+  `-- <arguments for init>`, and the kernel stops reading its own parameters
+  at the `--`. A token appended after it would go to init and the device would
+  never be found. The e2e tests pass a script that way. The user's text is
+  kept exactly, after the tokens.
+- With the new kernel and no device at the address, a guest given the token
+  by hand logs `virtio-mmio: Registering device virtio-mmio.0 at
+  0xd0000000-0xd0000fff, IRQ 5` and then `Wrong magic value 0x00000000!`,
+  which shows the token format is right and that the read reaches the bus.
+- `main` passes no devices until Phase 5 adds a way to ask for one, so a boot
+  is still unchanged. The four boot e2e tests pass on the rebuilt kernel.
 
 #### Success Criteria
 
@@ -509,10 +534,12 @@ implemented**. It is the owner's to confirm or reverse.
 | `crates/naos-linux/src/virtio/transport.rs` | Create | Modern virtio-mmio register file: identity, windowed features, queue config, status handshake, config-space delegation. |
 | `crates/naos-linux/src/virtio/device.rs` | Create | `VirtioDevice` trait and `Interrupt` handle (irqfd `EventFd` plus `Arc<AtomicU32>` `InterruptStatus`). |
 | `crates/naos-linux/src/virtio/queue.rs` | Create | Glue over `virtio-queue`: descriptor-chain walk honoring `NEXT`/`WRITE`, `add_used`. |
+| `crates/naos-linux/src/virtio/notify.rs` | Create | `QueueNotifier`: the QueueNotify ioeventfds, the irqfd, and the event-loop subscriber that serves a kicked queue. |
+| `crates/naos-linux/src/virtio/slot.rs` | Create | The fixed device slots and the `virtio_mmio.device=` kernel parameter. |
 | `crates/naos-linux/src/virtio/test_device.rs` | Create | Null/loopback `VirtioDevice` to drive the transport end to end. |
 | `crates/naos-linux/src/vcpu.rs` | Modify | Add `MmioRead`/`MmioWrite` arms routing to `MmioBus`; thread the bus handle in; retarget the two tests that rely on the MMIO error. |
 | `crates/naos-linux/src/vmm.rs` | Modify | Construct transports, register ioeventfd/irqfd, insert into the bus, subscribe to the event loop, append the discovery token. |
-| `crates/naos-linux/src/memory.rs` | Modify | Hand out `GuestMemoryAtomic<GuestMemoryMmap>` for cross-thread sharing; guard `--mem` against the MMIO window (pending Open Questions). |
+| `crates/naos-linux/src/memory.rs` | Modify | Guard `--mem` against the MMIO window. The `GuestMemoryAtomic` change was not made: see Open Question 4. |
 | `crates/naos-linux/src/main.rs` | Modify | Declare the `mmio` and `virtio` modules. |
 | `crates/naos-linux/tests/boot_e2e.rs` | Modify | Add a KVM-gated assertion that the guest probes the virtio-mmio device. |
 | `crates/naos-linux/Cargo.toml` | Modify | Add `virtio-queue` 0.17.0 and `virtio-bindings` 0.2.7 with rationale comments. |

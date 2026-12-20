@@ -45,10 +45,6 @@ impl MmioBus {
     ///
     /// Fails if the range is empty, runs past the end of the address space,
     /// or overlaps a range that is already taken.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "no device is created until IMPL-0003 Phase 4")
-    )]
     pub fn insert(&mut self, base: u64, len: u64, device: Device) -> Result<()> {
         ensure!(len > 0, "MMIO range at {base:#x} is empty");
         let end = base
@@ -70,7 +66,7 @@ impl MmioBus {
 
     /// The device that owns all `len` bytes at `addr`, and the offset of
     /// `addr` in its range.
-    fn find(&self, addr: u64, len: usize) -> Option<(&Device, u64)> {
+    pub fn find(&self, addr: u64, len: usize) -> Option<(&Device, u64)> {
         let (base, range) = self.ranges.range(..=addr).next_back()?;
         let offset = addr - base;
         // An access that starts inside a range and runs off its end belongs
