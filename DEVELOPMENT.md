@@ -140,6 +140,11 @@ an option without a reason:
   TSC frequency and use `kvm-clock`. Without them the kernel times the TSC
   against the emulated PIT, and that measurement fails when the host is busy
   (issue #17).
+- **VIRTIO_MENU / VIRTIO_MMIO / VIRTIO_MMIO_CMDLINE_DEVICES** — the driver for
+  virtio devices that sit at a fixed memory address, and the
+  `virtio_mmio.device=` kernel parameter that tells it where they are. naos has
+  no PCI bus, ACPI tables or device tree, so that parameter is the only way a
+  guest can find a device. `VIRTIO_MENU` only makes the other two selectable.
 
 ### Upgrading the kernel
 
