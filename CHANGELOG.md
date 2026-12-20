@@ -22,6 +22,8 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Give virtio devices a slot and tell the guest about it
 - Add a loopback virtio device for tests
 - Add a virtio disk that reports its size
+- Bound one pass over a virtqueue
+- Serve reads, writes and flushes on the virtio disk
 
 ### Bug Fixes
 

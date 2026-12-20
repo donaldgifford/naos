@@ -274,36 +274,68 @@ reference implementation the async engine is validated against.
 
 #### Tasks
 
-- [ ] Add a `virtio::block::request` submodule that parses one request, as
+- [x] Add a `virtio::block::request` submodule that parses one request, as
       `serve_requests` presents it, into a typed request: the 16-byte header
       (`type`, reserved, `sector`) from the front of the `Reader`, the data
       from the rest of the `Reader` or from the `Writer`, and the status byte
       from the last byte of the `Writer` (`Writer::split_at`). A request with
       a short header or no room for the status byte is malformed.
-- [ ] Define a `BlockEngine` interface (submit an IN/OUT/FLUSH against the file,
+- [x] Define a `BlockEngine` interface (submit an IN/OUT/FLUSH against the file,
       report completion) so the engine is swappable in phase 3.
-- [ ] Implement `SyncEngine`: IN via `read_exact_at(buf, sector * 512)`, OUT via
+- [x] Implement `SyncEngine`: IN via `read_exact_at(buf, sector * 512)`, OUT via
       `write_all_at(buf, sector * 512)` (`FileExt` positioned I/O), FLUSH via
       `File::sync_all`; range-check every LBA against capacity first.
-- [ ] Implement `process_queue` with `serve_requests`: service each request,
+- [x] Implement `process_queue` with `serve_requests`: service each request,
       write the status byte (`VIRTIO_BLK_S_OK` / `S_IOERR` / `S_UNSUPP`), then
       `interrupt.signal_used_buffer()` once per batch. `serve_requests`
       publishes the used-ring entry with the bytes written.
-- [ ] Bound one pass. `serve_requests` serves until the queue is empty, with
+- [x] Bound one pass. `serve_requests` serves until the queue is empty, with
       the device's lock held on the event-loop thread, so a guest that
       refills the queue as fast as it is served delays `Ctrl-a x` (a known
       limit from IMPL-0003). Serve at most one queue's worth of requests per
       call and, if more are waiting, have the pass run again from the event
       loop. That needs a way for a device to ask for it, which the trait
       does not have yet.
-- [ ] Ensure a bad request is failed back to the guest, never allowed to abort
+- [x] Ensure a bad request is failed back to the guest, never allowed to abort
       the VM: out-of-range LBA or host I/O error yields `S_IOERR`, an unknown
       `type` yields `S_UNSUPP`.
-- [ ] Write request-parsing unit tests over a hand-built `GuestMemoryMmap`
+- [x] Write request-parsing unit tests over a hand-built `GuestMemoryMmap`
       (`virtio_queue::mock::MockSplitQueue`, as `test_device.rs` uses it) and a
       temp image: assert IN/OUT/FLUSH land bytes at `sector * 512`, report the
       right used-ring length, set the right status byte, and reject malformed
       chains, unknown types, and out-of-range LBAs; assert FLUSH calls `sync_all`.
+
+Notes from this phase:
+
+- **A guest reads and writes the disk.** `a_guest_reads_and_writes_the_
+  virtio_disk` in `tests/boot_e2e.rs`: the host puts a line at the start of
+  the image, the guest reads it from `/dev/vda` and writes its own, and the
+  host finds that in the image file. The partition-table errors from Phase 1
+  are gone. This is a small version of Phase 5's data-integrity test, done
+  now because it is what the success criteria ask for.
+- **No `BlockEngine` trait yet.** `SyncEngine` in `block/engine.rs` is a
+  concrete type with `read`, `write` and `flush`. An interface with one
+  implementation is the abstraction `ARCHITECTURE.md` says to wait for; it
+  arrives with the second engine in Phase 3, shaped by what that one needs.
+- **Data is copied through a 64 KiB buffer**, a chunk at a time, not read
+  into a buffer the size of the request. A guest chooses that size, up to
+  4 GiB.
+- **The pass bound.** `serve_requests` serves at most one queue's worth of
+  requests and says whether it stopped at that limit. `process_queue` now
+  returns that as a `bool`, and `QueueNotifier` writes the queue's own
+  eventfd when it is `true`, so the event loop comes back to the queue after
+  serving whatever else is ready. This closes the known limit from
+  IMPL-0003.
+- **What a bad request gets.** A header cut short, a range off the disk, a
+  length that is not whole sectors, or a host I/O error: `S_IOERR`. A type
+  other than read, write or flush: `S_UNSUPP`. A request with no writable
+  byte for the status is returned with length zero and not acted on.
+- **A flush cannot be checked from a unit test.** The test asserts that it
+  is answered with OK. That the data reached the disk under the file is not
+  visible to the process that wrote it; Phase 5's durability test is the
+  check.
+- `MockSplitQueue` puts the used ring where it overlaps the last entries of
+  a full available ring. One test moves the used ring clear.
 
 #### Success Criteria
 
@@ -558,7 +590,7 @@ Phase 3 last. Decided on 2026-12-20.
 |------|--------|-------------|
 | `crates/naos-linux/src/virtio/block.rs` | Create | The `Block` device: `VirtioDevice` impl, `virtio_blk_config` config space, capacity, `activate`/`process_queue`. |
 | `crates/naos-linux/src/virtio/block/request.rs` | Create | Parse one request (a `Reader` and a `Writer`) into a typed `virtio_blk_req` (header, data, status byte); reject malformed ones. |
-| `crates/naos-linux/src/virtio/block/engine.rs` | Create | The `BlockEngine` interface plus `SyncEngine` (`pread`/`pwrite`/`fsync`) and `UringEngine` (`io_uring` submit + eventfd completion). |
+| `crates/naos-linux/src/virtio/block/engine.rs` | Create | `SyncEngine` (`pread`/`pwrite`/`fsync`). Phase 3 adds `UringEngine` (`io_uring` submit + eventfd completion) and the interface the two share. |
 | `crates/naos-linux/src/main.rs` | Modify | Add `--drive <PATH>` with a `--rootfs` alias to `Args`; open the image, construct `Block`, and pass it to `Vmm::new` with the other devices. |
 | `crates/naos-linux/src/vmm.rs` | Modify | Add `root=/dev/vda rw` to the cmdline when a drive is present. Registering the device needs no change. |
 | `crates/naos-linux/src/virtio/queue.rs`, `device.rs`, `notify.rs` | Modify | Bound a pass over a queue (Phase 2); requests completed later and a device's own eventfds (Phase 3). |
@@ -577,7 +609,7 @@ Phase 3 last. Decided on 2026-12-20.
       partial-sector truncation, zero for unadvertised fields (no KVM).
 - [x] CLI unit tests: `--drive` and `--rootfs` parse to the same optional field
       (no KVM).
-- [ ] Request-parsing unit tests: IN/OUT/FLUSH over hand-built descriptor chains
+- [x] Request-parsing unit tests: IN/OUT/FLUSH over hand-built descriptor chains
       and a temp image — correct byte offset, used-ring length, status byte, and
       rejection of malformed chains, unknown types, and out-of-range LBAs;
       FLUSH calls `sync_all` (no KVM).
