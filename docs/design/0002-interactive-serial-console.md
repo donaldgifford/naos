@@ -213,6 +213,9 @@ advertised to the kernel through `boot_params`.
   `panic=1` reboot-on-panic flag is dropped so a mistake does not reboot-loop the
   console, while `reboot=k` is kept so the `poweroff` reset lands on the clean
   exit path.
+  *Changed on 2026-12-21:* `panic=1` is back in this command line. In naos
+  a reset ends the VM, so there is no reboot loop to avoid, and without it a
+  panicked guest spins forever with naos waiting on it.
 - **No-initramfs path.** When `--initramfs` is absent, none of the ramdisk
   fields are set (they stay zero), the default cmdline is unchanged, and the
   kernel panics on "no working init" exactly as the MVP does — the existing

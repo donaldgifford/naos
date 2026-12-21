@@ -642,7 +642,7 @@ impl Console {
 }
 
 // A whole interactive session: type at the shell, interrupt a program with
-// Ctrl-C, and leave with Ctrl-a x from a guest that has halted.
+// Ctrl-C, and leave with Ctrl-a x from a guest that is still running.
 #[test]
 fn a_terminal_session_types_commands_and_quits_with_ctrl_a_x() {
     let kernel = kernel_path();
@@ -682,9 +682,8 @@ fn a_terminal_session_types_commands_and_quits_with_ctrl_a_x() {
     console.type_keys(&[0x03]);
     console.wait_for("# ");
 
-    // A halted guest never stops naos by itself. Ctrl-a x does.
-    console.type_keys(b"halt -f\r");
-    console.wait_for("System halted");
+    // The guest is idle at its prompt, and would stay so. Ctrl-a x stops
+    // naos all the same.
     assert!(console.naos.try_wait().unwrap().is_none());
     console.type_keys(&[0x01, b'x']);
 
@@ -693,6 +692,96 @@ fn a_terminal_session_types_commands_and_quits_with_ctrl_a_x() {
         console.fail(&format!("expected a clean exit, got {status:?}"));
     }
     assert_eq!(terminal_settings(&console.terminal), cooked);
+}
+
+// `halt` and `poweroff` end naos, though the guest has no way to power off:
+// the kernel halts the CPU with interrupts off, and naos notices.
+#[test]
+fn a_guest_that_halts_or_powers_off_stops_naos() {
+    let kernel = kernel_path();
+    let initramfs = busybox_initramfs_path();
+    if !kvm_accessible() || !kernel.exists() || !initramfs.exists() {
+        eprintln!(
+            "skipping boot_e2e: needs /dev/kvm access, a kernel at {}, and an initramfs at {}",
+            kernel.display(),
+            initramfs.display()
+        );
+        return;
+    }
+
+    for (command, message) in [
+        ("halt -f", "reboot: System halted"),
+        (
+            "poweroff -f",
+            "reboot: Power off not available: System halted instead",
+        ),
+    ] {
+        // `reboot=k` is left out, so that a reset cannot be what ends this.
+        let cmdline =
+            format!("console=ttyS0 pci=off rdinit=/bin/sh -- -c \"echo before; {command}\"");
+        let output = Command::new("timeout")
+            .arg(GUEST_TIMEOUT_SECS)
+            .arg(env!("CARGO_BIN_EXE_naos-linux"))
+            .args(["--kernel", kernel.to_str().unwrap()])
+            .args(["--initramfs", initramfs.to_str().unwrap()])
+            .args(["--cmdline", &cmdline])
+            .output()
+            .expect("failed to spawn naos-linux");
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains(message),
+            "{command}: the guest did not halt\n--- stdout ---\n{stdout}"
+        );
+        assert!(
+            !stdout.contains("machine restart"),
+            "{command}: the guest reset instead\n--- stdout ---\n{stdout}"
+        );
+        assert!(
+            output.status.success(),
+            "{command}: expected a clean exit, got {:?}\n--- stdout ---\n{stdout}",
+            output.status
+        );
+    }
+}
+
+// An initramfs whose init cannot run: the kernel panics. With the default
+// command line that ends the VM, and does not leave naos waiting on a guest
+// that will do nothing more.
+#[test]
+fn a_guest_that_panics_with_an_initramfs_stops_naos() {
+    let kernel = kernel_path();
+    if !kvm_accessible() || !kernel.exists() {
+        eprintln!(
+            "skipping boot_e2e: needs /dev/kvm access and a kernel at {}",
+            kernel.display()
+        );
+        return;
+    }
+
+    let initramfs =
+        std::env::temp_dir().join(format!("naos_e2e_bad_init_{}.cpio", std::process::id()));
+    std::fs::write(&initramfs, cpio_with_one_file("init", b"not a program\n")).unwrap();
+
+    let output = Command::new("timeout")
+        .arg(GUEST_TIMEOUT_SECS)
+        .arg(env!("CARGO_BIN_EXE_naos-linux"))
+        .args(["--kernel", kernel.to_str().unwrap()])
+        .args(["--initramfs", initramfs.to_str().unwrap()])
+        .output()
+        .expect("failed to spawn naos-linux");
+    let _ = std::fs::remove_file(&initramfs);
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("Kernel panic"),
+        "the guest did not panic\n--- stdout ---\n{stdout}"
+    );
+    assert!(
+        output.status.success(),
+        "expected naos to stop, got {:?}\n--- stdout ---\n{stdout}",
+        output.status
+    );
 }
 
 // The disk as the root file system, with no initramfs: the kernel mounts

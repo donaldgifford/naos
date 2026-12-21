@@ -200,7 +200,8 @@ a cpio archive in the "newc" format, plain or gzip-compressed.
 
 naos copies the image to the top of guest RAM and tells the kernel where it is.
 The kernel unpacks it and runs `/init`. The default command line changes to
-`console=ttyS0 reboot=k pci=off rdinit=/init`; pass `--cmdline` to replace it.
+`console=ttyS0 reboot=k panic=1 pci=off rdinit=/init`; pass `--cmdline` to
+replace it.
 
 ### The busybox guest image
 
@@ -257,10 +258,13 @@ How a guest stops naos:
 - `reboot -f` resets the machine, and naos exits 0. Leaving the shell that
   `/init` started does the same.
 - `Ctrl-a x` stops naos whatever the guest is doing.
-- `poweroff -f` and `halt -f` do **not** stop naos. The guest has no way to
-  power off, so the kernel halts the CPU and naos keeps waiting for `Ctrl-a x`.
-- So does a kernel panic, because the default command line with an initramfs has
-  no `panic=1`.
+- `poweroff -f` and `halt -f` stop naos too, and it exits 0. The guest has no
+  way to power off, so the kernel halts the CPU with interrupts disabled. naos
+  checks for that once a second, so it can take a second to notice.
+- A kernel panic stops naos, because the default command lines have `panic=1`:
+  the kernel resets a second after it panics, and the panic stays on your
+  terminal. naos still exits 0. With a `--cmdline` of your own that leaves
+  `panic=1` out, a panicked guest spins and naos waits for `Ctrl-a x`.
 
 To change what is in the image, edit `BUSYBOX_OPTIONS` or the `/init` text in
 `scripts/build-initramfs.sh`.

@@ -41,6 +41,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Give the test kernel the KVM clock
 - Report an unusable virtqueue instead of stalling
 - Check the virtio device count before building the command line
+- Stop naos when the guest halts for good or panics
 
 ### Refactor
 

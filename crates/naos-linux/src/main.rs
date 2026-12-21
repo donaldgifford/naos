@@ -32,10 +32,10 @@ use virtio::test_device::TestDevice;
 const CMDLINE: &str = "console=ttyS0 reboot=k panic=1 pci=off";
 
 /// Kernel command line with an initramfs. `rdinit=/init` names the program to
-/// run from it. `panic=1` is gone, so a failing init leaves its error on the
-/// console instead of resetting. `reboot=k` stays: it is how a guest's
-/// `reboot` or `poweroff` ends the VM.
-const CMDLINE_WITH_INITRAMFS: &str = "console=ttyS0 reboot=k pci=off rdinit=/init";
+/// run from it. `panic=1 reboot=k` is here too: a guest that panics, because
+/// its init failed for example, would otherwise spin forever with naos
+/// waiting on it. The reset ends the VM, and the panic stays on the terminal.
+const CMDLINE_WITH_INITRAMFS: &str = "console=ttyS0 reboot=k panic=1 pci=off rdinit=/init";
 
 /// naos-linux: minimum viable KVM-based hypervisor.
 ///
@@ -63,7 +63,7 @@ struct Args {
 
     /// Kernel command line. The default depends on --initramfs:
     /// "console=ttyS0 reboot=k panic=1 pci=off" without one, and
-    /// "console=ttyS0 reboot=k pci=off rdinit=/init" with one.
+    /// "console=ttyS0 reboot=k panic=1 pci=off rdinit=/init" with one.
     #[arg(long)]
     cmdline: Option<String>,
 
@@ -211,7 +211,7 @@ mod tests {
         assert_eq!(args.initramfs, Some(PathBuf::from("/i")));
         assert_eq!(
             args.cmdline(),
-            "console=ttyS0 reboot=k pci=off rdinit=/init"
+            "console=ttyS0 reboot=k panic=1 pci=off rdinit=/init"
         );
     }
 
@@ -286,7 +286,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             args.cmdline(),
-            "root=/dev/vda rw console=ttyS0 reboot=k pci=off rdinit=/init"
+            "root=/dev/vda rw console=ttyS0 reboot=k panic=1 pci=off rdinit=/init"
         );
     }
 
