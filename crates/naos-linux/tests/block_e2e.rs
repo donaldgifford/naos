@@ -99,16 +99,29 @@ fn skip(kernel: &Path, image: &Path) -> bool {
 // right bytes, and every write put them at the right place.
 #[test]
 fn a_guest_copy_across_the_disk_arrives_intact() {
-    copy_across_the_disk("uring");
+    copy_across_the_disk("uring", "buffered");
 }
 
 // The same through the synchronous engine.
 #[test]
 fn a_guest_copy_across_the_disk_arrives_intact_without_io_uring() {
-    copy_across_the_disk("sync");
+    copy_across_the_disk("sync", "buffered");
 }
 
-fn copy_across_the_disk(engine: &str) {
+// The same with the host's page cache out of the way, on each engine. These
+// do not skip where the build directory's file system has no direct I/O:
+// they fail, with naos's own message saying so.
+#[test]
+fn a_guest_copy_across_the_disk_arrives_intact_on_direct_io() {
+    copy_across_the_disk("uring", "direct");
+}
+
+#[test]
+fn a_guest_copy_across_the_disk_arrives_intact_on_direct_io_without_io_uring() {
+    copy_across_the_disk("sync", "direct");
+}
+
+fn copy_across_the_disk(engine: &str, cache: &str) {
     const HALF: usize = 4 * 1024 * 1024;
 
     let initramfs = busybox_initramfs_path();
@@ -116,7 +129,7 @@ fn copy_across_the_disk(engine: &str) {
         return;
     }
 
-    let image = scratch_image(&format!("copy-across-the-disk-{engine}.img"));
+    let image = scratch_image(&format!("copy-across-the-disk-{engine}-{cache}.img"));
     let pattern = noise(HALF);
     let mut contents = pattern.clone();
     contents.resize(2 * HALF, 0);
@@ -135,6 +148,8 @@ fn copy_across_the_disk(engine: &str) {
             image.to_str().unwrap(),
             "--drive-engine",
             engine,
+            "--drive-cache",
+            cache,
         ],
         "rdinit=/bin/sh",
         script,
@@ -157,16 +172,23 @@ fn copy_across_the_disk(engine: &str) {
 // the guest is gone, and a second boot from that image reads it.
 #[test]
 fn a_synced_file_survives_a_relaunch() {
-    survives_a_relaunch("uring");
+    survives_a_relaunch("uring", "buffered");
 }
 
 // The same through the synchronous engine.
 #[test]
 fn a_synced_file_survives_a_relaunch_without_io_uring() {
-    survives_a_relaunch("sync");
+    survives_a_relaunch("sync", "buffered");
 }
 
-fn survives_a_relaunch(engine: &str) {
+// The same on direct I/O: a file system's worth of real requests, and a
+// flush, which direct I/O still needs for the storage's own cache.
+#[test]
+fn a_synced_file_survives_a_relaunch_on_direct_io() {
+    survives_a_relaunch("uring", "direct");
+}
+
+fn survives_a_relaunch(engine: &str, cache: &str) {
     // Nothing else in the image holds this text.
     const MARKER: &str = "naos-durable-b10c";
 
@@ -175,11 +197,18 @@ fn survives_a_relaunch(engine: &str) {
         return;
     }
 
-    let image = scratch_image(&format!("survives-a-relaunch-{engine}.ext4"));
+    let image = scratch_image(&format!("survives-a-relaunch-{engine}-{cache}.ext4"));
     std::fs::copy(&rootfs, &image).expect("failed to copy the disk image");
     let before = std::fs::read(&image).unwrap();
     assert_eq!(find(&before, MARKER.as_bytes()), None);
-    let flags = ["--drive", image.to_str().unwrap(), "--drive-engine", engine];
+    let flags = [
+        "--drive",
+        image.to_str().unwrap(),
+        "--drive-engine",
+        engine,
+        "--drive-cache",
+        cache,
+    ];
 
     // The script may not hold a double quote: it sits inside a pair of them
     // on the kernel command line.

@@ -30,6 +30,7 @@ use io_uring::{IoUring, opcode, squeue, types};
 use vm_memory::{GuestMemory, GuestMemoryMmap};
 use vmm_sys_util::eventfd::EventFd;
 
+use super::direct::Alignment;
 use super::engine::{SECTOR_SIZE, byte_offset};
 use crate::virtio::queue::Buffer;
 
@@ -330,6 +331,13 @@ impl<T> Drop for UringEngine<T> {
 }
 
 impl Buffers {
+    /// Whether every piece can be used for direct I/O as it is.
+    pub fn fit(&self, alignment: Alignment) -> bool {
+        self.iovecs
+            .iter()
+            .all(|piece| alignment.fits(piece.iov_base as usize, piece.iov_len))
+    }
+
     /// How many separate pieces of memory there are.
     fn count(&self) -> u32 {
         // A request has at most as many buffers as its queue has entries,

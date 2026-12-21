@@ -23,7 +23,7 @@ mod vcpu;
 mod virtio;
 mod vmm;
 
-use virtio::block::{Block, EngineKind};
+use virtio::block::{Block, CacheMode, EngineKind};
 use virtio::device::VirtioDevice;
 use virtio::test_device::TestDevice;
 
@@ -80,6 +80,12 @@ struct Args {
     #[arg(long, value_enum, default_value = "uring", value_name = "ENGINE")]
     drive_engine: EngineKind,
 
+    /// Whether the host caches the disk's data. "buffered" goes through the
+    /// host's page cache. "direct" goes straight to the storage, which suits
+    /// an image on a block device or on network storage.
+    #[arg(long, value_enum, default_value = "buffered", value_name = "MODE")]
+    drive_cache: CacheMode,
+
     /// Give the guest the loopback virtio device that naos's own tests use.
     /// Hidden from --help: no guest has a driver for it.
     #[arg(long, hide = true)]
@@ -122,7 +128,11 @@ fn main() -> Result<()> {
             .write(true)
             .open(path)
             .with_context(|| format!("Failed to open the disk image {}", path.display()))?;
-        devices.push(Box::new(Block::new(image, args.drive_engine)?));
+        devices.push(Box::new(Block::new(
+            image,
+            args.drive_engine,
+            args.drive_cache,
+        )?));
     }
     if args.virtio_test_device {
         devices.push(Box::new(TestDevice::default()));
@@ -141,7 +151,7 @@ fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Args, EngineKind};
+    use super::{Args, CacheMode, EngineKind};
     use clap::Parser;
     use std::path::PathBuf;
 
@@ -217,6 +227,25 @@ mod tests {
         }
         assert!(
             Args::try_parse_from(["naos-linux", "--kernel", "/k", "--drive-engine", "aio"])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn the_drive_cache_is_buffered_unless_direct_is_asked_for() {
+        let args = Args::try_parse_from(["naos-linux", "--kernel", "/k"]).unwrap();
+        assert_eq!(args.drive_cache, CacheMode::Buffered);
+        for (name, mode) in [
+            ("buffered", CacheMode::Buffered),
+            ("direct", CacheMode::Direct),
+        ] {
+            let args =
+                Args::try_parse_from(["naos-linux", "--kernel", "/k", "--drive-cache", name])
+                    .unwrap();
+            assert_eq!(args.drive_cache, mode);
+        }
+        assert!(
+            Args::try_parse_from(["naos-linux", "--kernel", "/k", "--drive-cache", "none"])
                 .is_err()
         );
     }

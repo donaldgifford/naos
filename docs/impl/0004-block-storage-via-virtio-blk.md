@@ -1,7 +1,7 @@
 ---
 id: IMPL-0004
 title: "Block storage via virtio-blk"
-status: In Progress
+status: Completed
 author: Donald Gifford
 created: 2026-07-06
 ---
@@ -9,7 +9,7 @@ created: 2026-07-06
 
 # IMPL 0004: Block storage via virtio-blk
 
-**Status:** In Progress
+**Status:** Completed
 **Author:** Donald Gifford
 **Date:** 2026-07-06
 
@@ -379,7 +379,7 @@ added before the engine itself (see Open Question 6 for when):
 - [x] On the completion wake, drain the completion queue, map each CQE's
       `user_data` back to its pending chain, write the status byte, `add_used`,
       and `interrupt.signal_used_buffer()`.
-- [ ] (Not done yet; see the notes.) Add a per-disk cache mode: buffered by default, `O_DIRECT`
+- [x] Add a per-disk cache mode: buffered by default, `O_DIRECT`
       (`OpenOptions` `custom_flags(O_DIRECT)`) as an opt-in for block devices and
       network-backed storage; keep honoring guest FLUSH and do NOT add a periodic
       host `fsync`.
@@ -395,10 +395,24 @@ Notes from this phase:
 - **The engine works, and is the default.** `block/uring.rs`. A guest boots
   from the disk on it, and the data-integrity and durability tests in
   `tests/block_e2e.rs` run once on each engine.
-- **The direct cache mode is not done.** It is a separate piece of work
-  with its own risk, the bounce buffer of Open Question 3, and nothing in
-  this phase depends on it. The disk is opened buffered, as before. Guest
-  flushes are honored and no periodic `fsync` runs.
+- **The direct cache mode came second**, in its own change:
+  `--drive-cache direct`, in `block/direct.rs`. The default stays buffered.
+  Guest flushes are honored in both and no periodic `fsync` runs.
+  - The image is switched with `fcntl(F_SETFL, O_DIRECT)`, so the choice is
+    the device's and not the caller's who opened the file.
+  - What alignment the storage needs comes from `statx` (`STATX_DIOALIGN`).
+    Where the kernel or the file system does not say, naos assumes a page
+    for memory and tries a one-sector read. Storage that needs blocks
+    larger than 512 bytes is refused at startup: serving it would take the
+    `BLK_SIZE` feature, which this device does not offer.
+  - Open Question 3, as built: a request whose buffers are all aligned
+    goes to the kernel as it is. One with any unaligned buffer is copied
+    through the synchronous engine's 64 KiB aligned buffer and answered on
+    the spot. That is not asynchronous, but it is fixed memory: an aligned
+    buffer the size of the request would be an allocation the guest sizes.
+    Linux aligns its buffers, so this path is for other drivers.
+  - The request tests run on both engines in both cache modes, and three
+    guest tests run on direct I/O. Six deliberate breakages, each caught.
 - **Engine choice:** `--drive-engine uring` (the default) or `sync`. Where
   the host does not allow `io_uring`, naos stops with an error that names
   the flag. It does not fall back by itself: which engine ran would then
@@ -705,6 +719,7 @@ Phase 3 last. Decided on 2026-12-20.
 | `crates/naos-linux/src/virtio/block/request.rs` | Create | Parse one request (a `Reader` and a `Writer`) into a typed `virtio_blk_req` (header, data, status byte); reject malformed ones. |
 | `crates/naos-linux/src/virtio/block/engine.rs` | Create | `SyncEngine` (`pread`/`pwrite`/`fsync`). |
 | `crates/naos-linux/src/virtio/block/uring.rs` | Create | `UringEngine` (`io_uring` submit + eventfd completion). |
+| `crates/naos-linux/src/virtio/block/direct.rs` | Create | Direct I/O: the switch, the alignment query, the aligned bounce buffer. |
 | `crates/naos-linux/src/main.rs` | Modify | Add `--drive <PATH>` with a `--rootfs` alias to `Args`; open the image, construct `Block`, and pass it to `Vmm::new` with the other devices. |
 | `crates/naos-linux/src/vmm.rs` | Modify | Add `root=/dev/vda rw` to the cmdline when a drive is present. Registering the device needs no change. |
 | `crates/naos-linux/src/virtio/queue.rs`, `device.rs`, `notify.rs` | Modify | Bound a pass over a queue (Phase 2); requests completed later and a device's own eventfds (Phase 3). |
