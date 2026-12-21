@@ -28,6 +28,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Take a request off a virtqueue and return it later
 - Let a virtio device have an eventfd of its own
 - Serve the virtio disk through io_uring
+- Add a direct cache mode for the virtio disk
 
 ### Bug Fixes
 

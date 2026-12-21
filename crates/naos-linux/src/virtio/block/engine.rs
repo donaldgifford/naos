@@ -17,6 +17,8 @@ use std::fs::File;
 use std::io::{self, Read, Write};
 use std::os::unix::fs::FileExt;
 
+use super::direct::AlignedBuffer;
+
 /// The size of a sector. Fixed by the virtio specification, whatever the
 /// host file system's block size is.
 pub const SECTOR_SIZE: u64 = 512;
@@ -51,7 +53,8 @@ pub struct SyncEngine {
     image: File,
     /// The size of the disk in sectors.
     capacity: u64,
-    buffer: Box<[u8]>,
+    /// Aligned, so that it also serves an image switched to direct I/O.
+    buffer: AlignedBuffer,
 }
 
 impl SyncEngine {
@@ -63,7 +66,7 @@ impl SyncEngine {
         Ok(Self {
             image,
             capacity,
-            buffer: vec![0; CHUNK].into_boxed_slice(),
+            buffer: AlignedBuffer::new(CHUNK),
         })
     }
 
@@ -82,7 +85,7 @@ impl SyncEngine {
         let mut offset = byte_offset(self.capacity, sector, len as u64)?;
         let mut left = len;
         while left > 0 {
-            let chunk = &mut self.buffer[..left.min(CHUNK)];
+            let chunk = &mut self.buffer.bytes()[..left.min(CHUNK)];
             self.image.read_exact_at(chunk, offset)?;
             out.write_all(chunk)?;
             left -= chunk.len();
@@ -101,7 +104,7 @@ impl SyncEngine {
         let mut offset = byte_offset(self.capacity, sector, len as u64)?;
         let mut left = len;
         while left > 0 {
-            let chunk = &mut self.buffer[..left.min(CHUNK)];
+            let chunk = &mut self.buffer.bytes()[..left.min(CHUNK)];
             input.read_exact(chunk)?;
             self.image.write_all_at(chunk, offset)?;
             left -= chunk.len();

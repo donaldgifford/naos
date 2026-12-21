@@ -30,12 +30,13 @@
 //
 //   block/request.rs  reading what a request asks for
 
+pub mod direct;
 pub mod engine;
 pub mod request;
 pub mod uring;
 
 use std::fs::File;
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -45,6 +46,7 @@ use virtio_queue::{Queue, Reader, Writer};
 use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
 use vmm_sys_util::eventfd::EventFd;
 
+use self::direct::{Alignment, GuestBytes};
 use self::engine::SyncEngine;
 use self::request::{HEADER_LEN, Request};
 use self::uring::{Buffers, MAX_IN_FLIGHT, UringEngine};
@@ -79,10 +81,37 @@ pub enum EngineKind {
     Sync,
 }
 
+/// Whether the host keeps its own copy of the image's data in memory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum CacheMode {
+    /// It does: reads and writes go through the host's page cache.
+    Buffered,
+    /// It does not: they go straight to the storage (`O_DIRECT`).
+    Direct,
+}
+
 enum Engine {
     Sync(SyncEngine),
     // Boxed: it is several times the size of the other one.
-    Uring(Box<UringEngine<InFlight>>),
+    Uring(Box<Async>),
+}
+
+/// The asynchronous engine, and what it needs for an image on direct I/O.
+struct Async {
+    uring: UringEngine<InFlight>,
+    /// What direct I/O asks of a buffer, when the image is on it.
+    direct: Option<Alignment>,
+    /// Serves the requests whose buffers do not meet that, by copying
+    /// through a buffer that does. It waits for each, which is the price of
+    /// a guest that does not align its buffers; Linux aligns them.
+    bounce: SyncEngine,
+}
+
+impl Async {
+    /// Whether the kernel can do I/O on `buffers` as they are.
+    fn takes(&self, buffers: &Buffers) -> bool {
+        self.direct.is_none_or(|alignment| buffers.fit(alignment))
+    }
 }
 
 /// What is remembered about a request while the kernel works on it.
@@ -109,17 +138,35 @@ impl Block {
     ///
     /// # Errors
     ///
-    /// Fails if the file's size cannot be read, or if `engine` is `Uring`
-    /// and the host does not allow `io_uring`.
-    pub fn new(image: File, engine: EngineKind) -> Result<Self> {
+    /// Fails if the file's size cannot be read, if `engine` is `Uring` and
+    /// the host does not allow `io_uring`, or if `cache` is `Direct` and the
+    /// image's storage cannot do direct I/O on 512-byte sectors.
+    pub fn new(image: File, engine: EngineKind, cache: CacheMode) -> Result<Self> {
+        let direct = match cache {
+            CacheMode::Buffered => None,
+            CacheMode::Direct => Some(direct::enable(&image).context(
+                "Failed to switch the disk image to direct I/O. \
+                 Pass --drive-cache buffered to do without it.",
+            )?),
+        };
+        let sync =
+            |image| SyncEngine::new(image).context("Failed to read the size of the disk image");
         let engine = match engine {
-            EngineKind::Sync => Engine::Sync(
-                SyncEngine::new(image).context("Failed to read the size of the disk image")?,
-            ),
-            EngineKind::Uring => Engine::Uring(Box::new(UringEngine::new(image).context(
-                "Failed to set up io_uring for the disk. \
-                 Pass --drive-engine sync to do without it.",
-            )?)),
+            EngineKind::Sync => Engine::Sync(sync(image)?),
+            EngineKind::Uring => {
+                // A second handle on the same open file, direct or not.
+                let second = image
+                    .try_clone()
+                    .context("Failed to duplicate the disk image's file descriptor")?;
+                Engine::Uring(Box::new(Async {
+                    uring: UringEngine::new(image).context(
+                        "Failed to set up io_uring for the disk. \
+                         Pass --drive-engine sync to do without it.",
+                    )?,
+                    direct,
+                    bounce: sync(second)?,
+                }))
+            }
         };
         Ok(Self {
             engine,
@@ -131,7 +178,7 @@ impl Block {
     fn capacity(&self) -> u64 {
         match &self.engine {
             Engine::Sync(engine) => engine.capacity(),
-            Engine::Uring(engine) => engine.capacity(),
+            Engine::Uring(engine) => engine.uring.capacity(),
         }
     }
 }
@@ -152,8 +199,13 @@ fn serve(engine: &mut SyncEngine, input: &mut Reader, data: &mut Writer, data_ro
         Request::Write { sector, len } => engine.write(sector, len, input),
         Request::Flush => engine.flush(),
     };
-    // Out of range, or the host could not do it. Either way the driver is
-    // told and the guest carries on.
+    status_of(&done)
+}
+
+/// The status byte for a read, write or flush the host has tried.
+fn status_of(done: &io::Result<()>) -> u8 {
+    // An error is a range off the disk, or something the host could not
+    // do. Either way the driver is told and the guest carries on.
     if done.is_ok() {
         STATUS_OK
     } else {
@@ -236,11 +288,7 @@ fn split_header(
 /// Returns `None` if the kernel now has it. Returns the number of bytes
 /// written if it was answered here and now, which is every case but a read,
 /// write or flush that could be started.
-fn start(
-    engine: &mut UringEngine<InFlight>,
-    mem: &Arc<GuestMemoryMmap>,
-    request: &Taken,
-) -> Option<usize> {
+fn start(engine: &mut Async, mem: &Arc<GuestMemoryMmap>, request: &Taken) -> Option<usize> {
     let Some((data, status)) = split_status(&request.writable) else {
         // No room for a status byte. There is nothing to say.
         return Some(0);
@@ -263,15 +311,24 @@ fn start(
     let payload_len = payload.iter().map(|b| b.len as usize).sum();
     let started = match request::parse(header, payload_len, room - 1) {
         Request::Unsupported => return answer(STATUS_UNSUPP),
-        Request::Read { sector, .. } => match Buffers::new(mem, &data) {
-            Some(buffers) => engine.read(tag, sector, buffers),
+        Request::Read { sector, len } => match Buffers::new(mem, &data) {
+            Some(buffers) if engine.takes(&buffers) => engine.uring.read(tag, sector, buffers),
+            // Direct I/O, and buffers the kernel would refuse.
+            Some(_) => {
+                let mut out = GuestBytes::new(mem, &data);
+                return answer(status_of(&engine.bounce.read(sector, len, &mut out)));
+            }
             None => Err(tag),
         },
-        Request::Write { sector, .. } => match Buffers::new(mem, &payload) {
-            Some(buffers) => engine.write(tag, sector, buffers),
+        Request::Write { sector, len } => match Buffers::new(mem, &payload) {
+            Some(buffers) if engine.takes(&buffers) => engine.uring.write(tag, sector, buffers),
+            Some(_) => {
+                let mut input = GuestBytes::new(mem, &payload);
+                return answer(status_of(&engine.bounce.write(sector, len, &mut input)));
+            }
             None => Err(tag),
         },
-        Request::Flush => engine.flush(tag),
+        Request::Flush => engine.uring.flush(tag),
     };
     match started {
         Ok(()) => None,
@@ -280,8 +337,8 @@ fn start(
 }
 
 /// Hand as many waiting requests to the kernel as it has room for.
-fn start_pass(engine: &mut UringEngine<InFlight>, running: &mut Running) -> Result<bool> {
-    let room = MAX_IN_FLIGHT - engine.in_flight();
+fn start_pass(engine: &mut Async, running: &mut Running) -> Result<bool> {
+    let room = MAX_IN_FLIGHT - engine.uring.in_flight();
     let mut answered = false;
     let mem = &running.mem;
     let taken = take_requests(&mut running.queue, mem, room, |request| {
@@ -292,6 +349,7 @@ fn start_pass(engine: &mut UringEngine<InFlight>, running: &mut Running) -> Resu
     // Whatever was started goes to the kernel, even if the queue then
     // turned out to be unusable.
     engine
+        .uring
         .submit()
         .context("Failed to submit disk requests to io_uring")?;
     let taken = taken?;
@@ -303,7 +361,7 @@ fn start_pass(engine: &mut UringEngine<InFlight>, running: &mut Running) -> Resu
     }
     // Stopped at the limit with room left: there may be more to take.
     // With no room left, the next completion comes back here.
-    Ok(taken.more && engine.in_flight() < MAX_IN_FLIGHT)
+    Ok(taken.more && engine.uring.in_flight() < MAX_IN_FLIGHT)
 }
 
 /// Return the requests the kernel has finished to the driver.
@@ -381,7 +439,7 @@ impl VirtioDevice for Block {
     fn event(&self) -> Option<&EventFd> {
         match &self.engine {
             Engine::Sync(_) => None,
-            Engine::Uring(engine) => Some(engine.event()),
+            Engine::Uring(engine) => Some(engine.uring.event()),
         }
     }
 
@@ -390,7 +448,7 @@ impl VirtioDevice for Block {
         let (Engine::Uring(engine), Some(running)) = (&mut self.engine, &mut self.running) else {
             return Ok(false);
         };
-        finish(running, &engine.completed())?;
+        finish(running, &engine.uring.completed())?;
         // There is room again for requests that had to wait.
         start_pass(engine, running)
     }
@@ -402,7 +460,7 @@ impl VirtioDevice for Block {
             // waits for the disk, on the vCPU thread: a reset is rare, and
             // there is no later moment at which it would be safe.
             // The results have nowhere to go: the queue is gone.
-            engine.drain();
+            engine.uring.drain();
         }
         self.running = None;
     }
@@ -411,6 +469,7 @@ impl VirtioDevice for Block {
 #[cfg(test)]
 pub mod tests {
     use std::fs::{File, OpenOptions};
+    use std::os::fd::AsRawFd;
     use std::os::unix::fs::FileExt;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -421,8 +480,9 @@ pub mod tests {
     use virtio_queue::{Queue, QueueT};
     use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
 
+    use super::direct::tests::direct_image;
     use super::uring::tests::wait_for;
-    use super::{Block, EngineKind, uring};
+    use super::{Block, CacheMode, EngineKind, uring};
     use crate::virtio::device::{Interrupt, VirtioDevice};
 
     /// A file of `len` bytes that goes away when it is closed.
@@ -471,7 +531,7 @@ pub mod tests {
 
     #[test]
     fn it_is_a_block_device_with_one_queue_that_offers_flush() {
-        let block = Block::new(image(4096), EngineKind::Sync).unwrap();
+        let block = Block::new(image(4096), EngineKind::Sync, CacheMode::Buffered).unwrap();
         assert_eq!(block.device_type(), 2);
         assert_eq!(block.queue_max_sizes(), [256]);
         assert_eq!(block.device_features(), 1 << 9);
@@ -479,7 +539,12 @@ pub mod tests {
 
     #[test]
     fn the_capacity_is_the_file_size_in_sectors() {
-        let block = Block::new(image(8 * 1024 * 1024), EngineKind::Sync).unwrap();
+        let block = Block::new(
+            image(8 * 1024 * 1024),
+            EngineKind::Sync,
+            CacheMode::Buffered,
+        )
+        .unwrap();
         assert_eq!(config(&block, 0, 8), 16384_u64.to_le_bytes());
         // The driver may read it in two halves, or a byte at a time.
         assert_eq!(config(&block, 0, 4), 16384_u32.to_le_bytes());
@@ -490,7 +555,7 @@ pub mod tests {
     #[test]
     fn a_partial_last_sector_is_not_part_of_the_disk() {
         for (len, sectors) in [(0, 0_u64), (511, 0), (512, 1), (1023, 1), (1024, 2)] {
-            let block = Block::new(image(len), EngineKind::Sync).unwrap();
+            let block = Block::new(image(len), EngineKind::Sync, CacheMode::Buffered).unwrap();
             assert_eq!(config(&block, 0, 8), sectors.to_le_bytes(), "{len}");
         }
     }
@@ -498,7 +563,7 @@ pub mod tests {
     #[test]
     fn the_rest_of_the_config_space_reads_as_zero() {
         // A size with every byte of the capacity set, to tell it from zero.
-        let block = Block::new(image(0x0101 * 512), EngineKind::Sync).unwrap();
+        let block = Block::new(image(0x0101 * 512), EngineKind::Sync, CacheMode::Buffered).unwrap();
         assert_eq!(config(&block, 8, 52), [0; 52]);
         // A read that starts in the capacity and runs past it.
         assert_eq!(config(&block, 6, 4), [0, 0, 0, 0]);
@@ -508,7 +573,7 @@ pub mod tests {
 
     #[test]
     fn a_config_write_changes_nothing() {
-        let mut block = Block::new(image(4096), EngineKind::Sync).unwrap();
+        let mut block = Block::new(image(4096), EngineKind::Sync, CacheMode::Buffered).unwrap();
         block.write_config(0, &[0xFF; 8]);
         assert_eq!(config(&block, 0, 8), 8_u64.to_le_bytes());
     }
@@ -598,29 +663,38 @@ pub mod tests {
         data
     }
 
-    /// A disk for each engine this host can run, so that every test of a
-    /// request holds for both.
+    /// A disk for each engine and cache mode this host can run, so that
+    /// every test of a request holds for all of them.
     fn disks(sectors: u8) -> Vec<(Block, File)> {
         let mut kinds = vec![EngineKind::Sync];
         if uring::tests::available() {
             kinds.push(EngineKind::Uring);
         }
-        kinds
-            .into_iter()
-            .map(|kind| numbered(sectors, kind))
-            .collect()
+        let mut caches = vec![CacheMode::Buffered];
+        if direct_image(512).is_some() {
+            caches.push(CacheMode::Direct);
+        }
+        let mut disks = Vec::new();
+        for &kind in &kinds {
+            for &cache in &caches {
+                disks.push(numbered(sectors, kind, cache));
+            }
+        }
+        disks
     }
 
     /// An image of `sectors` sectors where every byte is its sector's
     /// number, and a second handle to look at it with.
-    fn numbered(sectors: u8, kind: EngineKind) -> (Block, File) {
+    fn numbered(sectors: u8, kind: EngineKind, cache: CacheMode) -> (Block, File) {
         let file = image(u64::from(sectors) * 512);
         for sector in 0..sectors {
             file.write_all_at(&[sector; 512], u64::from(sector) * 512)
                 .unwrap();
         }
-        let check = file.try_clone().unwrap();
-        (Block::new(file, kind).unwrap(), check)
+        // Opened afresh, not cloned: a clone would turn direct with the
+        // disk's handle, and the tests read through it with any buffer.
+        let check = File::open(format!("/proc/self/fd/{}", file.as_raw_fd())).unwrap();
+        (Block::new(file, kind, cache).unwrap(), check)
     }
 
     const READ: u32 = 0;
@@ -823,20 +897,21 @@ pub mod tests {
 
     /// A running disk on the asynchronous engine, with `requests` read
     /// requests of one sector each waiting on its queue. Request `n` reads
-    /// sector `n % 8` into the 512 bytes at `DATA + n * 0x400`, with its
-    /// status byte right after.
+    /// sector `n % 8` into the 512 bytes at `DATA + n * 0x1000`, which is a
+    /// page boundary, with its status byte right after.
     fn uring_disk_with_reads(
         mem: &Arc<GuestMemoryMmap>,
         requests: u16,
+        cache: CacheMode,
     ) -> (Block, MockSplitQueue<'_, GuestMemoryMmap>, Interrupt) {
-        let (mut block, _) = numbered(8, EngineKind::Uring);
+        let (mut block, _) = numbered(8, EngineKind::Uring, cache);
         let vq = MockSplitQueue::create(&**mem, GuestAddress(0x20_0000), 256);
         for n in 0..requests {
             let header = 0x10_0000 + u64::from(n) * 16;
             let mut bytes = [0_u8; 16];
             bytes[8..].copy_from_slice(&u64::from(n % 8).to_le_bytes());
             mem.write_slice(&bytes, GuestAddress(header)).unwrap();
-            let data = DATA + u64::from(n) * 0x400;
+            let data = DATA + u64::from(n) * 0x1000;
             let descriptors = [
                 RawDescriptor::from(Descriptor::new(header, 16, NEXT, n * 2 + 1)),
                 RawDescriptor::from(Descriptor::new(data, 513, WRITE, 0)),
@@ -854,7 +929,7 @@ pub mod tests {
     fn big_memory() -> Arc<GuestMemoryMmap> {
         let mem = GuestMemoryMmap::from_ranges(&[(GuestAddress(0), 0x40_0000)]).unwrap();
         // Where the requests' answers go.
-        mem.write_slice(&vec![UNTOUCHED; 0x4_0000], GuestAddress(DATA))
+        mem.write_slice(&vec![UNTOUCHED; 0x7_0000], GuestAddress(DATA))
             .unwrap();
         Arc::new(mem)
     }
@@ -871,7 +946,7 @@ pub mod tests {
             return;
         }
         let mem = big_memory();
-        let (mut block, _vq, interrupt) = uring_disk_with_reads(&mem, 100);
+        let (mut block, _vq, interrupt) = uring_disk_with_reads(&mem, 100, CacheMode::Buffered);
         let event = block.event().unwrap().try_clone().unwrap();
 
         assert!(!block.process_queue(0).unwrap());
@@ -882,7 +957,7 @@ pub mod tests {
         }
         assert_eq!(interrupt.status(), 1);
         for n in 0..100_u64 {
-            let data = DATA + n * 0x400;
+            let data = DATA + n * 0x1000;
             let sector = u8::try_from(n % 8).unwrap();
             assert_eq!(bytes(&mem, data, 512), [sector; 512], "request {n}");
             assert_eq!(byte(&mem, data + 512), 0, "status of request {n}");
@@ -911,7 +986,7 @@ pub mod tests {
             return;
         }
         let mem = big_memory();
-        let (mut block, _vq, interrupt) = uring_disk_with_reads(&mem, 50);
+        let (mut block, _vq, interrupt) = uring_disk_with_reads(&mem, 50, CacheMode::Buffered);
         assert!(!block.process_queue(0).unwrap());
         block.reset();
 
@@ -932,7 +1007,7 @@ pub mod tests {
             return;
         }
         let mem = big_memory();
-        let (mut block, vq, _interrupt) = uring_disk_with_reads(&mem, 1);
+        let (mut block, vq, _interrupt) = uring_disk_with_reads(&mem, 1, CacheMode::Buffered);
         let event = block.event().unwrap().try_clone().unwrap();
         // Not what a driver may do: the same request made available again
         // and again while it is still being worked on. Every slot of the
@@ -970,5 +1045,86 @@ pub mod tests {
         assert_eq!(byte(&mem, DATA + 512), 0);
         block.reset();
         assert_eq!(Arc::strong_count(&mem), 1);
+    }
+
+    #[test]
+    fn on_direct_io_aligned_requests_go_to_the_kernel_as_they_are() {
+        if !uring::tests::available() || direct_image(512).is_none() {
+            return;
+        }
+        let mem = big_memory();
+        // Each request's data is one sector at a page boundary.
+        let (mut block, _vq, _interrupt) = uring_disk_with_reads(&mem, 20, CacheMode::Direct);
+        let event = block.event().unwrap().try_clone().unwrap();
+
+        assert!(!block.process_queue(0).unwrap());
+        // None was answered on the spot: all twenty are with the kernel.
+        assert_eq!(returned(&mem), 0);
+        while returned(&mem) < 20 {
+            wait_for(&event);
+            event.read().unwrap();
+            assert!(!block.process_event().unwrap());
+        }
+        for n in 0..20_u64 {
+            let data = DATA + n * 0x1000;
+            let sector = u8::try_from(n % 8).unwrap();
+            assert_eq!(bytes(&mem, data, 512), [sector; 512], "request {n}");
+            assert_eq!(byte(&mem, data + 512), 0, "status of request {n}");
+        }
+    }
+
+    #[test]
+    fn on_direct_io_a_request_with_unaligned_buffers_is_copied_and_answered_at_once() {
+        if !uring::tests::available() || direct_image(512).is_none() {
+            return;
+        }
+        let (mut block, check) = numbered(8, EngineKind::Uring, CacheMode::Direct);
+        let mem = memory();
+        let vq = MockSplitQueue::new(&*mem, 16);
+        // A write of sector 2 from two buffers of 100 and 412 bytes, then a
+        // read of it back into buffers of 412 and 100. No storage does
+        // direct I/O on 100 bytes.
+        header(&mem, WRITE_REQUEST, 2);
+        mem.write_slice(&[0xAB; 100], GuestAddress(DATA)).unwrap();
+        mem.write_slice(&[0xCD; 412], GuestAddress(DATA + 0x1000))
+            .unwrap();
+        let mut read_header = [0_u8; 16];
+        read_header[8] = 2;
+        mem.write_slice(&read_header, GuestAddress(HEADER + 0x100))
+            .unwrap();
+        let mut descriptors = chain(&[
+            (HEADER, 16, false),
+            (DATA, 100, false),
+            (DATA + 0x1000, 412, false),
+            (STATUS, 1, true),
+        ]);
+        descriptors.extend([
+            RawDescriptor::from(Descriptor::new(HEADER + 0x100, 16, NEXT, 5)),
+            RawDescriptor::from(Descriptor::new(DATA + 0x2000, 412, NEXT | WRITE, 6)),
+            RawDescriptor::from(Descriptor::new(DATA + 0x3000, 100, NEXT | WRITE, 7)),
+            RawDescriptor::from(Descriptor::new(STATUS + 1, 1, WRITE, 0)),
+        ]);
+        vq.add_desc_chains(&descriptors, 0).unwrap();
+        let interrupt = Interrupt::new().unwrap();
+        block.activate(
+            Arc::clone(&mem),
+            vec![vq.create_queue().unwrap()],
+            interrupt.clone(),
+        );
+
+        assert!(!block.process_queue(0).unwrap());
+        // Both are back already, with no completion to wait for.
+        assert_eq!(u16::from_le(vq.used().idx().load()), 2);
+        assert_eq!(interrupt.status(), 1);
+        assert_eq!((byte(&mem, STATUS), byte(&mem, STATUS + 1)), (0, 0));
+
+        let mut sector = [0_u8; 512];
+        check.read_exact_at(&mut sector, 2 * 512).unwrap();
+        assert_eq!(sector[..100], [0xAB; 100]);
+        assert_eq!(sector[100..], [0xCD; 412]);
+        assert_eq!(bytes(&mem, DATA + 0x2000, 412)[..100], [0xAB; 100]);
+        assert_eq!(bytes(&mem, DATA + 0x2000, 412)[100..], [0xCD; 312]);
+        assert_eq!(bytes(&mem, DATA + 0x3000, 100), [0xCD; 100]);
+        assert_eq!(byte(&mem, DATA + 0x3000 + 100), UNTOUCHED);
     }
 }
