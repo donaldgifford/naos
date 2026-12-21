@@ -25,8 +25,9 @@ lints; crates live under `crates/`.
   register block (`transport.rs`), the trait a device implements (`device.rs`),
   virtqueue handling (`queue.rs`), the KVM eventfds for kicks and interrupts
   (`notify.rs`), and the fixed device slots (`slot.rs`). Its devices are a disk
-  (`block.rs` and `block/`, `--drive`) and a loopback for tests
-  (`test_device.rs`, the hidden `--virtio-test-device`).
+  (`block.rs` and `block/`, `--drive`; served through `io_uring` by default, see
+  `block/uring.rs`) and a loopback for tests (`test_device.rs`, the hidden
+  `--virtio-test-device`).
 - **`crates/naos-macos/`**: placeholder for the Hypervisor.framework backend.
 
 Decisions and plans live under `docs/` and are managed with `docz`: ADRs,

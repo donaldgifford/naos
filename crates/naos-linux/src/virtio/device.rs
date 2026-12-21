@@ -79,6 +79,26 @@ pub trait VirtioDevice: Send {
     /// unusable. The transport then tells the driver the device needs a reset.
     fn process_queue(&mut self, index: usize) -> Result<bool>;
 
+    /// An eventfd of the device's own that the event loop should watch, if
+    /// it has one: a signal from somewhere other than the driver, such as
+    /// the kernel finishing a request it was given.
+    fn event(&self) -> Option<&EventFd> {
+        None
+    }
+
+    /// The eventfd from `event` was signalled, and has been read. Called on
+    /// the event-loop thread, and only between `activate` and `reset`.
+    ///
+    /// Returns `true` to be called again after the event loop has done its
+    /// other work, as `process_queue` does.
+    ///
+    /// # Errors
+    ///
+    /// As for `process_queue`.
+    fn process_event(&mut self) -> Result<bool> {
+        Ok(false)
+    }
+
     /// The driver reset the device. Drop the queues and anything else that
     /// came from `activate` or `ack_features`.
     fn reset(&mut self);

@@ -24,6 +24,28 @@ pub const SECTOR_SIZE: u64 = 512;
 /// How much data is copied at a time.
 const CHUNK: usize = 64 * 1024;
 
+/// Where on an image of `capacity` sectors the `len` bytes at `sector` are.
+///
+/// # Errors
+///
+/// Fails unless all of them are on the disk and `len` is a whole number of
+/// sectors.
+pub fn byte_offset(capacity: u64, sector: u64, len: u64) -> io::Result<u64> {
+    let out_of_range = || io::Error::new(io::ErrorKind::InvalidInput, "outside the disk");
+    if !len.is_multiple_of(SECTOR_SIZE) {
+        return Err(out_of_range());
+    }
+    let end = sector
+        .checked_add(len / SECTOR_SIZE)
+        .ok_or_else(out_of_range)?;
+    if end > capacity {
+        return Err(out_of_range());
+    }
+    // No overflow: `sector` is at most the capacity, which came from a
+    // length in bytes.
+    Ok(sector * SECTOR_SIZE)
+}
+
 /// Serves requests with blocking reads and writes on the image.
 pub struct SyncEngine {
     image: File,
@@ -50,25 +72,6 @@ impl SyncEngine {
         self.capacity
     }
 
-    /// Where on the image `len` bytes at `sector` are, if all of them are on
-    /// the disk and `len` is a whole number of sectors.
-    fn offset(&self, sector: u64, len: usize) -> io::Result<u64> {
-        let out_of_range = || io::Error::new(io::ErrorKind::InvalidInput, "outside the disk");
-        let len = u64::try_from(len).map_err(|_| out_of_range())?;
-        if len % SECTOR_SIZE != 0 {
-            return Err(out_of_range());
-        }
-        let end = sector
-            .checked_add(len / SECTOR_SIZE)
-            .ok_or_else(out_of_range)?;
-        if end > self.capacity {
-            return Err(out_of_range());
-        }
-        // No overflow: `sector` is at most the capacity, which came from a
-        // length in bytes.
-        Ok(sector * SECTOR_SIZE)
-    }
-
     /// Copy `len` bytes of the disk, starting at `sector`, to `out`.
     ///
     /// # Errors
@@ -76,7 +79,7 @@ impl SyncEngine {
     /// Fails, having written nothing, if the range is not on the disk. Fails,
     /// possibly having written part, if the image cannot be read.
     pub fn read(&mut self, sector: u64, len: usize, out: &mut impl Write) -> io::Result<()> {
-        let mut offset = self.offset(sector, len)?;
+        let mut offset = byte_offset(self.capacity, sector, len as u64)?;
         let mut left = len;
         while left > 0 {
             let chunk = &mut self.buffer[..left.min(CHUNK)];
@@ -95,7 +98,7 @@ impl SyncEngine {
     /// Fails, having written nothing, if the range is not on the disk. Fails,
     /// possibly having written part, if the image cannot be written.
     pub fn write(&mut self, sector: u64, len: usize, input: &mut impl Read) -> io::Result<()> {
-        let mut offset = self.offset(sector, len)?;
+        let mut offset = byte_offset(self.capacity, sector, len as u64)?;
         let mut left = len;
         while left > 0 {
             let chunk = &mut self.buffer[..left.min(CHUNK)];

@@ -12,10 +12,7 @@
 // buffers that follow: for a write, the readable bytes after the header; for
 // a read, the writable bytes before the status byte.
 
-use std::io::Read;
-
 use virtio_bindings::virtio_blk::{VIRTIO_BLK_T_FLUSH, VIRTIO_BLK_T_IN, VIRTIO_BLK_T_OUT};
-use virtio_queue::Reader;
 
 /// What the driver asked for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,26 +37,25 @@ pub enum Request {
     Unsupported,
 }
 
-/// Read a request's header from `input`, leaving `input` at the data of a
-/// write. `data_room` is the number of writable bytes before the status
-/// byte.
-///
-/// Returns `None` if the header is cut short.
-pub fn parse(input: &mut Reader, data_room: usize) -> Option<Request> {
-    let mut header = [0_u8; 16];
-    input.read_exact(&mut header).ok()?;
+/// How long a request's header is.
+pub const HEADER_LEN: usize = 16;
+
+/// Work out what a request asks for. `payload` is the number of readable
+/// bytes after the header, and `data_room` the number of writable bytes
+/// before the status byte.
+pub fn parse(header: [u8; HEADER_LEN], payload: usize, data_room: usize) -> Request {
     let [t0, t1, t2, t3, _, _, _, _, sector @ ..] = header;
     let sector = u64::from_le_bytes(sector);
-    Some(match u32::from_le_bytes([t0, t1, t2, t3]) {
+    match u32::from_le_bytes([t0, t1, t2, t3]) {
         VIRTIO_BLK_T_IN => Request::Read {
             sector,
             len: data_room,
         },
         VIRTIO_BLK_T_OUT => Request::Write {
             sector,
-            len: input.available_bytes(),
+            len: payload,
         },
         VIRTIO_BLK_T_FLUSH => Request::Flush,
         _ => Request::Unsupported,
-    })
+    }
 }

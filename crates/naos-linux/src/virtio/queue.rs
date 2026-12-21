@@ -27,7 +27,7 @@
 
 use anyhow::{Context, Result, ensure};
 use virtio_queue::{DescriptorChain, Queue, QueueOwnedT, QueueT, Reader, Writer};
-use vm_memory::GuestMemoryMmap;
+use vm_memory::{GuestAddress, GuestMemory, GuestMemoryMmap};
 
 /// What one call to `serve_requests` did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,37 +79,182 @@ pub fn serve_requests(
     let limit = usize::from(queue.size());
     let mut requests = 0;
     while requests < limit {
-        // `Queue::pop_descriptor_chain` would be shorter, but it turns a
-        // broken available ring into "no requests", and the queue would then
-        // stall without anyone being told.
-        let next = queue
-            .iter(mem)
-            .context("The available ring is unusable")?
-            .next();
-        let Some(chain) = next else {
+        let Some(chain) = next_request(queue, mem)? else {
             break;
         };
         let head = chain.head_index();
-        ensure!(
-            head < queue.size(),
-            "A request starts at descriptor {head}, outside the table"
-        );
         let written = match split(mem, chain) {
             Ok((mut input, mut answer)) => serve(&mut input, &mut answer),
             Err(_) => 0,
         };
-        // A chain is at most 2^32 - 1 bytes long, which the crate enforces
-        // while walking it, so an honest device cannot fail this.
-        let written = u32::try_from(written).context("A request's answer is over 4 GiB")?;
-        queue
-            .add_used(mem, head, written)
-            .context("Failed to return a request through the used ring")?;
+        return_request(queue, mem, head, written)?;
         requests += 1;
     }
     Ok(Served {
         requests,
         more: requests == limit,
     })
+}
+
+/// The next request the driver has made available, if there is one.
+fn next_request<'a>(
+    queue: &mut Queue,
+    mem: &'a GuestMemoryMmap,
+) -> Result<Option<DescriptorChain<&'a GuestMemoryMmap>>> {
+    // `Queue::pop_descriptor_chain` would be shorter, but it turns a broken
+    // available ring into "no requests", and the queue would then stall
+    // without anyone being told.
+    let next = queue
+        .iter(mem)
+        .context("The available ring is unusable")?
+        .next();
+    if let Some(chain) = &next {
+        let head = chain.head_index();
+        ensure!(
+            head < queue.size(),
+            "A request starts at descriptor {head}, outside the table"
+        );
+    }
+    Ok(next)
+}
+
+/// One guest buffer of a request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Buffer {
+    /// Where the buffer starts in guest memory.
+    pub addr: GuestAddress,
+    /// Its length in bytes.
+    pub len: u32,
+}
+
+/// A request that has been taken off a queue and not yet returned.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Taken {
+    /// The request's first descriptor: what `return_request` needs to give
+    /// it back.
+    pub head: u16,
+    /// The buffers the device may read, in order. All are inside guest
+    /// memory.
+    pub readable: Vec<Buffer>,
+    /// The buffers the device may write to, in order. All are inside guest
+    /// memory.
+    pub writable: Vec<Buffer>,
+}
+
+/// Take requests off `queue` for a device that answers some of them later:
+/// at most `limit` of them, and at most as many as the queue has entries.
+///
+/// `take` is called for each request. Returning `Some(n)` returns the
+/// request to the driver at once, with `n` bytes written. Returning `None`
+/// keeps it: the device then owes the driver a `return_request` for it.
+///
+/// Where `serve_requests` lends the device a request for the length of a
+/// call, this hands over guest addresses, which stay meaningful afterwards.
+/// A request the specification does not allow is returned with length 0, as
+/// there.
+///
+/// `more` in the result means the call stopped at its limit.
+///
+/// # Errors
+///
+/// As for `serve_requests`.
+pub fn take_requests(
+    queue: &mut Queue,
+    mem: &GuestMemoryMmap,
+    limit: usize,
+    mut take: impl FnMut(Taken) -> Option<usize>,
+) -> Result<Served> {
+    let limit = limit.min(usize::from(queue.size()));
+    let mut requests = 0;
+    while requests < limit {
+        let Some(chain) = next_request(queue, mem)? else {
+            break;
+        };
+        let head = chain.head_index();
+        let now = match buffers(mem, chain) {
+            Ok((readable, writable)) => take(Taken {
+                head,
+                readable,
+                writable,
+            }),
+            Err(_) => Some(0),
+        };
+        if let Some(written) = now {
+            return_request(queue, mem, head, written)?;
+        }
+        requests += 1;
+    }
+    Ok(Served {
+        requests,
+        more: requests == limit,
+    })
+}
+
+/// Return a request to the driver: the one that starts at descriptor `head`,
+/// with `written` bytes written to its writable buffers.
+///
+/// # Errors
+///
+/// Fails if the used ring is unusable, which leaves the device unable to go
+/// on.
+pub fn return_request(
+    queue: &mut Queue,
+    mem: &GuestMemoryMmap,
+    head: u16,
+    written: usize,
+) -> Result<()> {
+    // A chain is at most 2^32 - 1 bytes long, which the crate enforces while
+    // walking it, so an honest device cannot fail this.
+    let written = u32::try_from(written).context("A request's answer is over 4 GiB")?;
+    queue
+        .add_used(mem, head, written)
+        .context("Failed to return a request through the used ring")
+}
+
+/// List a request's buffers: those the device reads, then those it writes.
+///
+/// Each descriptor is read from guest memory once, and the address and
+/// length that were checked are the ones returned. The guest rewriting its
+/// descriptors afterwards changes nothing here.
+///
+/// # Errors
+///
+/// As for `split`. A request longer than 4 GiB in either direction is also
+/// refused.
+fn buffers(
+    mem: &GuestMemoryMmap,
+    chain: DescriptorChain<&GuestMemoryMmap>,
+) -> Result<(Vec<Buffer>, Vec<Buffer>)> {
+    let (mut readable, mut writable) = (Vec::new(), Vec::new());
+    let (mut readable_len, mut writable_len) = (0_u32, 0_u32);
+    let mut cut_short = true;
+    for descriptor in chain {
+        let buffer = Buffer {
+            addr: descriptor.addr(),
+            len: descriptor.len(),
+        };
+        ensure!(
+            mem.check_range(buffer.addr, buffer.len as usize),
+            "A buffer is outside guest memory"
+        );
+        let (list, total) = if descriptor.is_write_only() {
+            (&mut writable, &mut writable_len)
+        } else {
+            ensure!(
+                writable.is_empty(),
+                "A readable buffer follows a writable one"
+            );
+            (&mut readable, &mut readable_len)
+        };
+        *total = total
+            .checked_add(buffer.len)
+            .context("The request is over 4 GiB")?;
+        list.push(buffer);
+        cut_short = descriptor.has_next();
+    }
+    // An empty chain leaves `cut_short` as it started.
+    ensure!(!cut_short, "The chain is empty or does not end");
+    Ok((readable, writable))
 }
 
 /// Check one request and split it into its input and its room for an answer.
@@ -166,7 +311,7 @@ mod tests {
     use virtio_queue::{Queue, QueueT};
     use vm_memory::{Address, Bytes, GuestAddress, GuestMemoryMmap};
 
-    use super::{Served, serve_requests};
+    use super::{Buffer, Served, Taken, return_request, serve_requests, take_requests};
 
     /// Guest memory in these tests: 1 MiB from address 0. The queue's own
     /// structures sit at the start, and buffers from `BUFFERS` up.
@@ -492,5 +637,123 @@ mod tests {
                 more: false
             }
         );
+    }
+    fn buffer(addr: u64, len: u32) -> Buffer {
+        Buffer {
+            addr: GuestAddress(addr),
+            len,
+        }
+    }
+
+    #[test]
+    fn a_taken_request_lists_its_buffers_and_is_returned_later() {
+        let mem = memory();
+        let vq = MockSplitQueue::new(&mem, QUEUE_SIZE);
+        vq.add_desc_chains(
+            &[
+                descriptor(BUFFERS, 16, NEXT, 1),
+                descriptor(BUFFERS + 0x100, 8, NEXT, 2),
+                descriptor(BUFFERS + 0x200, 512, NEXT | WRITE, 3),
+                descriptor(BUFFERS + 0x400, 1, WRITE, 0),
+            ],
+            0,
+        )
+        .unwrap();
+        let mut queue: Queue = vq.create_queue().unwrap();
+
+        let mut taken = Vec::new();
+        let served = take_requests(&mut queue, &mem, usize::MAX, |request| {
+            taken.push(request);
+            None
+        })
+        .unwrap();
+        assert_eq!(served.requests, 1);
+        assert_eq!(
+            taken,
+            [Taken {
+                head: 0,
+                readable: vec![buffer(BUFFERS, 16), buffer(BUFFERS + 0x100, 8)],
+                writable: vec![buffer(BUFFERS + 0x200, 512), buffer(BUFFERS + 0x400, 1)],
+            }]
+        );
+        // Kept: the driver has not been given it back.
+        assert_eq!(used_count(&vq), 0);
+
+        return_request(&mut queue, &mem, 0, 513).unwrap();
+        assert_eq!(used_count(&vq), 1);
+        assert_eq!(used(&vq, 0), (0, 513));
+    }
+
+    #[test]
+    fn a_taken_request_can_be_returned_at_once() {
+        let mem = memory();
+        let (vq, mut queue) = one_request(&mem);
+        let served = take_requests(&mut queue, &mem, usize::MAX, |_| Some(3)).unwrap();
+        assert_eq!(
+            served,
+            Served {
+                requests: 1,
+                more: false
+            }
+        );
+        assert_eq!(used(&vq, 0), (0, 3));
+    }
+
+    #[test]
+    fn taking_stops_at_the_callers_limit() {
+        let mem = memory();
+        let vq = MockSplitQueue::new(&mem, QUEUE_SIZE);
+        let requests: Vec<RawDescriptor> = (0..3).map(|_| descriptor(BUFFERS, 4, 0, 0)).collect();
+        vq.add_desc_chains(&requests, 0).unwrap();
+        let mut queue: Queue = vq.create_queue().unwrap();
+
+        let mut heads = Vec::new();
+        let mut take = |queue: &mut Queue, limit| {
+            take_requests(queue, &mem, limit, |request| {
+                heads.push(request.head);
+                None
+            })
+            .unwrap()
+        };
+        assert_eq!(
+            take(&mut queue, 2),
+            Served {
+                requests: 2,
+                more: true
+            }
+        );
+        // No room at all takes nothing, and leaves the rest waiting.
+        assert_eq!(take(&mut queue, 0).requests, 0);
+        assert_eq!(take(&mut queue, 5).requests, 1);
+        assert_eq!(heads, [0, 1, 2]);
+    }
+
+    #[test]
+    fn a_request_the_specification_forbids_is_never_taken() {
+        let mem = memory();
+        let outside = u64::from(MEM_SIZE);
+        let bad: [&[RawDescriptor]; 4] = [
+            // A readable buffer after a writable one.
+            &[
+                descriptor(BUFFERS, 4, NEXT | WRITE, 1),
+                descriptor(BUFFERS, 4, 0, 0),
+            ],
+            // Buffers outside guest memory, readable and writable.
+            &[descriptor(outside, 4, 0, 0)],
+            &[descriptor(outside - 2, 4, WRITE, 0)],
+            // More than 4 GiB to write.
+            &[
+                descriptor(0, MEM_SIZE, NEXT | WRITE, 1),
+                descriptor(0, u32::MAX, WRITE, 0),
+            ],
+        ];
+        for chain in bad {
+            let vq = MockSplitQueue::new(&mem, QUEUE_SIZE);
+            vq.add_desc_chains(chain, 0).unwrap();
+            let mut queue: Queue = vq.create_queue().unwrap();
+            let served = take_requests(&mut queue, &mem, usize::MAX, |_| panic!("taken")).unwrap();
+            assert_eq!(served.requests, 1);
+            assert_eq!(used(&vq, 0), (0, 0));
+        }
     }
 }

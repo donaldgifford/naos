@@ -71,6 +71,7 @@ use virtio_bindings::virtio_config::VIRTIO_F_VERSION_1 as VERSION_1_BIT;
 use virtio_bindings::virtio_mmio as reg;
 use virtio_queue::{Queue, QueueT};
 use vm_memory::GuestMemoryMmap;
+use vmm_sys_util::eventfd::EventFd;
 
 use super::device::{Interrupt, VirtioDevice};
 
@@ -175,6 +176,27 @@ impl MmioTransport {
     /// How many queues the device has.
     pub fn queue_count(&self) -> usize {
         self.queues.len()
+    }
+
+    /// The device's own eventfd for the event loop to watch, if it has one.
+    pub fn device_event(&self) -> Option<&EventFd> {
+        self.device.event()
+    }
+
+    /// The device's own eventfd was signalled: let the device handle it.
+    ///
+    /// Does nothing unless the device is running, as with a kick. Returns
+    /// `true` if the device wants to be called again.
+    pub fn process_event(&mut self) -> bool {
+        if self.status != RUNNING {
+            return false;
+        }
+        if let Ok(more) = self.device.process_event() {
+            more
+        } else {
+            self.fail();
+            false
+        }
     }
 
     /// The driver kicked queue `index`: let the device serve it.
@@ -440,6 +462,7 @@ pub mod tests {
     use virtio_bindings::virtio_mmio::{VIRTIO_MMIO_INT_CONFIG, VIRTIO_MMIO_INT_VRING};
     use virtio_queue::{Queue, QueueT};
     use vm_memory::{GuestAddress, GuestMemoryMmap};
+    use vmm_sys_util::eventfd::EventFd;
 
     use super::{
         FEATURES_CHOSEN, MAGIC, MmioTransport, RUNNING, VENDOR_ID, VIRTIO_F_VERSION_1, halves,
@@ -487,6 +510,8 @@ pub mod tests {
         pub activations: Vec<Vec<(u16, u64, bool)>>,
         /// The interrupt handle from the last `activate`.
         pub interrupt: Option<Interrupt>,
+        /// How many times `process_event` was called.
+        pub events: usize,
         /// Every index passed to `process_queue`.
         pub processed: Vec<usize>,
         pub resets: usize,
@@ -505,6 +530,10 @@ pub mod tests {
         pub broken: bool,
         /// How many more times `process_queue` says requests are waiting.
         pub more: usize,
+        /// An eventfd of the device's own, and how many more times
+        /// `process_event` asks to be called again.
+        pub event: Option<EventFd>,
+        pub more_events: usize,
         pub log: Arc<Mutex<Log>>,
     }
 
@@ -517,6 +546,8 @@ pub mod tests {
                 config: b"CONFIG".to_vec(),
                 broken: false,
                 more: 0,
+                event: None,
+                more_events: 0,
                 log: Arc::default(),
             }
         }
@@ -567,6 +598,18 @@ pub mod tests {
             }
             let more = self.more > 0;
             self.more = self.more.saturating_sub(1);
+            Ok(more)
+        }
+        fn event(&self) -> Option<&EventFd> {
+            self.event.as_ref()
+        }
+        fn process_event(&mut self) -> Result<bool> {
+            self.log.lock().unwrap().events += 1;
+            if self.broken {
+                bail!("the mock device is broken");
+            }
+            let more = self.more_events > 0;
+            self.more_events = self.more_events.saturating_sub(1);
             Ok(more)
         }
         fn reset(&mut self) {
@@ -1068,6 +1111,51 @@ pub mod tests {
         write(&mut transport, reg::STATUS, 0);
         transport.process_queue(0);
         assert_eq!(log.lock().unwrap().processed, [1, 0]);
+    }
+
+    #[test]
+    fn a_devices_own_event_reaches_it_only_while_it_runs() {
+        let mut device = MockDevice::new(2, 0);
+        device.event = Some(EventFd::new(0).unwrap());
+        device.more_events = 1;
+        let (mut transport, log) = over(device);
+        assert!(transport.device_event().is_some());
+        let events = |log: &Mutex<Log>| log.lock().unwrap().events;
+
+        choose_features(&mut transport);
+        assert!(!transport.process_event());
+        assert_eq!(events(&log), 0);
+
+        write(&mut transport, reg::STATUS, RUNNING);
+        // The device's answer, "call me again", is passed on.
+        assert!(transport.process_event());
+        assert!(!transport.process_event());
+        assert_eq!(events(&log), 2);
+
+        write(&mut transport, reg::STATUS, 0);
+        assert!(!transport.process_event());
+        assert_eq!(events(&log), 2);
+    }
+
+    #[test]
+    fn a_device_without_an_event_of_its_own_has_none() {
+        let (transport, _) = transport(0);
+        assert!(transport.device_event().is_none());
+    }
+
+    #[test]
+    fn a_device_that_fails_on_its_own_event_needs_a_reset() {
+        let mut device = MockDevice::new(2, 0);
+        device.broken = true;
+        let (mut transport, _) = over(device);
+        start(&mut transport);
+
+        assert!(!transport.process_event());
+        assert_eq!(
+            read(&transport, reg::STATUS),
+            RUNNING | status::DEVICE_NEEDS_RESET
+        );
+        assert_eq!(transport.interrupt().irqfd().read().unwrap(), 1);
     }
 
     #[test]
