@@ -29,6 +29,24 @@
 //
 // The handler finds the page through a thread-local pointer, because no other
 // thread can reach the `VcpuFd`. See DESIGN-0001 section 5.
+//
+// Noticing a guest that has halted for good
+// -----------------------------------------
+// A guest with no way to power off ends `poweroff` and `halt` the same way:
+// it disables interrupts and executes HLT. Nothing can wake a CPU in that
+// state, so the guest is done. But KVM handles HLT itself when the interrupt
+// controller is in the kernel, as it is here, and KVM_RUN never returns to
+// say so. naos would wait forever.
+//
+// So the vCPU thread kicks itself once a second with a timer (`HaltCheck`),
+// using the same signal as `stop`. Each time KVM_RUN returns for a kick that
+// was not a stop request, the loop asks KVM whether the vCPU is halted with
+// interrupts off, and ends if it is. An idle guest is halted too, many times
+// a second, but with interrupts on, waiting for the next one.
+//
+// What this does not catch is a guest that has panicked: Linux then spins
+// with interrupts on, which looks like any busy guest. `panic=1` on the
+// kernel command line turns a panic into a reset, which does end the VM.
 
 use std::cell::Cell;
 use std::ptr;
@@ -36,8 +54,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
-use anyhow::{Context, Result, bail};
-use kvm_bindings::kvm_run;
+use anyhow::{Context, Result, bail, ensure};
+use kvm_bindings::{KVM_MP_STATE_HALTED, kvm_run};
 use kvm_ioctls::VcpuFd;
 use libc::{c_int, c_void, siginfo_t};
 use vm_memory::GuestMemoryMmap;
@@ -94,6 +112,96 @@ impl Drop for KickTarget {
     }
 }
 
+/// How often the vCPU thread checks whether the guest has halted for good:
+/// the longest that naos outlives such a guest.
+const HALT_CHECK_SECS: libc::time_t = 1;
+
+/// `SIGEV_THREAD_ID` from `<signal.h>`: deliver a timer's signal to one
+/// thread. The `libc` crate has it for some C libraries only. The value is
+/// the kernel's, so it is the same for all of them.
+const SIGEV_THREAD_ID: c_int = 4;
+
+/// The interrupt-enable flag in RFLAGS.
+const RFLAGS_IF: u64 = 1 << 9;
+
+/// A timer that sends `KICK_SIGNAL` to the thread that created it, once
+/// every `HALT_CHECK_SECS`, until dropped.
+struct HaltCheck {
+    timer: libc::timer_t,
+}
+
+impl HaltCheck {
+    /// Start kicking the calling thread.
+    fn start() -> Result<Self> {
+        // SAFETY: `sigevent` is plain data, for which all zeros is a valid
+        // value.
+        let mut event: libc::sigevent = unsafe { std::mem::zeroed() };
+        event.sigev_notify = SIGEV_THREAD_ID;
+        event.sigev_signo = KICK_SIGNAL;
+        // SAFETY: `gettid` takes no arguments and cannot fail.
+        event.sigev_notify_thread_id = unsafe { libc::gettid() };
+
+        let mut timer: libc::timer_t = ptr::null_mut();
+        // SAFETY: both pointers are to locals of the types `timer_create`
+        // reads and writes, and it keeps neither after it returns.
+        let created =
+            unsafe { libc::timer_create(libc::CLOCK_MONOTONIC, &raw mut event, &raw mut timer) };
+        ensure!(
+            created == 0,
+            "Failed to create the halt-check timer: {}",
+            std::io::Error::last_os_error()
+        );
+        // From here on, dropping this deletes the timer.
+        let check = Self { timer };
+
+        let period = libc::timespec {
+            tv_sec: HALT_CHECK_SECS,
+            tv_nsec: 0,
+        };
+        let schedule = libc::itimerspec {
+            it_interval: period,
+            it_value: period,
+        };
+        // SAFETY: `timer` came from `timer_create` above and has not been
+        // deleted. The schedule is read during the call only, and a null
+        // old-value pointer is allowed.
+        let armed =
+            unsafe { libc::timer_settime(check.timer, 0, &raw const schedule, ptr::null_mut()) };
+        ensure!(
+            armed == 0,
+            "Failed to start the halt-check timer: {}",
+            std::io::Error::last_os_error()
+        );
+        Ok(check)
+    }
+}
+
+impl Drop for HaltCheck {
+    fn drop(&mut self) {
+        // SAFETY: `timer` came from `timer_create` and is deleted only
+        // here, once. A signal it has already sent may still arrive, which
+        // the handler ignores once the thread no longer runs a vCPU.
+        unsafe { libc::timer_delete(self.timer) };
+    }
+}
+
+/// Whether the guest has halted with interrupts disabled, which no
+/// interrupt can end.
+///
+/// A non-maskable interrupt could, and nothing here ever sends one.
+fn halted_for_good(vcpu: &VcpuFd) -> Result<bool> {
+    let state = vcpu
+        .get_mp_state()
+        .context("Failed to read the vCPU's run state")?;
+    if state.mp_state != KVM_MP_STATE_HALTED {
+        return Ok(false);
+    }
+    let regs = vcpu
+        .get_regs()
+        .context("Failed to read the vCPU's registers")?;
+    Ok(regs.rflags & RFLAGS_IF == 0)
+}
+
 /// Ask the vCPU thread to stop, whatever the guest is doing.
 ///
 /// Safe to call more than once, and on a thread that has already ended. Must
@@ -140,13 +248,16 @@ pub fn spawn(
             let _guest_mem = guest_mem;
             let mut vcpu = vcpu;
             let _kick_target = KickTarget::register(&mut vcpu);
+            // After the kick target, so that it is dropped before it: the
+            // timer stops while its signal still means something.
+            let _halt_check = HaltCheck::start()?;
             run(&mut vcpu, &serial_dev, &bus, &stop_flag)
         })
         .context("Failed to spawn the vCPU thread")
 }
 
-/// Run the vCPU until the guest halts, the host asks it to stop, or an
-/// unhandled exit occurs.
+/// Run the vCPU until the guest resets or halts for good, the host asks it
+/// to stop, or an unhandled exit occurs.
 ///
 /// This function does not return until the VM is done. It returns `Ok(())`
 /// when the guest halted or reset, and when `stop_flag` was set. On unexpected
@@ -171,6 +282,11 @@ pub fn run(
             // a kick sets the stop flag first, any other signal does not.
             Err(e) if e.errno() == libc::EINTR => {
                 vcpu.set_kvm_immediate_exit(0);
+                // This is also the moment to look at the guest: see "Noticing
+                // a guest that has halted for good" in the header.
+                if halted_for_good(vcpu)? {
+                    break;
+                }
                 continue;
             }
             Err(e) => return Err(e).context("KVM_RUN failed"),
@@ -217,9 +333,10 @@ pub fn run(
             kvm_ioctls::VcpuExit::MmioWrite(addr, data) => bus.write(addr, data),
 
             // --- Guest halted or shut down ---
-            // Hlt: the kernel executed HLT. After a panic with panic=1 on the
-            // cmdline it spins in an infinite HLT loop — our clean exit signal.
-            // Shutdown: triple fault or ACPI shutdown, also a clean exit for us.
+            // Hlt: the guest executed HLT in a VM with no in-kernel interrupt
+            // controller. A real guest has one, and KVM then handles HLT
+            // itself: see `halted_for_good`. The tests' small guests do not.
+            // Shutdown: a triple fault. Both are a clean exit for us.
             kvm_ioctls::VcpuExit::Hlt | kvm_ioctls::VcpuExit::Shutdown => {
                 break;
             }
@@ -265,7 +382,7 @@ mod tests {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
     use std::thread::{self, JoinHandle};
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use anyhow::{Result, bail};
     use kvm_bindings::{KVM_GUESTDBG_ENABLE, KVM_GUESTDBG_USE_SW_BP, kvm_guest_debug};
@@ -274,7 +391,7 @@ mod tests {
     use vmm_sys_util::signal::{Killable, register_signal_handler};
 
     use super::{
-        KBD_CMD_PORT, KBD_RESET_CMD, KICK_SIGNAL, KVM_RUN, KickTarget, PCI_RESET_BIT,
+        HaltCheck, KBD_CMD_PORT, KBD_RESET_CMD, KICK_SIGNAL, KVM_RUN, KickTarget, PCI_RESET_BIT,
         PCI_RESET_PORT, handle_kick, is_reset_request, run, spawn, stop,
     };
     use crate::event_loop::{ExitNotifier, exit_event};
@@ -334,12 +451,23 @@ mod tests {
     /// Build a VM whose guest starts at `code`. Returns `None`, so that the test
     /// can skip, when `/dev/kvm` is not accessible.
     fn guest(code: &[u8]) -> Option<(VmFd, Arc<GuestMemoryMmap>, VcpuFd)> {
+        guest_in(code, false)
+    }
+
+    /// As `guest`, with the interrupt controller in the kernel if
+    /// `irq_chip` is set, as a real guest has it. KVM then handles the
+    /// guest's HLT itself.
+    fn guest_in(code: &[u8], irq_chip: bool) -> Option<(VmFd, Arc<GuestMemoryMmap>, VcpuFd)> {
         let Ok(kvm) = kvm_ioctls::Kvm::new() else {
             eprintln!("skipping run test: /dev/kvm not accessible");
             return None;
         };
         let vm = kvm.create_vm().unwrap();
         vm.set_tss_address(0xFFFB_D000).unwrap();
+        if irq_chip {
+            // Before the vCPU, which gets its local APIC from it.
+            vm.create_irq_chip().unwrap();
+        }
         let mem = Arc::new(crate::memory::build(2).unwrap());
         crate::memory::register(&vm, &mem).unwrap();
 
@@ -380,7 +508,15 @@ mod tests {
 
     /// Start `code` on a vCPU thread. The `VmFd` must outlive the thread.
     fn start(code: &[u8], stop_flag: &Arc<AtomicBool>) -> Option<(VmFd, JoinHandle<Result<()>>)> {
-        let (vm, mem, vcpu) = guest(code)?;
+        start_in(code, stop_flag, false)
+    }
+
+    fn start_in(
+        code: &[u8],
+        stop_flag: &Arc<AtomicBool>,
+        irq_chip: bool,
+    ) -> Option<(VmFd, JoinHandle<Result<()>>)> {
+        let (vm, mem, vcpu) = guest_in(code, irq_chip)?;
         let serial = Arc::new(Mutex::new(crate::serial::create().unwrap()));
         let notifier = ExitNotifier::new(exit_event().unwrap());
         let handle = spawn(
@@ -393,6 +529,95 @@ mod tests {
         )
         .unwrap();
         Some((vm, handle))
+    }
+
+    // What `halt` and `poweroff` come to in a guest that cannot power off.
+    // The guest starts with interrupts off, so HLT alone is the dead halt,
+    // and with an in-kernel interrupt controller KVM_RUN does not return
+    // for it.
+    #[test]
+    fn a_guest_halted_with_interrupts_off_ends_the_vcpu_thread() {
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let started = Instant::now();
+        let Some((_vm, handle)) = start_in(&HLT, &stop_flag, true) else {
+            return;
+        };
+        // Nobody stops it. It is noticed at the next check.
+        join_thread(handle, "vCPU").unwrap();
+        assert!(!stop_flag.load(Ordering::Acquire));
+        assert!(started.elapsed() < Duration::from_secs(5));
+    }
+
+    // An idle guest: halted too, but waiting for an interrupt. None ever
+    // comes here, and it must be left alone all the same.
+    #[test]
+    fn a_guest_halted_with_interrupts_on_keeps_running() {
+        // sti; hlt; jmp to the hlt
+        const IDLE: [u8; 4] = [0xFB, 0xF4, 0xEB, 0xFD];
+
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let Some((_vm, handle)) = start_in(&IDLE, &stop_flag, true) else {
+            return;
+        };
+        // Long enough for two checks.
+        thread::sleep(Duration::from_millis(2500));
+        assert!(!handle.is_finished(), "an idle guest was taken for dead");
+        stop(&handle, &stop_flag);
+        join_thread(handle, "vCPU").unwrap();
+    }
+
+    // Interrupts off is not enough by itself. A kernel runs that way for
+    // stretches of ordinary work, and a check can land in one.
+    #[test]
+    fn a_busy_guest_with_interrupts_off_keeps_running() {
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let Some((_vm, handle)) = start_in(&SPIN, &stop_flag, true) else {
+            return;
+        };
+        // Long enough for two checks.
+        thread::sleep(Duration::from_millis(2500));
+        assert!(!handle.is_finished(), "a busy guest was taken for dead");
+        stop(&handle, &stop_flag);
+        join_thread(handle, "vCPU").unwrap();
+    }
+
+    #[test]
+    fn the_halt_check_kicks_its_own_thread_until_dropped() {
+        // On a thread of its own, where the signal is blocked so that it
+        // can be waited for instead of handled.
+        thread::spawn(|| {
+            // SAFETY: a signal set is plain data that `sigemptyset` then
+            // initializes. Each call reads or writes only the set it is
+            // given, and a null old-mask pointer is allowed.
+            let set = unsafe {
+                let mut set: libc::sigset_t = std::mem::zeroed();
+                libc::sigemptyset(&raw mut set);
+                libc::sigaddset(&raw mut set, KICK_SIGNAL);
+                libc::pthread_sigmask(libc::SIG_BLOCK, &raw const set, std::ptr::null_mut());
+                set
+            };
+            let kicked_within = |seconds: libc::time_t| {
+                let timeout = libc::timespec {
+                    tv_sec: seconds,
+                    tv_nsec: 0,
+                };
+                // SAFETY: both pointers are to locals that outlive the
+                // call, and a null info pointer is allowed.
+                let signal = unsafe {
+                    libc::sigtimedwait(&raw const set, std::ptr::null_mut(), &raw const timeout)
+                };
+                signal == KICK_SIGNAL
+            };
+
+            let check = HaltCheck::start().unwrap();
+            assert!(kicked_within(3), "no kick arrived");
+            assert!(kicked_within(3), "the timer fired only once");
+            drop(check);
+            // Deleted: no more arrive.
+            assert!(!kicked_within(2), "a kick after the drop");
+        })
+        .join()
+        .unwrap();
     }
 
     /// Deliver `KICK_SIGNAL` to the calling thread. The handler has run by the
