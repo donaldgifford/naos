@@ -72,8 +72,7 @@ when `ssh root@10.0.15.2` works from the host.
   the guest has posted no buffer, and loses none.
 - A change to the device trait, so that the event loop can watch a file
   descriptor that is not an eventfd.
-- CLI: a flag that names the tap and adds the device, and `--mac`. See open
-  question 5 for whether there is also a bare `--net`.
+- CLI: `--tap <NAME>`, which names the tap and adds the device, and `--mac`.
 - A MAC address derived from the tap name, overridable with `--mac`.
 - An `ip=` kernel parameter, put in front of the command line when the
   device is present, so the guest has its address before init runs.
@@ -208,8 +207,8 @@ the transport, so the kernel options come in here.
 - [ ] Put the backend behind the smallest thing that lets a test stand in
   for the tap: reading a frame and writing a frame. In this phase the only
   implementation is the test's.
-- [ ] Add the CLI flag or flags (open question 5) and `--mac`, and push the
-  device after the disk. Without them nothing changes.
+- [ ] Add `--tap <NAME>` and `--mac`, and push the device after the disk.
+  Without `--tap` nothing changes.
 - [ ] Unit tests: the header length; the feature bits; the MAC in config
   space; a transmitted frame reaches the backend without its header; a
   received frame arrives with a header in front; a frame too large for the
@@ -241,8 +240,8 @@ the guest is slow.
 - [ ] Receive, driven by the tap becoming readable: read one frame into
   the device's buffer, then deliver it. If the guest has posted no buffer,
   keep the frame and stop reading. Resume when the guest kicks queue 0.
-  See open question 2 for how the event loop is kept from spinning
-  meanwhile.
+  The tap is registered edge-triggered, so a waiting frame does not keep
+  waking the event loop (open question 2).
 - [ ] Transmit writes each frame to the tap. If the tap will not take it
   (`EAGAIN`), the frame is dropped and counted: a real network drops too,
   and the guest must not be stalled by the host.
@@ -304,7 +303,8 @@ The privileged part, kept out of naos, and the address the guest boots with.
   session can have a terminal.
 - [ ] Start the server from `/init` when `eth0` exists. Host keys are made
   on first connection (`dropbear -R`), so none is baked into the image.
-- [ ] Put the login in place as open question 6 decides.
+- [ ] Make a test key pair in `testdata/` if there is none, and put the
+  public half in the image as root's authorized key (open question 6).
 - [ ] Keep the image builds reproducible, or say exactly what no longer is.
 - [ ] Update CI's image job and its cache key.
 
@@ -321,7 +321,8 @@ The privileged part, kept out of naos, and the address the guest boots with.
   for port 22, run `ssh root@10.0.15.2 uname -a`, and check the output and
   the exit status. A second test copies data both ways and compares it.
   Both skip without the tap, as the other guest tests skip without KVM.
-- [ ] Make the tests run where open question 4 decides.
+- [ ] CI creates the tap with `sudo scripts/naos-net.sh up` before the
+  tests, and fails if a network test was skipped (open question 4).
 - [ ] `DEVELOPMENT.md`: a "Networking and SSH" section with the three
   commands from a clean checkout to a shell in the guest.
 - [ ] Update `CLAUDE.md`, and mark this plan and the design completed.
@@ -334,9 +335,10 @@ The privileged part, kept out of naos, and the address the guest boots with.
 
 ## Open Questions
 
-Option **a** is the recommendation. Questions 1 and 3 were decided when the
-plan was written and still stand. Question 2 was decided, and the refresh
-found a problem with the decision. Questions 4 to 6 are new.
+All six are decided. Questions 1 and 3 were decided when the plan was
+written and still stand. Question 2 was decided then, and decided again on
+2026-12-22 after the refresh found a problem with the first answer.
+Questions 4 to 6 are new.
 
 ### 1. Tap open and attach semantics
 
@@ -366,7 +368,9 @@ thread spins at full CPU until the guest posts a buffer.
   network card with a full buffer does. Simplest, and it reverses design
   decision 1.
 
-**Decision:** open. The earlier choice has to change; a is proposed.
+**Decision:** a, on 2026-12-22, replacing the earlier choice. The tap is
+registered edge-triggered; one frame is held when the receive ring is empty,
+and a kick on the receive queue resumes reading.
 
 ### 3. The MAC derivation function
 
@@ -393,7 +397,10 @@ runners have `sudo`.
   distributions restrict unprivileged user namespaces, and it is more
   machinery than a.
 
-**Decision:** open.
+**Decision:** a, on 2026-12-22. The tests skip without `naos-tap0`, and CI
+creates it with `sudo` before they run. This replaces design decision 7. If
+the hosted runners turn out not to allow a tap, fall back to b and say so
+here.
 
 ### 5. One flag or two
 
@@ -405,7 +412,8 @@ tap, defaulting to `naos-tap0` and implying `--net`.
   user made, and naming it is not a burden. `--mac` stays.
 - **b**: as designed, both flags.
 
-**Decision:** open.
+**Decision:** a, on 2026-12-22. `--tap <NAME>` adds the device, and there is
+no `--net` and no default name. This replaces the flags in the design.
 
 ### 6. How the tests log in
 
@@ -423,7 +431,8 @@ a secret.
 - **c**: root with an empty password over SSH. No key handling, and an
   image that is unsafe on any network but the `/30`.
 
-**Decision:** open.
+**Decision:** a, on 2026-12-22. The image build makes a test key pair in
+`testdata/` if there is none, and the image carries the public half.
 
 ## File Changes
 
@@ -432,7 +441,7 @@ a secret.
 | `crates/naos-linux/src/virtio/net.rs` | Create | The virtio-net device: queues, header, feature bit, MAC, transmit and receive. |
 | `crates/naos-linux/src/virtio/net/tap.rs` | Create | Attach to a tap through `/dev/net/tun`; non-blocking frame read and write. |
 | `crates/naos-linux/src/virtio/device.rs` | Modify | Let a device have the event loop watch an fd that is not an eventfd. |
-| `crates/naos-linux/src/virtio/notify.rs` | Modify | Register that fd as open question 2 decides; stop clearing it for the device. |
+| `crates/naos-linux/src/virtio/notify.rs` | Modify | Register that fd, edge-triggered for the tap; stop clearing it for the device. |
 | `crates/naos-linux/src/virtio/block.rs`, `block/uring.rs` | Modify | Clear the completion eventfd in the device. |
 | `crates/naos-linux/src/main.rs` | Modify | The tap flag and `--mac`; the `ip=` parameter; push the device after the disk. |
 | `scripts/build-test-kernel-x86_64.sh` | Modify | Networking, `VIRTIO_NET`, `IP_PNP`, `UNIX98_PTYS`. |
@@ -440,7 +449,7 @@ a secret.
 | `scripts/naos-net.sh` | Create | `up`, `down` and `nat` for the tap. |
 | `justfile` | Modify | `net-up`, `net-down`. |
 | `crates/naos-linux/tests/net_e2e.rs` | Create | Ping and SSH against a real guest. |
-| `.github/workflows/ci.yml` | Modify | New cache keys; the tap, if open question 4 is decided as a. |
+| `.github/workflows/ci.yml` | Modify | New cache keys; create the tap before the tests. |
 | `DEVELOPMENT.md`, `CLAUDE.md` | Modify | Networking and SSH; the new modules. |
 
 ## Testing Plan

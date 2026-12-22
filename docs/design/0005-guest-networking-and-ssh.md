@@ -361,6 +361,10 @@ the VMM rather than hand-written by the user.
 No changes to the existing interface: with none of the above flags, existing
 invocations are byte-for-byte unchanged and no tap is opened.
 
+*Changed on 2026-12-22:* there is one flag, `--tap <NAME>`, which adds the
+device, as `--drive <PATH>` adds the disk. `--net` and the default tap name
+are gone. See IMPL-0005, open question 5.
+
 ## Data Model
 
 **Guest physical layout.** The existing MMIO device region gains a second,
@@ -534,6 +538,10 @@ Approved. Option **a** is the recommendation; **b** onward are alternatives;
 - **other.** *(write-in)*
 
 **Decision:** a — keep the SSH end-to-end test a documented manual / self-hosted gate (needs /dev/kvm + tap + a booting VM), consistent with the KVM-gated tests.
+
+*Changed on 2026-12-22:* the network tests run in CI. GitHub's hosted
+runners boot real guests under KVM and have `sudo`, so CI creates the tap
+before the tests. See IMPL-0005, open question 4.
 
 ## References
 
