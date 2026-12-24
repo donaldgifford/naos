@@ -33,6 +33,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Connect the network card to a tap, and SSH into the guest
 - Define a VM in one place, from flags or a JSON file
 - Give naos-net.sh a tap name and a host address
+- A control socket, and a VM that pauses, resumes and stops on request
 
 ### Bug Fixes
 

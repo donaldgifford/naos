@@ -163,7 +163,6 @@ impl MutEventSubscriber for QueueNotifier {
 
 #[cfg(test)]
 pub mod tests {
-    use std::sync::atomic::AtomicBool;
     use std::sync::{Arc, Mutex};
     use std::thread;
     use std::time::{Duration, Instant};
@@ -230,7 +229,7 @@ pub mod tests {
         let exit_evt = exit_event().unwrap();
         let subscriber: Subscriber = Arc::new(Mutex::new(notifier));
         let event_loop =
-            event_loop::spawn(exit_evt.try_clone().unwrap(), vec![subscriber]).unwrap();
+            event_loop::spawn_alone(exit_evt.try_clone().unwrap(), vec![subscriber]).unwrap();
         body();
         exit_evt.write(1).unwrap();
         event_loop.join().unwrap().unwrap();
@@ -464,7 +463,7 @@ pub mod tests {
 
         with_event_loop(notifier, || {
             let serial = Mutex::new(crate::serial::create(Box::new(std::io::stdout())).unwrap());
-            crate::vcpu::run(&mut vcpu, &serial, &bus, &AtomicBool::new(false)).unwrap();
+            crate::vcpu::run(&mut vcpu, &serial, &bus, &crate::vcpu::Gate::default()).unwrap();
             // The two kicks are separate eventfds, so their order on the
             // event loop is not fixed.
             let deadline = Instant::now() + Duration::from_secs(5);

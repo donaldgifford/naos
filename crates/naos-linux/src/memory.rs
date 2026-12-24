@@ -106,7 +106,7 @@ pub fn register(vm: &VmFd, guest_mem: &GuestMemoryMmap) -> Result<()> {
     };
 
     // SAFETY: The memory region is valid (mmap succeeded), properly aligned,
-    // and will outlive the VM because GuestMemoryMmap is owned by the Vmm
+    // and will outlive the VM because GuestMemoryMmap is owned by the Vm
     // struct alongside the VmFd.
     unsafe { vm.set_user_memory_region(mem_region) }
         .context("KVM_SET_USER_MEMORY_REGION failed")?;

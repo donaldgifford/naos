@@ -107,6 +107,22 @@ pub trait VirtioDevice: Send {
         Ok(false)
     }
 
+    /// The VM is being paused: finish whatever the device has under way
+    /// that would write to the guest's memory or its queues later on, and
+    /// start nothing new. Called with the vCPUs and the event loop already
+    /// stopped, between `activate` and `reset`. May wait for the host.
+    ///
+    /// A device that does all its work inside `process_queue` and
+    /// `process_event` has nothing under way between calls, which is the
+    /// default.
+    ///
+    /// # Errors
+    ///
+    /// As for `process_queue`.
+    fn quiesce(&mut self) -> Result<()> {
+        Ok(())
+    }
+
     /// The driver reset the device. Drop the queues and anything else that
     /// came from `activate` or `ack_features`.
     fn reset(&mut self);
