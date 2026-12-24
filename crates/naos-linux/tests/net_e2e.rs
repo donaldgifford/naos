@@ -124,6 +124,36 @@ fn a_guest_has_a_network_card_with_the_mac_naos_chose() {
     assert_printed(&stdout, "mac=02:00:00:ab:cd:01");
 }
 
+// The disk is the first device whatever else there is, which is what
+// `root=/dev/vda` and the slot it is announced at rely on.
+#[test]
+fn a_disk_comes_before_the_network_card() {
+    if !can_run() {
+        return;
+    }
+    let image = rootfs_image_path();
+    if !image.exists() {
+        eprintln!("skipping net_e2e: no disk image at {}", image.display());
+        return;
+    }
+    // Where each one's `device` link leads. The image has no `readlink`.
+    let script = "mount -t sysfs sysfs /sys && echo disk=$(cd /sys/block/vda/device; pwd -P)= \
+                  && echo card=$(cd /sys/class/net/eth0/device; pwd -P)=; reboot -f";
+    let stdout = run_guest(&["--drive", image.to_str().unwrap()], script);
+    assert!(
+        stdout
+            .lines()
+            .any(|l| l.starts_with("disk=") && l.ends_with("/virtio0=")),
+        "{stdout}"
+    );
+    assert!(
+        stdout
+            .lines()
+            .any(|l| l.starts_with("card=") && l.ends_with("/virtio1=")),
+        "{stdout}"
+    );
+}
+
 // naos puts the guest's address on the kernel command line, so the guest is
 // on the network with nothing set up inside it.
 #[test]

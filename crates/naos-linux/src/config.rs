@@ -823,6 +823,43 @@ mod tests {
         assert_eq!(devices.len(), 1);
         // 2 is a block device (VIRTIO_ID_BLOCK).
         assert_eq!(devices[0].device_type(), 2);
+        drop(devices);
+
+        // The disk is served the way the definition says. Only the
+        // `io_uring` engine has an event of its own for the event loop, and
+        // only direct I/O opens the image with `O_DIRECT`.
+        fs::write(&image, vec![0_u8; 4096]).unwrap();
+        let open_flags = || {
+            fs::read_dir("/proc/self/fd")
+                .unwrap()
+                .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+                .filter(|fd| fs::read_link(fd).is_ok_and(|target| target == image))
+                .map(|fd| {
+                    let name = fd.file_name().unwrap().to_str().unwrap();
+                    let info = fs::read_to_string(format!("/proc/self/fdinfo/{name}")).unwrap();
+                    let flags = info.lines().find_map(|line| line.strip_prefix("flags:"));
+                    i32::from_str_radix(flags.unwrap().trim(), 8).unwrap()
+                })
+                .collect::<Vec<_>>()
+        };
+        for (engine, cache) in [
+            ("sync", "buffered"),
+            ("uring", "buffered"),
+            ("sync", "direct"),
+            ("uring", "direct"),
+        ] {
+            let json = format!(
+                r#"{{"kernel": "/k", "drive": {{"path": {:?}, "engine": "{engine}", "cache": "{cache}"}}}}"#,
+                image.to_str().unwrap()
+            );
+            let devices = VmConfig::from_json(&json).unwrap().devices().unwrap();
+            assert_eq!(devices[0].event().is_some(), engine == "uring", "{engine}");
+            let flags = open_flags();
+            assert!(!flags.is_empty(), "the image is not open");
+            for flags in flags {
+                assert_eq!(flags & libc::O_DIRECT != 0, cache == "direct", "{cache}");
+            }
+        }
         fs::remove_file(&image).unwrap();
 
         // An image that is not there is an error that names it, and it is

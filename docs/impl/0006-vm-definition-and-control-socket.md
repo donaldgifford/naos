@@ -232,7 +232,7 @@ destination. No socket yet. One pull request.
   overriding it; with a file console, the file holds the boot log and the
   terminal's settings (on a pty) never change; two guests on two taps,
   each reached by SSH while the other runs.
-- [ ] Deliberately break each new rule and each field's wiring, and check
+- [x] Deliberately break each new rule and each field's wiring, and check
   that a test catches it.
 - [x] `DEVELOPMENT.md`: the definition file with an example, the console
   file, running two guests. `CLAUDE.md`: `config.rs`.
