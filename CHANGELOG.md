@@ -108,6 +108,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - The control socket and its requests
 - What the review and the repeated runs of phase 2 found
 - What a VM owns and what gives it back
+- The two rules, the states, and what Phase 4 found
 
 ### Testing
 

@@ -1,7 +1,7 @@
 ---
 id: IMPL-0006
 title: "VM definition and control socket"
-status: Draft
+status: Completed
 author: Donald Gifford
 created: 2026-12-24
 ---
@@ -61,7 +61,7 @@ overrides the file, and ADR-0011 accepted first.
   of the definition.
 - A control thread that owns a Unix socket and the VM's life.
 - The requests `info`, `pause`, `resume`, `stop`, `shutdown`, `create`,
-  `boot`, `reboot` and `delete`, and the `ctl` client for them.
+  `start`, `reboot` and `delete`, and the `ctl` client for them.
 - Teardown of a VM without the process exiting, with a test that counts
   what is left.
 - The one-shot rule, enforced, and `--reusable`.
@@ -511,40 +511,150 @@ one-shot rule becomes something the VMM enforces. One pull request.
 <!--docz:tasks:start-->
 #### Tasks
 
-- [ ] One function creates a VM, and it alone checks the rule: a one-shot
+- [x] One function creates a VM, and it alone checks the rule: a one-shot
   VMM that has been given a VM refuses another.
-- [ ] `--kernel` stops being required. Starting with neither a definition
+  *As built:* `Control::create` keeps a count. No request can reach the
+  count's check in a one-shot VMM, since `delete` is refused there first:
+  it is the second of two defences, and a unit test empties the slot by
+  hand to show that it holds alone.
+- [x] `--kernel` stops being required. Starting with neither a definition
   nor `--api-socket` is an error that says so.
-- [ ] `--reusable`. It requires `--api-socket`: a reusable VMM with no
+  *As built:* a flag that describes a VM (`--mem`, `--tap` and the rest)
+  given with neither `--kernel` nor `--config` is also an error, which
+  names the flag, and is not dropped without a word.
+- [x] `--reusable`. It requires `--api-socket`: a reusable VMM with no
   socket could never be told to end.
-- [ ] `create` (the definition in the request), `boot`, `reboot` and
+- [x] `create` (the definition in the request), `start`, `reboot` and
   `delete`, each allowed only in the states and under the rule the design
   gives.
-- [ ] When the guest stops in a reusable VMM: a reset builds and boots it
+  *As built:* `boot` became `start`, and `delete` is allowed on a created
+  VM too. See the notes below.
+- [x] When the guest stops in a reusable VMM: a reset builds and starts it
   again; a halt leaves it stopped, with the process running.
-- [ ] `ctl create <FILE>` and the other three.
-- [ ] Remove `--test-rebuilds`. Move the leak test to `--reusable` and
+- [x] `ctl create <FILE>` and the other three.
+- [x] Remove `--test-rebuilds`. Move the leak test to `--reusable` and
   `reboot`.
-- [ ] Unit tests: the state machine's table gains the four requests and
+  *As built:* the nine leak tests of Phase 3 run on `--reusable` with a
+  guest that resets itself, and a tenth uses `reboot` from the socket,
+  half of them on a paused guest.
+- [x] Unit tests: the state machine's table gains the four requests and
   both rules.
-- [ ] Guest tests, reusable: `reboot -f` in the guest comes back in the
+- [x] Guest tests, reusable: `reboot -f` in the guest comes back in the
   same process with its disk's contents; `reboot` from the socket does the
   same; `poweroff -f` leaves a stopped VM and a living process; `delete`
-  then `create` with a different definition boots the second VM; start
-  empty, `create`, `boot`.
-- [ ] Guest tests, one-shot: a second `create`, `reboot` and `delete` are
+  then `create` with a different definition starts the second VM; start
+  empty, `create`, `start`.
+- [x] Guest tests, one-shot: a second `create`, `reboot` and `delete` are
   refused and change nothing; the guest's reset ends the process; start
   empty takes exactly one VM.
-- [ ] The terminal: a reusable VMM on a terminal leaves it as it found it
+- [x] The terminal: a reusable VMM on a terminal leaves it as it found it
   between VMs and at the end.
-- [ ] Deliberate breakages of the rule's check and of each request's state
+  *As built:* checked after a guest's halt, `delete`, `create`, `stop`
+  and Ctrl-a x, and raw again in each new guest, across `reboot` and the
+  guest's own reset too.
+- [x] Deliberate breakages of the rule's check and of each request's state
   check, each caught.
-- [ ] An independent review of the whole change before the pull request.
-- [ ] `DEVELOPMENT.md`: the two rules and when to use which. `CLAUDE.md`.
+  *As run:* see the notes below for the count and for what was not caught.
+- [x] An independent review of the whole change before the pull request.
+- [x] `DEVELOPMENT.md`: the two rules and when to use which. `CLAUDE.md`.
   Mark this plan Completed and DESIGN-0006 Implemented, and note in
   ADR-0007 what is now answered.
 
 <!--docz:tasks:end-->
+
+#### Notes: what changed from the design, and what the checks found
+
+**The vocabulary changed while this phase was built**, at the author's
+direction, and DESIGN-0006 carries a dated note of it:
+
+- The requests that act on a VM are `create`, `start`, `stop` and
+  `delete`. `boot` was renamed.
+- Each has a state under way and a state done: `creating`/`created`,
+  `starting`/`running`, `stopping`/`stopped`, `deleting`/`deleted`.
+- `info` has a `status`, `none` or `error`, with the error's text.
+- `delete` is allowed on a created VM. The review found that a reusable
+  VMM whose VM could not be started was otherwise stuck with it.
+- The API thread answers `info`, from a report the control thread writes
+  at every change, and does not wait for the control thread to answer
+  the requests it passes on. That is what lets a client see `starting`:
+  the control thread cannot answer while it is the one starting.
+
+**What the independent review found.** No sequence of requests, guest
+events and signals that gives a wrong state, a hang, a leak, a terminal
+left raw, or a second VM in a one-shot process. It did find:
+
+- A `reboot` whose start fails leaves the VM stopped, and its error did
+  not say so. It does now, and `info` reports it as status `error`.
+- Tests that were missing, each since added: a signal to a reusable VMM
+  in each of its states, `stop` of a guest that keeps resetting, a start
+  that fails after a stop, and the terminal across `reboot` and a reset.
+- The leak tests' measurement could fail when one of the kernel's
+  `io_uring` workers ended between being listed and being looked at, and
+  their `pause` could arrive at a guest that had just reset. Both are
+  tolerated now. The first failed once here before it was.
+
+**Found while reading the code again before the review:** the control
+loop took several events from one wait. Acting on the first can stop a
+VM and start another, and a reset that was collected with it would then
+have been taken for the new VM's. The loop takes one event at a time.
+No test reproduces that race.
+
+**Three behaviours that are choices, and could be made the other way:**
+
+- A VM thread that fails (a vCPU exit naos does not handle, or the event
+  loop failing) ends a reusable VMM with an error, as it ends a one-shot
+  one. It could now leave a stopped VM with status `error` and a living
+  process.
+- Ctrl-a x ends a reusable VMM, and not only its guest. It is the way out
+  for whoever is at the terminal. The design's table says `stop` ends the
+  VM "as Ctrl-a x does", which for a reusable VMM is no longer true.
+- A one-shot VMM refuses `delete` of a VM it has not started. With that VM
+  gone it could take no other, so the request would only be a slower
+  `shutdown`.
+
+**What the tests do not catch.** Fifty-nine deliberate
+breakages of this phase's code were each applied alone and the whole
+suite run: the rule's checks, every arm of the state table, what each
+request does, the status and the report, the API thread, and starting
+with no VM. Fifty-five were caught. The four that were not:
+
+- *Several events taken from one wait*, and *a stopped VM's events left
+  in the epoll set*. Each is a defence against the same thing, an event
+  of a VM that has gone reaching the one after it, and the other covers
+  for it. Removing both needs a reset and a request in the same instant
+  to show.
+- *`stop` honouring a reset the guest had asked for.* The test stops a
+  guest that resets over and over, five times, and passes unless the stop
+  lands in the moment between the vCPU's reset and the control loop
+  hearing of it. It did not in these runs.
+- *`stop` not saying `stopping`.* Nothing looks at `info` while a VM's
+  threads are being joined: a test would have to make a join slow.
+
+An earlier run found one more, since closed: `ctl create` checked the
+definition's rules itself, and nothing noticed when it did not, because
+naos checks them when it takes the definition. The client's check is
+gone, and a test shows that naos refuses.
+
+**What repeating a test found.** The first version of the report was
+answered by an API thread that waited for the control thread's answer to
+each request it passed on. So it could not answer `info` during the very
+requests that have a state under way, and the test of it failed in 36 of
+500 runs, whenever the request it was waiting behind got there first. The
+API thread no longer waits: a client whose request is with the control
+thread is left unread until the answer comes back, which keeps one
+client's answers in the order of its requests, and the others are served
+meanwhile. The API tests then passed 150 times over, and the control and
+rebuild guest tests twelve.
+
+**Limits.**
+
+- `creating` and `deleting` are over within microseconds here: storing a
+  definition and forgetting one. They are in the protocol so that the four
+  requests are alike, and a test that reads the report from another thread
+  sees `starting`; nothing sees the other two outside a unit test.
+- The line protocol is still not stable and has no version.
+- `ctl` waits thirty seconds for an answer. A start that took longer
+  would go on, with `ctl` saying it had no answer.
 
 <!--docz:criteria:start-->
 #### Success Criteria
