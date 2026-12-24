@@ -96,6 +96,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Decide IMPL-0006's last two questions and answer the device-thread one
 - Keep IMPL-0006 out of the way of more vCPUs and device threads
 - Review ADR-0007 as a two-layer control proposal
+- Record where ADR-0007's questions stand; it stays Proposed
 
 ### Testing
 

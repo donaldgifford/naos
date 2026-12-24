@@ -31,7 +31,7 @@ Proposed
 > booted through M4 and the process model was decided. Both are now true
 > (IMPL-0005 is complete; [[0011-one-process-per-vm]] is accepted). The
 > text below is the proposal as it stands after that review. It stays
-> Proposed until the open questions at the end are answered.
+> Proposed, by choice, until the manager is closer to being built.
 
 ## Context
 
@@ -50,7 +50,8 @@ Since this record was first written:
   per-VM control surface: a JSON definition file, and a Unix socket
   speaking one JSON object per line.
 - The author set out where the project is going: naos is the project, made
-  of several crates. The VMM is one. A **manager** runs and supervises the
+  of several crates. The VMMs are `naos-linux` and `naos-macos`, one for
+  each host. A **manager** runs and supervises the
   VMM processes and offers an API over **ConnectRPC**. A command-line
   client talks to the manager directly, and later an API service and a web
   interface do.
@@ -142,7 +143,8 @@ after the per-VM socket exists.
 
 Each question has lettered options. **a** is the recommendation, the
 others are alternatives, and **other** is for an answer not listed.
-Nothing here is decided.
+The answers below were given on 2026-12-24. They say where things stand,
+and they are not final while this record is Proposed.
 
 ### 1. What to do with this record
 
@@ -154,7 +156,7 @@ Nothing here is decided.
 - **c.** Leave it Proposed until the manager is designed.
 - **other:**
 
-**Decision:**
+**Decision:** c, on 2026-12-24. It stays Proposed until we are ready to accept it.
 
 ### 2. The manager's API protocol
 
@@ -175,7 +177,7 @@ from the same handlers.
 - **c.** HTTP and JSON, written by hand. No schema, no generated clients.
 - **other:**
 
-**Decision:**
+**Decision:** a for now, on 2026-12-24. Not final: this record is not accepted.
 
 ### 3. What the manager speaks to a VMM
 
@@ -187,7 +189,7 @@ from the same handlers.
   stack and an async runtime in the VMM.
 - **other:**
 
-**Decision:**
+**Decision:** a for now, on 2026-12-24, noting that it needs more investigation and research before the manager is designed.
 
 ### 4. The manager's language
 
@@ -198,7 +200,7 @@ from the same handlers.
   a schema that the VMM then also has to read.
 - **other:**
 
-**Decision:**
+**Decision:** a, on 2026-12-24. Rust by preference. If ConnectRPC turns out not to suit Rust, the protocol is what gets looked at again, later.
 
 ### 5. How VMMs outlive the manager
 
@@ -213,12 +215,12 @@ from the same handlers.
   it gives up the first of the manager's three properties.
 - **other:**
 
-**Decision:**
+**Decision:** a, on 2026-12-24.
 
 ### 6. Crate names
 
-The author's picture has `naos-vmm` as the VMM. Today the VMM is
-`naos-linux`, and [[0009-naos-vmm-hypervisor-abstraction-layer]] uses the
+When this question was asked the author's picture had `naos-vmm` as the
+VMM. Today the VMM is `naos-linux`, and [[0009-naos-vmm-hypervisor-abstraction-layer]] uses the
 name `naos-vmm` for something else: the hypervisor trait to be extracted
 once a macOS backend exists.
 
@@ -233,7 +235,7 @@ once a macOS backend exists.
   the VMM binary.
 - **other:**
 
-**Decision:**
+**Decision:** other, on 2026-12-24. `naos-vmm` is left alone and keeps the meaning ADR-0009 gives it. The VMMs are `naos-linux` and `naos-macos`, one for each host, and are not renamed.
 
 ### 7. When the manager is designed
 
@@ -243,7 +245,7 @@ once a macOS backend exists.
 - **c.** Now, beside IMPL-0006's Phase 1.
 - **other:**
 
-**Decision:**
+**Decision:** other, on 2026-12-24. Before or after IMPL-0006 by preference; in the middle of it if it has to be.
 
 ## References
 
