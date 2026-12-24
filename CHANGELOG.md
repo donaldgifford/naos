@@ -90,6 +90,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Draft DESIGN-0006, VM definition and control socket
 - Redo DESIGN-0006 from the docz template
 - Accept ADR-0011 and record the decisions in DESIGN-0006
+- Draft IMPL-0006, the plan for the VM definition and control socket
 
 ### Testing
 
