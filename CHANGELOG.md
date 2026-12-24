@@ -112,6 +112,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Check the link's flags, not its state line
 - Show the SSH server's log when it cannot be reached
 - Test net-nat with a guest and a second network namespace
+- Boot guests from a definition file, with a file console, and two at once
 
 ### Miscellaneous Tasks
 

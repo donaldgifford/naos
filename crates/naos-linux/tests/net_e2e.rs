@@ -32,9 +32,16 @@ const TEST_TAP: &str = "naos-tap0";
 const HOST_ADDRESS: &str = "10.0.15.1";
 const GUEST_ADDRESS: &str = "10.0.15.2";
 
-/// Whether the test tap exists.
-fn tap_exists() -> bool {
-    let name = std::ffi::CString::new(TEST_TAP).expect("no zero byte in the name");
+/// A second tap, for a second guest: `just net-up naos-tap1 10.0.15.5/30`
+/// makes it. The addresses are the host's end and the one left for the
+/// guest.
+const SECOND_TAP: &str = "naos-tap1";
+const SECOND_HOST_ADDRESS: &str = "10.0.15.5";
+const SECOND_GUEST_ADDRESS: &str = "10.0.15.6";
+
+/// Whether the tap called `tap` exists.
+fn tap_exists(tap: &str) -> bool {
+    let name = std::ffi::CString::new(tap).expect("no zero byte in the name");
     // SAFETY: `name` is a valid C string, read during the call only.
     let index = unsafe { libc::if_nametoindex(name.as_ptr()) };
     index != 0
@@ -52,7 +59,7 @@ fn can_run() -> bool {
         );
         return false;
     }
-    if !tap_exists() {
+    if !tap_exists(TEST_TAP) {
         eprintln!("skipping net_e2e: no tap called {TEST_TAP}; make one with `just net-up`");
         return false;
     }
@@ -252,14 +259,21 @@ impl Guest {
     /// so that its own `/init` runs, and wait for its SSH server. `flags`
     /// say what to boot from.
     fn boot(flags: &[&str]) -> Self {
+        let kernel = kernel_path();
+        let mut args = vec!["--kernel", kernel.to_str().unwrap(), "--tap", TEST_TAP];
+        args.extend_from_slice(flags);
+        Self::start(&args, GUEST_ADDRESS)
+    }
+
+    /// Start naos with `args` and nothing else, and wait for the SSH
+    /// server of the guest they define, which is at `address`.
+    fn start(args: &[&str], address: &str) -> Self {
         let mut naos = Command::new("timeout")
             // Below nextest's limit, so that a guest that hangs is stopped
             // here and its console is seen.
             .arg(GUEST_TIMEOUT_SECS)
             .arg(env!("CARGO_BIN_EXE_naos-linux"))
-            .args(["--kernel", kernel_path().to_str().unwrap()])
-            .args(["--tap", TEST_TAP])
-            .args(flags)
+            .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -278,7 +292,7 @@ impl Guest {
             console: Some(console),
         };
 
-        let address: SocketAddr = format!("{GUEST_ADDRESS}:22").parse().unwrap();
+        let address: SocketAddr = format!("{address}:22").parse().unwrap();
         let deadline = Instant::now() + Duration::from_secs(20);
         while TcpStream::connect_timeout(&address, Duration::from_millis(200)).is_err() {
             if Instant::now() > deadline || guest.naos.try_wait().unwrap().is_some() {
@@ -294,8 +308,15 @@ impl Guest {
     }
 }
 
-/// Run `command` in the guest over SSH, with `input` as its standard input.
+/// Run `command` in the guest on the test tap over SSH, with `input` as its
+/// standard input.
 fn ssh(command: &str, input: &[u8]) -> Output {
+    ssh_to(GUEST_ADDRESS, command, input)
+}
+
+/// Run `command` over SSH in the guest at `address`, with `input` as its
+/// standard input.
+fn ssh_to(address: &str, command: &str, input: &[u8]) -> Output {
     {
         let mut ssh = Command::new("ssh")
             // Nothing from the user's own configuration or known hosts:
@@ -312,7 +333,7 @@ fn ssh(command: &str, input: &[u8]) -> Output {
             .args(["-o", "LogLevel=ERROR"])
             .arg("-i")
             .arg(test_key())
-            .arg(format!("root@{GUEST_ADDRESS}"))
+            .arg(format!("root@{address}"))
             .arg(command)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -447,4 +468,83 @@ fn ssh_into_a_guest_booted_from_a_disk() {
     std::fs::copy(&image, &copy).unwrap();
     ssh_into_a_guest(&["--drive", copy.to_str().unwrap()]);
     let _ = std::fs::remove_file(&copy);
+}
+
+// Two guests at once, each on a tap and a network of its own: the second
+// guest's address is not the default, and comes from a definition file.
+// Each answers at its own address while the other runs, and goes on
+// answering when the other has stopped.
+#[test]
+fn two_guests_on_two_taps_each_answer_ssh_while_the_other_runs() {
+    if !can_run_ssh() {
+        return;
+    }
+    if !tap_exists(SECOND_TAP) {
+        eprintln!(
+            "skipping net_e2e: no tap called {SECOND_TAP}; \
+             make one with `just net-up {SECOND_TAP} {SECOND_HOST_ADDRESS}/30`"
+        );
+        return;
+    }
+    let initramfs = busybox_initramfs_path();
+    let definition = serde_json::json!({
+        "kernel": kernel_path(),
+        "initramfs": initramfs,
+        "net": {
+            "tap": SECOND_TAP,
+            "address": format!("{SECOND_GUEST_ADDRESS}/30"),
+            "gateway": SECOND_HOST_ADDRESS,
+        },
+    });
+    let file = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("net_e2e_second_guest.json");
+    std::fs::write(&file, definition.to_string()).unwrap();
+
+    let first = Guest::boot(&["--initramfs", initramfs.to_str().unwrap()]);
+    let second = Guest::start(&["--config", file.to_str().unwrap()], SECOND_GUEST_ADDRESS);
+
+    // Each guest has the address it was reached at and the gateway of its
+    // own link, and keeps what was written to it and not to the other.
+    let links = [
+        (GUEST_ADDRESS, HOST_ADDRESS, "first"),
+        (SECOND_GUEST_ADDRESS, SECOND_HOST_ADDRESS, "second"),
+    ];
+    for (guest, host, name) in links {
+        let command = format!("ip -4 -o addr show eth0; ip route; echo {name} > /who");
+        let output = ssh_to(guest, &command, b"");
+        assert!(output.status.success(), "{name}: {}", describe(&output));
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains(&format!("inet {guest}/30")), "{stdout}");
+        assert!(
+            stdout.contains(&format!("default via {host} dev eth0")),
+            "{stdout}"
+        );
+    }
+    for (guest, _, name) in links {
+        let output = ssh_to(guest, "cat /who", b"");
+        assert!(output.status.success(), "{name}: {}", describe(&output));
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), name);
+    }
+
+    // Data through both at once.
+    let sent = noise(1024 * 1024);
+    std::thread::scope(|scope| {
+        for (guest, _, name) in links {
+            let sent = &sent;
+            scope.spawn(move || {
+                let output = ssh_to(guest, "cat", sent);
+                assert!(output.status.success(), "{name}: {:?}", output.status);
+                assert!(output.stdout == *sent, "{name}: the copy came back changed");
+            });
+        }
+    });
+
+    // One stops, and the other is still there.
+    let console = first.stop();
+    assert!(!console.contains("Kernel panic"), "{console}");
+    let output = ssh_to(SECOND_GUEST_ADDRESS, "cat /who", b"");
+    assert!(output.status.success(), "{}", describe(&output));
+    assert_eq!(output.stdout, b"second\n", "{}", describe(&output));
+    let console = second.stop();
+    assert!(!console.contains("Kernel panic"), "{console}");
+    let _ = std::fs::remove_file(&file);
 }

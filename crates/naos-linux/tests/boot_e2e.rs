@@ -518,11 +518,21 @@ struct Console {
     unread: Vec<u8>,
     /// Everything received, for failure messages.
     transcript: Vec<u8>,
+    /// The terminal's settings before naos started.
+    at_start: TerminalSettings,
     deadline: Instant,
 }
 
 /// The parts of a terminal's settings that raw mode changes.
-fn terminal_settings(terminal: &OwnedFd) -> impl PartialEq + std::fmt::Debug + use<> {
+type TerminalSettings = (
+    libc::tcflag_t,
+    libc::tcflag_t,
+    libc::tcflag_t,
+    libc::tcflag_t,
+    [libc::cc_t; libc::NCCS],
+);
+
+fn terminal_settings(terminal: &OwnedFd) -> TerminalSettings {
     let mut termios = std::mem::MaybeUninit::<libc::termios>::uninit();
     // SAFETY: tcgetattr writes a whole termios through the pointer when it
     // returns 0.
@@ -560,6 +570,7 @@ impl Console {
             )
         };
 
+        let at_start = terminal_settings(&terminal);
         let stdio = || Stdio::from(terminal.try_clone().unwrap());
         let naos = Command::new(env!("CARGO_BIN_EXE_naos-linux"))
             .args(["--kernel", kernel.to_str().unwrap()])
@@ -589,6 +600,7 @@ impl Console {
             output,
             unread: Vec::new(),
             transcript: Vec::new(),
+            at_start,
             deadline: Instant::now() + Duration::from_secs(GUEST_TIMEOUT_SECS.parse().unwrap()),
         }
     }
@@ -641,6 +653,75 @@ impl Console {
     }
 }
 
+// With the console in a file naos has nothing to do with the terminal it
+// was started from: it does not change its settings, read its keys, or
+// print the guest's output on it.
+#[test]
+fn a_console_in_a_file_leaves_the_terminal_and_its_keys_alone() {
+    let kernel = kernel_path();
+    let initramfs = busybox_initramfs_path();
+    if !kvm_accessible() || !kernel.exists() || !initramfs.exists() {
+        eprintln!(
+            "skipping boot_e2e: needs /dev/kvm access, a kernel at {}, and an initramfs at {}",
+            kernel.display(),
+            initramfs.display()
+        );
+        return;
+    }
+    let log = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("boot_e2e_console.log");
+    let _ = std::fs::remove_file(&log);
+    let logged = || std::fs::read_to_string(&log).unwrap_or_default();
+
+    // The guest waits two seconds for a line from its console, and says
+    // what it got.
+    let script = "echo guest-is-ready; read -t 2 line; echo input=[$line]; reboot -f";
+    let cmdline =
+        format!("console=ttyS0 reboot=k panic=1 pci=off rdinit=/bin/sh -- -c \"{script}\"");
+    let mut console = Console::boot(
+        &kernel,
+        &[
+            "--initramfs",
+            initramfs.to_str().unwrap(),
+            "--cmdline",
+            &cmdline,
+            "--console",
+            &format!("file:{}", log.display()),
+        ],
+    );
+
+    while !logged().contains("guest-is-ready\r\n") {
+        if Instant::now() > console.deadline {
+            console.fail(&format!(
+                "the guest never got ready\n--- file ---\n{}",
+                logged()
+            ));
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    // While the guest runs the terminal is as it was.
+    assert_eq!(terminal_settings(&console.terminal), console.at_start);
+    // With the terminal as the console this line would reach the guest.
+    console.type_keys(b"marco\r");
+
+    let status = console.wait();
+    assert!(status.success(), "{status:?}\n--- file ---\n{}", logged());
+    assert_eq!(terminal_settings(&console.terminal), console.at_start);
+
+    // The whole boot is in the file, and the guest was typed nothing.
+    let logged = logged();
+    assert!(logged.contains("Linux version"), "{logged}");
+    assert!(logged.contains("input=[]"), "{logged}");
+
+    // The terminal shows the typed line, which the terminal itself echoes,
+    // and nothing from the guest or from naos.
+    while let Ok(chunk) = console.output.recv_timeout(Duration::from_millis(200)) {
+        console.transcript.extend(&chunk);
+    }
+    let shown = String::from_utf8_lossy(&console.transcript);
+    assert_eq!(shown.trim(), "marco", "{shown:?}");
+    let _ = std::fs::remove_file(&log);
+}
+
 // A whole interactive session: type at the shell, interrupt a program with
 // Ctrl-C, and leave with Ctrl-a x from a guest that is still running.
 #[test]
@@ -657,7 +738,7 @@ fn a_terminal_session_types_commands_and_quits_with_ctrl_a_x() {
     }
 
     let mut console = Console::boot(&kernel, &["--initramfs", initramfs.to_str().unwrap()]);
-    let cooked = terminal_settings(&console.terminal);
+    let cooked = console.at_start;
 
     console.wait_for("built-in shell");
     console.wait_for("# ");

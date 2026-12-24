@@ -132,10 +132,13 @@ jobs:
       # The script calls sudo itself and makes the tap the runner user's.
       # Two unit tests also need a raw socket, which the runner user cannot
       # open, and they skip here.
-      - name: Make the test tap
+      # The second tap is for the test that runs two guests at once.
+      - name: Make the test taps
         run: |
           ./scripts/naos-net.sh up
+          ./scripts/naos-net.sh up naos-tap1 10.0.15.5/30
           ip -brief address show naos-tap0
+          ip -brief address show naos-tap1
       - name: Run tests
         run: just test
       # After the tests: this takes the tap away when it is done.
@@ -184,10 +187,13 @@ jobs:
       # The script calls sudo itself and makes the tap the runner user's.
       # Two unit tests also need a raw socket, which the runner user cannot
       # open, and they skip here.
-      - name: Make the test tap
+      # The second tap is for the test that runs two guests at once.
+      - name: Make the test taps
         run: |
           ./scripts/naos-net.sh up
+          ./scripts/naos-net.sh up naos-tap1 10.0.15.5/30
           ip -brief address show naos-tap0
+          ip -brief address show naos-tap1
       - name: Generate coverage
         run: just coverage
       - name: Upload coverage
