@@ -26,6 +26,15 @@ readonly NET="${REPO_ROOT}/scripts/naos-net.sh"
 readonly KERNEL="${REPO_ROOT}/testdata/vmlinux"
 readonly INITRAMFS="${REPO_ROOT}/testdata/initramfs.cpio.gz"
 readonly TAP="naos-tap0"
+# A second tap, to check that the two do not disturb each other.
+readonly TAP2="naos-tap1"
+readonly HOST2="10.0.15.9"
+# Two addresses for its guest. The host remembers a guest's ping as a
+# connection for half a minute, and decides on NAT only for a new one. So
+# the ping that must fail comes from one address, and those that must
+# succeed from the other.
+readonly GUEST2_BEFORE="10.0.15.10/29"
+readonly GUEST2="10.0.15.11/29"
 readonly VETH="naos-test0"
 readonly VETH_OUTSIDE="naos-test1"
 readonly HOST_OUTSIDE="192.0.2.1/24"
@@ -54,6 +63,7 @@ cleanup() {
   fi
   ip link delete dev "${VETH}" 2>/dev/null || true
   "${NET}" down 2>/dev/null || true
+  "${NET}" down "${TAP2}" 2>/dev/null || true
   if [[ -n "${forwarding_before}" ]]; then
     sysctl -q -w "net.ipv4.ip_forward=${forwarding_before}" || true
   fi
@@ -64,11 +74,18 @@ forwarding() {
 }
 
 # Boot a guest that pings the outside address, and print "yes" or "no".
+# With arguments, they are the guest's network card in place of the first
+# tap's.
+#   guest_reaches_outside [naos flags...]
 guest_reaches_outside() {
   local script="ping -c 2 -W 2 ${OUTSIDE} >/dev/null; echo ping-exit=\$?; reboot -f"
   local out
+  local -a card=(--tap "${TAP}")
+  if [[ $# -gt 0 ]]; then
+    card=("$@")
+  fi
   out="$(timeout 30 "${NAOS}" --kernel "${KERNEL}" --initramfs "${INITRAMFS}" \
-    --tap "${TAP}" \
+    "${card[@]}" \
     --cmdline "console=ttyS0 reboot=k panic=1 pci=off rdinit=/bin/sh -- -c \"${script}\"" \
     </dev/null 2>&1)" || die "the guest did not stop cleanly: ${out}"
   case "${out}" in
@@ -142,6 +159,29 @@ main() {
     expect "rules left in Docker's chain after down" 0 \
       "$(iptables -w -S DOCKER-USER | grep -c "${TAP}" || true)"
   fi
+
+  # Two taps. Each has its own rule, and taking one away leaves the other,
+  # and forwarding, as they were.
+  local -a second=(--tap "${TAP2}" --ip "${GUEST2}" --gateway "${HOST2}")
+  "${NET}" up
+  "${NET}" up "${TAP2}" "${HOST2}/29"
+  "${NET}" nat
+  expect "the second guest reaches outside with only the first's NAT" no \
+    "$(guest_reaches_outside --tap "${TAP2}" --ip "${GUEST2_BEFORE}" --gateway "${HOST2}")"
+  "${NET}" nat "${TAP2}"
+  "${NET}" nat "${TAP2}"
+  expect "masquerade rules for two taps" 2 \
+    "$(nft list table ip naos | grep -c masquerade)"
+  expect "the second guest reaches outside with NAT" yes \
+    "$(guest_reaches_outside "${second[@]}")"
+  "${NET}" down
+  expect "forwarding after the first tap is down" 1 "$(forwarding)"
+  expect "the second guest still reaches outside" yes \
+    "$(guest_reaches_outside "${second[@]}")"
+  "${NET}" down "${TAP2}"
+  expect "forwarding after both are down" 0 "$(forwarding)"
+  expect "tables left after both are down" 0 "$(nft list tables | grep -c 'ip naos$' || true)"
+  expect "taps left after both are down" 0 "$(ip -o link show | grep -c 'naos-tap' || true)"
 
   # Forwarding that was on before "nat" is not turned off by "down".
   sysctl -q -w net.ipv4.ip_forward=1

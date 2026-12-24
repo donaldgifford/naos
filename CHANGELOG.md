@@ -32,6 +32,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Add a virtio network card
 - Connect the network card to a tap, and SSH into the guest
 - Define a VM in one place, from flags or a JSON file
+- Give naos-net.sh a tap name and a host address
 
 ### Bug Fixes
 
