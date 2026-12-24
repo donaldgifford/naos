@@ -44,6 +44,7 @@ die() {
   # reason.
   err "--- nft list ruleset (forward and nat hooks) ---"
   nft list ruleset 2>&1 | grep -E 'table|hook (forward|postrouting)|policy' >&2 || true
+  iptables -w -S DOCKER-USER >&2 2>/dev/null || true
   exit 1
 }
 
@@ -137,6 +138,10 @@ main() {
   "${NET}" down
   expect "forwarding after down" 0 "$(forwarding)"
   expect "tables left after down" 0 "$(nft list tables | grep -c 'ip naos$' || true)"
+  if iptables -w -n -L DOCKER-USER >/dev/null 2>&1; then
+    expect "rules left in Docker's chain after down" 0 \
+      "$(iptables -w -S DOCKER-USER | grep -c "${TAP}" || true)"
+  fi
 
   # Forwarding that was on before "nat" is not turned off by "down".
   sysctl -q -w net.ipv4.ip_forward=1
