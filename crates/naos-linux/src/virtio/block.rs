@@ -37,6 +37,7 @@ pub mod uring;
 
 use std::fs::File;
 use std::io::{self, Read, Write};
+use std::os::fd::{AsRawFd, RawFd};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -44,7 +45,6 @@ use virtio_bindings::virtio_blk::VIRTIO_BLK_F_FLUSH;
 use virtio_bindings::virtio_ids::VIRTIO_ID_BLOCK;
 use virtio_queue::{Queue, Reader, Writer};
 use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
-use vmm_sys_util::eventfd::EventFd;
 
 use self::direct::{Alignment, GuestBytes};
 use self::engine::SyncEngine;
@@ -436,10 +436,10 @@ impl VirtioDevice for Block {
         }
     }
 
-    fn event(&self) -> Option<&EventFd> {
+    fn event(&self) -> Option<RawFd> {
         match &self.engine {
             Engine::Sync(_) => None,
-            Engine::Uring(engine) => Some(engine.uring.event()),
+            Engine::Uring(engine) => Some(engine.uring.event().as_raw_fd()),
         }
     }
 
@@ -448,6 +448,10 @@ impl VirtioDevice for Block {
         let (Engine::Uring(engine), Some(running)) = (&mut self.engine, &mut self.running) else {
             return Ok(false);
         };
+        // Before looking, not after: a completion that arrives while this
+        // looks then signals again, and is not lost. It fails when nothing
+        // was signalled, which is fine.
+        let _ = engine.uring.event().read();
         finish(running, &engine.uring.completed())?;
         // There is room again for requests that had to wait.
         start_pass(engine, running)
@@ -637,10 +641,9 @@ pub mod tests {
         assert!(!block.process_queue(0).unwrap());
         // A request the kernel was given comes back through the device's
         // eventfd, as it would on the event loop.
-        if let Some(event) = block.event().map(|event| event.try_clone().unwrap()) {
+        if let Some(event) = block.event() {
             while u16::from_le(vq.used().idx().load()) == 0 {
-                wait_for(&event);
-                event.read().unwrap();
+                wait_for(event);
                 assert!(!block.process_event().unwrap());
             }
         }
@@ -947,12 +950,11 @@ pub mod tests {
         }
         let mem = big_memory();
         let (mut block, _vq, interrupt) = uring_disk_with_reads(&mem, 100, CacheMode::Buffered);
-        let event = block.event().unwrap().try_clone().unwrap();
+        let event = block.event().unwrap();
 
         assert!(!block.process_queue(0).unwrap());
         while returned(&mem) < 100 {
-            wait_for(&event);
-            event.read().unwrap();
+            wait_for(event);
             assert!(!block.process_event().unwrap());
         }
         assert_eq!(interrupt.status(), 1);
@@ -1008,7 +1010,7 @@ pub mod tests {
         }
         let mem = big_memory();
         let (mut block, vq, _interrupt) = uring_disk_with_reads(&mem, 1, CacheMode::Buffered);
-        let event = block.event().unwrap().try_clone().unwrap();
+        let event = block.event().unwrap();
         // Not what a driver may do: the same request made available again
         // and again while it is still being worked on. Every slot of the
         // available ring names it.
@@ -1034,12 +1036,14 @@ pub mod tests {
 
         // Completions make room, and the rest is taken from there with no
         // further kick.
+        // A device that asks to be called again is, without waiting for
+        // news, as the event loop would.
+        let mut again = false;
         while returned(&mem) < 512 {
-            wait_for(&event);
-            event.read().unwrap();
-            if block.process_event().unwrap() {
-                event.write(1).unwrap();
+            if !again {
+                wait_for(event);
             }
+            again = block.process_event().unwrap();
         }
         assert_eq!(bytes(&mem, DATA, 512), [0; 512]);
         assert_eq!(byte(&mem, DATA + 512), 0);
@@ -1055,14 +1059,13 @@ pub mod tests {
         let mem = big_memory();
         // Each request's data is one sector at a page boundary.
         let (mut block, _vq, _interrupt) = uring_disk_with_reads(&mem, 20, CacheMode::Direct);
-        let event = block.event().unwrap().try_clone().unwrap();
+        let event = block.event().unwrap();
 
         assert!(!block.process_queue(0).unwrap());
         // None was answered on the spot: all twenty are with the kernel.
         assert_eq!(returned(&mem), 0);
         while returned(&mem) < 20 {
-            wait_for(&event);
-            event.read().unwrap();
+            wait_for(event);
             assert!(!block.process_event().unwrap());
         }
         for n in 0..20_u64 {
