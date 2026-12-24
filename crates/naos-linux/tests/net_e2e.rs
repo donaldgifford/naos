@@ -473,6 +473,65 @@ fn ssh_into_a_guest(flags: &[&str]) {
     assert!(!console.contains("Kernel panic"), "{console}");
 }
 
+// A paused guest answers nobody, and what was sent to it meanwhile is not
+// lost with the card: after `resume` the same guest answers again and
+// carries data both ways.
+#[test]
+fn a_paused_guest_is_silent_and_its_card_works_after_resume() {
+    if !can_run_ssh() {
+        return;
+    }
+    // Not under the target directory, whose path may be longer than a
+    // socket's can be.
+    let socket = std::env::temp_dir().join(format!("naos-{}-net-pause.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+    let initramfs = busybox_initramfs_path();
+    let guest = Guest::boot(&[
+        "--initramfs",
+        initramfs.to_str().unwrap(),
+        "--api-socket",
+        socket.to_str().unwrap(),
+    ]);
+    let ctl = |request: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_naos-linux"))
+            .args(["ctl", "--api-socket", socket.to_str().unwrap(), request])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{request}: {}", describe(&output));
+    };
+    let address: SocketAddr = format!("{GUEST_ADDRESS}:22").parse().unwrap();
+    let answers = || TcpStream::connect_timeout(&address, Duration::from_secs(1)).is_ok();
+
+    let sent = noise(1024 * 1024);
+    for round in 0..3 {
+        assert!(answers(), "round {round}: the guest does not answer");
+        ctl("pause");
+        // Each of these is frames that wait in the tap.
+        for _ in 0..3 {
+            assert!(!answers(), "round {round}: the paused guest answered");
+        }
+        ctl("resume");
+
+        let output = ssh("cat > /copy && echo stored", &sent);
+        assert!(
+            output.status.success(),
+            "round {round}: {}",
+            describe(&output)
+        );
+        let output = ssh("cat /copy", b"");
+        assert!(output.status.success(), "{:?}", output.status);
+        assert!(
+            output.stdout == sent,
+            "round {round}: the copy came back changed"
+        );
+    }
+
+    let console = guest.stop();
+    assert!(!console.contains("Kernel panic"), "{console}");
+    assert!(!socket.exists());
+}
+
 #[test]
 fn ssh_into_a_guest_booted_from_the_initramfs() {
     if !can_run_ssh() {
