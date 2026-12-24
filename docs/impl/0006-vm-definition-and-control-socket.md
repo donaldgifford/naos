@@ -344,12 +344,25 @@ its socket. One pull request.
   refused; Ctrl-a x and the guest's own `reboot -f` still end naos with a
   socket present; `SIGTERM`, and `SIGINT` with a file console, each end
   naos with status 0, the terminal restored and the socket removed.
-- [ ] Run the pause and stop tests two hundred times each, looking for a
+- [x] Run the pause and stop tests two hundred times each, looking for a
   request that hangs.
-- [ ] Deliberate breakages of the state machine, the framing, the pause
+  *As run:* eleven tests of pause, stop and the signals, two hundred times
+  each, 2,200 passes and no hang.
+- [x] Deliberate breakages of the state machine, the framing, the pause
   flag, the order of pausing and the clock's restore, each caught.
-- [ ] An independent review of the threads' interplay before the pull
+  *As run:* forty-two, and forty-one caught once four tests were tightened
+  and one added. The one that is not: leaving out `KVM_KVMCLOCK_CTRL`
+  changes nothing on the host this was run on, where KVM writes the vCPU's
+  copy of its clock again anyway.
+- [x] An independent review of the threads' interplay before the pull
   request, as for the tap.
+  *What it found:* no deadlock or lost wake-up. Fixed: a new socket could
+  be connected to before it had its mode, a race could make naos remove
+  another naos's socket, a failing `accept` spun, and a naos whose vCPU
+  thread is stuck writing the guest's output could only be ended with
+  `SIGKILL`, so a second signal now kills. Left, and written down in
+  `DEVELOPMENT.md`: Ctrl-a x waits while the guest is paused, because the
+  thread that reads the terminal is the one that serves the devices.
 - [x] `DEVELOPMENT.md`: the socket, the requests, `ctl`. `CLAUDE.md`:
   `vm.rs`, `control.rs`, `api.rs`, `signals.rs`, `protocol.rs`.
 

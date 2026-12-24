@@ -491,7 +491,9 @@ say) or the socket could not be reached.
 `pause` returns when the guest has stopped: nothing runs its code, nothing
 serves its devices, and what the disk was doing is finished. While it is paused
 its clock stands still, so the guest does not see the time the pause took. What
-arrives for its network card waits in the tap. `stop` is not a request to the
+arrives for its network card waits in the tap, and what is typed at its console
+waits too. That includes Ctrl-a x: a paused guest is resumed or stopped with
+`ctl`, or naos is ended with a signal. `stop` is not a request to the
 guest: nothing in the guest is told, and what it had not written to its disk
 is lost, as with a power cut. naos runs one VM, so `stop` ends naos too, and
 today differs from `shutdown` in name only.
@@ -500,8 +502,10 @@ The socket's file can be opened by you alone, and whoever can open it controls
 the VM. naos removes it when it ends, whichever way that is: a request, the
 guest stopping by itself, Ctrl-a x, or `SIGTERM` or `SIGINT`, which naos takes
 as a request to end in good order (the terminal is put back, and the exit
-status is 0). Only `SIGKILL` leaves the file behind, and the next naos given
-the same path replaces it. A path that another naos is listening on is refused.
+status is 0). If naos cannot end in good order, because the guest's output
+goes to a pipe that nothing reads, say, a second signal kills it where it
+stands. That and `SIGKILL` leave the file behind, and the next naos given the
+same path replaces it. A path that another naos is listening on is refused.
 The path can be about 95 bytes long at most, which is the kernel's limit for a
 socket less the room naos needs to make it under a temporary name.
 
