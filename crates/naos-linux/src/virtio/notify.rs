@@ -19,6 +19,7 @@
 // line (an irqfd) makes KVM raise that interrupt in the guest whenever the
 // device writes the eventfd, with no trip through the vCPU thread either.
 
+use std::os::fd::RawFd;
 use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result};
@@ -35,9 +36,13 @@ pub struct QueueNotifier {
     transport: Arc<Mutex<MmioTransport>>,
     /// One eventfd per queue, in queue order.
     kicks: Vec<EventFd>,
-    /// The device's own eventfd, if it has one. In the event loop it has the
-    /// number after the last queue's.
-    device_event: Option<EventFd>,
+    /// The device's own descriptor, if it has one. In the event loop it has
+    /// the number after the last queue's. It stays open for as long as the
+    /// device lives, which `transport` sees to.
+    device_event: Option<RawFd>,
+    /// Signalled by this notifier itself when the device asks for another
+    /// call to `process_event`. It has the number after `device_event`'s.
+    again: EventFd,
 }
 
 impl QueueNotifier {
@@ -57,19 +62,13 @@ impl QueueNotifier {
             let transport = transport::lock(&transport);
             vm.register_irqfd(transport.interrupt().irqfd(), gsi)
                 .with_context(|| format!("Failed to bind a virtio device to interrupt {gsi}"))?;
-            // A second handle on the same eventfd, so that the loop can
-            // watch it without holding the device.
-            let device_event = transport
-                .device_event()
-                .map(EventFd::try_clone)
-                .transpose()
-                .context("Failed to duplicate a virtio device's eventfd")?;
-            (transport.queue_count(), device_event)
+            (transport.queue_count(), transport.device_event())
         };
         let mut notifier = Self {
             transport,
             kicks: Vec::new(),
             device_event,
+            again: again()?,
         };
         for index in 0..queue_count {
             // Nonblocking, so that draining it can never stall the loop.
@@ -85,21 +84,22 @@ impl QueueNotifier {
     }
 }
 
+/// The eventfd a notifier calls itself back with. Nonblocking, as the kicks
+/// are.
+fn again() -> Result<EventFd> {
+    EventFd::new(libc::EFD_NONBLOCK).context("Failed to create a virtio device's eventfd")
+}
+
 impl QueueNotifier {
-    /// The device's own eventfd is readable.
+    /// The device's own descriptor is readable, or the device asked to be
+    /// called again.
     fn process_device_event(&mut self) {
-        let Some(event) = &self.device_event else {
-            return;
-        };
-        // Drain it before the device looks, not after: a signal that
-        // arrives while the device is looking then makes it readable again,
-        // and is not lost.
-        let _ = event.read();
         let more = transport::lock(&self.transport).process_event();
         if more {
             // As for a queue with requests left: come back after the loop
-            // has served whatever else is ready.
-            let _ = event.write(1);
+            // has served whatever else is ready. The device's descriptor
+            // cannot be used for this: it is not ours to write to.
+            let _ = self.again.write(1);
         }
     }
 }
@@ -110,6 +110,11 @@ impl MutEventSubscriber for QueueNotifier {
             return;
         };
         if index == self.kicks.len() {
+            self.process_device_event();
+            return;
+        }
+        if index == self.kicks.len() + 1 {
+            let _ = self.again.read();
             self.process_device_event();
             return;
         }
@@ -132,9 +137,16 @@ impl MutEventSubscriber for QueueNotifier {
     fn init(&mut self, ops: &mut EventOps) {
         if let Some(event) = &self.device_event {
             let data = u32::try_from(self.kicks.len()).expect("a queue count fits in a u32");
+            // Edge-triggered: the loop hears of it once each time something
+            // arrives, and not for as long as something is waiting. A
+            // network card that cannot take a frame yet leaves it waiting,
+            // and must not be woken for it over and over.
+            let events = EventSet::IN | EventSet::EDGE_TRIGGERED;
             // As for the kicks below: without it the device would never
             // finish a request.
-            ops.add(Events::with_data(event, data, EventSet::IN))
+            ops.add(Events::with_data(event, data, events))
+                .expect("failed to register a virtio device's descriptor with epoll");
+            ops.add(Events::with_data(&self.again, data + 1, EventSet::IN))
                 .expect("failed to register a virtio device's eventfd with epoll");
         }
         for (index, kick) in self.kicks.iter().enumerate() {
@@ -236,6 +248,7 @@ pub mod tests {
             transport,
             kicks,
             device_event: None,
+            again: super::again().unwrap(),
         };
 
         with_event_loop(notifier, || {
@@ -265,6 +278,7 @@ pub mod tests {
             transport,
             kicks,
             device_event: None,
+            again: super::again().unwrap(),
         };
 
         with_event_loop(notifier, || {
@@ -285,14 +299,13 @@ pub mod tests {
         // Asks to be called again once, as a device with work left does.
         device.more_events = 1;
         let (transport, log) = running(device);
-        let device_event = transport::lock(&transport)
-            .device_event()
-            .map(|event| event.try_clone().unwrap());
+        let device_event = transport::lock(&transport).device_event();
         assert!(device_event.is_some());
         let notifier = QueueNotifier {
             transport,
             kicks: vec![EventFd::new(libc::EFD_NONBLOCK).unwrap()],
             device_event,
+            again: super::again().unwrap(),
         };
 
         let events = |log: &Mutex<Log>| log.lock().unwrap().events;
@@ -309,6 +322,91 @@ pub mod tests {
         assert!(handle.read().is_err());
         // It did not pass for a kick.
         assert_eq!(log.lock().unwrap().processed, [] as [usize; 0]);
+    }
+
+    // A network card with a frame it has no buffer for leaves its
+    // descriptor readable, perhaps for a long time. The loop must not call
+    // it again and again meanwhile.
+    #[test]
+    fn a_device_that_leaves_its_descriptor_readable_is_not_called_in_a_loop() {
+        let event = EventFd::new(libc::EFD_NONBLOCK).unwrap();
+        let handle = event.try_clone().unwrap();
+        let mut device = MockDevice::new(2, 0);
+        device.event = Some(event);
+        device.leave_event = true;
+        let (transport, log) = running(device);
+        let device_event = transport::lock(&transport).device_event();
+        let notifier = QueueNotifier {
+            transport,
+            kicks: vec![EventFd::new(libc::EFD_NONBLOCK).unwrap()],
+            device_event,
+            again: super::again().unwrap(),
+        };
+
+        let events = |log: &Mutex<Log>| log.lock().unwrap().events;
+        with_event_loop(notifier, || {
+            handle.write(1).unwrap();
+            thread::sleep(Duration::from_millis(100));
+            // Once for the news, and not again though it is still there.
+            assert_eq!(events(&log), 1);
+            // More news is heard.
+            handle.write(1).unwrap();
+            thread::sleep(Duration::from_millis(100));
+            assert_eq!(events(&log), 2);
+        });
+        assert!(handle.read().is_ok(), "the notifier read the descriptor");
+    }
+
+    // The descriptor is watched edge-triggered, so news that comes while
+    // the device is not running is heard once and never again. News that
+    // comes later must still get through.
+    #[test]
+    fn news_that_came_before_the_device_ran_does_not_hide_later_news() {
+        let event = EventFd::new(libc::EFD_NONBLOCK).unwrap();
+        let handle = event.try_clone().unwrap();
+        let mut device = MockDevice::new(2, 0);
+        device.event = Some(event);
+        let log = Arc::clone(&device.log);
+        let transport = MmioTransport::new(Box::new(device), memory()).unwrap();
+        let transport = Arc::new(Mutex::new(transport));
+        let device_event = transport::lock(&transport).device_event();
+        let notifier = QueueNotifier {
+            transport: Arc::clone(&transport),
+            kicks: vec![EventFd::new(libc::EFD_NONBLOCK).unwrap()],
+            device_event,
+            again: super::again().unwrap(),
+        };
+
+        let events = |log: &Mutex<Log>| log.lock().unwrap().events;
+        with_event_loop(notifier, || {
+            // Not running: the loop hears of it, and the device does not.
+            handle.write(1).unwrap();
+            thread::sleep(Duration::from_millis(50));
+            assert_eq!(events(&log), 0);
+
+            // The driver brings the device up. Nobody has read the
+            // descriptor, which is still readable.
+            let status = u64::from(reg::VIRTIO_MMIO_STATUS);
+            for (offset, value) in [
+                (status, 1_u32),
+                (status, 3),
+                (reg::VIRTIO_MMIO_DRIVER_FEATURES_SEL.into(), 1),
+                (reg::VIRTIO_MMIO_DRIVER_FEATURES.into(), 1),
+                (status, 11),
+                (status, 15),
+            ] {
+                transport::lock(&transport).write(offset, &value.to_le_bytes());
+            }
+            thread::sleep(Duration::from_millis(50));
+            assert_eq!(events(&log), 0);
+
+            handle.write(1).unwrap();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while events(&log) < 1 {
+                assert!(Instant::now() < deadline, "the device was not called");
+                thread::sleep(Duration::from_millis(1));
+            }
+        });
     }
 
     /// A VM with an interrupt controller, whose guest starts at `code`.

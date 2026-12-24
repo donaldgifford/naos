@@ -18,6 +18,7 @@
 
 pub mod block;
 pub mod device;
+pub mod net;
 pub mod notify;
 pub mod queue;
 pub mod slot;

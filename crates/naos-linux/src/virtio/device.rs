@@ -18,6 +18,7 @@
 //   4. The driver resets the device: `reset`. Back to step 1.
 
 use std::io;
+use std::os::fd::RawFd;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -79,15 +80,22 @@ pub trait VirtioDevice: Send {
     /// unusable. The transport then tells the driver the device needs a reset.
     fn process_queue(&mut self, index: usize) -> Result<bool>;
 
-    /// An eventfd of the device's own that the event loop should watch, if
-    /// it has one: a signal from somewhere other than the driver, such as
-    /// the kernel finishing a request it was given.
-    fn event(&self) -> Option<&EventFd> {
+    /// A file descriptor of the device's own that the event loop should
+    /// watch, if it has one: news from somewhere other than the driver, such
+    /// as the kernel finishing a request it was given, or a frame arriving
+    /// from the network. It must stay open for as long as the device lives.
+    ///
+    /// The loop calls `process_event` when the descriptor becomes readable,
+    /// and not again until something new arrives (it is watched
+    /// edge-triggered). So `process_event` has to take everything there is,
+    /// or return `true`, or know what else will bring it back.
+    fn event(&self) -> Option<RawFd> {
         None
     }
 
-    /// The eventfd from `event` was signalled, and has been read. Called on
-    /// the event-loop thread, and only between `activate` and `reset`.
+    /// The descriptor from `event` became readable, or an earlier call
+    /// returned `true`. Reading the descriptor is the device's job. Called
+    /// on the event-loop thread, and only between `activate` and `reset`.
     ///
     /// Returns `true` to be called again after the event loop has done its
     /// other work, as `process_queue` does.

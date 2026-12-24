@@ -64,6 +64,7 @@
 // Any other change is a driver bug. The device answers it by setting
 // DEVICE_NEEDS_RESET, after which only a reset is accepted.
 
+use std::os::fd::RawFd;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use anyhow::{Context, Result};
@@ -71,7 +72,6 @@ use virtio_bindings::virtio_config::VIRTIO_F_VERSION_1 as VERSION_1_BIT;
 use virtio_bindings::virtio_mmio as reg;
 use virtio_queue::{Queue, QueueT};
 use vm_memory::GuestMemoryMmap;
-use vmm_sys_util::eventfd::EventFd;
 
 use super::device::{Interrupt, VirtioDevice};
 
@@ -178,12 +178,14 @@ impl MmioTransport {
         self.queues.len()
     }
 
-    /// The device's own eventfd for the event loop to watch, if it has one.
-    pub fn device_event(&self) -> Option<&EventFd> {
+    /// The device's own descriptor for the event loop to watch, if it has
+    /// one.
+    pub fn device_event(&self) -> Option<RawFd> {
         self.device.event()
     }
 
-    /// The device's own eventfd was signalled: let the device handle it.
+    /// The device's own descriptor became readable: let the device handle
+    /// it.
     ///
     /// Does nothing unless the device is running, as with a kick. Returns
     /// `true` if the device wants to be called again.
@@ -456,6 +458,7 @@ fn halves(features: u64) -> [u32; 2] {
 
 #[cfg(test)]
 pub mod tests {
+    use std::os::fd::{AsRawFd, RawFd};
     use std::sync::{Arc, Mutex};
 
     use anyhow::{Result, bail};
@@ -534,6 +537,9 @@ pub mod tests {
         /// `process_event` asks to be called again.
         pub event: Option<EventFd>,
         pub more_events: usize,
+        /// Leave the eventfd unread, as a device does that cannot take
+        /// what is waiting yet.
+        pub leave_event: bool,
         pub log: Arc<Mutex<Log>>,
     }
 
@@ -548,6 +554,7 @@ pub mod tests {
                 more: 0,
                 event: None,
                 more_events: 0,
+                leave_event: false,
                 log: Arc::default(),
             }
         }
@@ -600,10 +607,14 @@ pub mod tests {
             self.more = self.more.saturating_sub(1);
             Ok(more)
         }
-        fn event(&self) -> Option<&EventFd> {
-            self.event.as_ref()
+        fn event(&self) -> Option<RawFd> {
+            self.event.as_ref().map(AsRawFd::as_raw_fd)
         }
         fn process_event(&mut self) -> Result<bool> {
+            // Reading the descriptor is the device's job.
+            if let Some(event) = self.event.as_ref().filter(|_| !self.leave_event) {
+                let _ = event.read();
+            }
             self.log.lock().unwrap().events += 1;
             if self.broken {
                 bail!("the mock device is broken");
@@ -1116,7 +1127,7 @@ pub mod tests {
     #[test]
     fn a_devices_own_event_reaches_it_only_while_it_runs() {
         let mut device = MockDevice::new(2, 0);
-        device.event = Some(EventFd::new(0).unwrap());
+        device.event = Some(EventFd::new(libc::EFD_NONBLOCK).unwrap());
         device.more_events = 1;
         let (mut transport, log) = over(device);
         assert!(transport.device_event().is_some());

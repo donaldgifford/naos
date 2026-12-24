@@ -1,6 +1,11 @@
 //! What the end-to-end test files share: where the guest images are, and the
 //! rules for running a guest.
 
+#![allow(
+    dead_code,
+    reason = "each test file is a crate of its own and uses its own part"
+)]
+
 use std::path::PathBuf;
 
 /// How long a guest may run. A boot takes two or three seconds. This must stay

@@ -29,6 +29,8 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Let a virtio device have an eventfd of its own
 - Serve the virtio disk through io_uring
 - Add a direct cache mode for the virtio disk
+- Add a virtio network card
+- Connect the network card to a tap, and SSH into the guest
 
 ### Bug Fixes
 
@@ -42,11 +44,13 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Report an unusable virtqueue instead of stalling
 - Check the virtio device count before building the command line
 - Stop naos when the guest halts for good or panics
+- Give the test kernel futexes, which a glibc SSH server needs
 
 ### Refactor
 
 - *(naos-linux)* Run the vCPU on its own thread
 - Let a virtio device say how much of a request it wrote
+- Let a device watch any descriptor, edge-triggered
 
 ### Documentation
 
@@ -76,6 +80,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Start IMPL-0004
 - Refresh IMPL-0005 against the current code
 - Record the open decisions in IMPL-0005
+- Networking and SSH, and close IMPL-0005
 
 ### Testing
 
@@ -86,6 +91,8 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Run guests against the loopback virtio device
 - Build the test kernel with the block layer and virtio_blk
 - Prove the virtio disk keeps data intact and durable
+- Check the link's flags, not its state line
+- Show the SSH server's log when it cannot be reached
 
 ### Miscellaneous Tasks
 

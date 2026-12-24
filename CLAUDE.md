@@ -27,8 +27,9 @@ lints; crates live under `crates/`.
   (`notify.rs`), and the fixed device slots (`slot.rs`). Its devices are a disk
   (`block.rs` and `block/`, `--drive`; served through `io_uring` by default, see
   `block/uring.rs`; `--drive-cache direct` for `O_DIRECT`, see
-  `block/direct.rs`) and a loopback for tests (`test_device.rs`, the hidden
-  `--virtio-test-device`).
+  `block/direct.rs`), a network card (`net.rs`, `--tap`; its frames go to a host
+  tap device, see `net/tap.rs`), and a loopback for tests (`test_device.rs`, the
+  hidden `--virtio-test-device`).
 - **`crates/naos-macos/`**: placeholder for the Hypervisor.framework backend.
 
 Decisions and plans live under `docs/` and are managed with `docz`: ADRs,
@@ -54,12 +55,15 @@ Arguments after `just test` go to nextest, so `just test page_tables` runs the
 tests whose name contains "page_tables".
 
 Tests that need KVM skip themselves when `/dev/kvm` is not accessible. The e2e
-tests (`tests/boot_e2e.rs`, `tests/block_e2e.rs`) also skip without
-`testdata/vmlinux`, and some of them without `testdata/initramfs.cpio.gz` or
-`testdata/rootfs.ext4`. CI provides all four and fails if any is missing.
-Locally, run `just kernel-linux`, `just initramfs` and `just rootfs` once, in
-that order, so that `just test` boots real guests. All three need build tools
-that mise does not install; see `DEVELOPMENT.md`.
+tests (`tests/boot_e2e.rs`, `tests/block_e2e.rs`, `tests/net_e2e.rs`) also skip
+without `testdata/vmlinux`, and some of them without
+`testdata/initramfs.cpio.gz` or `testdata/rootfs.ext4`. The network tests skip
+without the tap `naos-tap0`, and the SSH ones without `testdata/ssh-test-key`.
+CI provides all of these and fails if a file is missing. Locally, run
+`just kernel-linux`, `just initramfs` and `just rootfs` once, in that order, and
+`just net-up` (which asks for `sudo`), so that `just test` boots real guests.
+The first three need build tools that mise does not install; see
+`DEVELOPMENT.md`.
 
 ## Development Environment
 

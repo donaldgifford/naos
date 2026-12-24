@@ -349,12 +349,11 @@ impl Buffers {
 #[cfg(test)]
 pub mod tests {
     use std::fs::File;
-    use std::os::fd::AsRawFd;
+    use std::os::fd::{AsRawFd, RawFd};
     use std::os::unix::fs::FileExt;
     use std::sync::Arc;
 
     use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
-    use vmm_sys_util::eventfd::EventFd;
 
     use super::{Buffers, MAX_IN_FLIGHT, UringEngine};
     use crate::virtio::block::tests::image;
@@ -370,10 +369,11 @@ pub mod tests {
         available
     }
 
-    /// Wait up to five seconds for `event` to become readable.
-    pub fn wait_for(event: &EventFd) {
+    /// Wait up to five seconds for the descriptor `event` to become
+    /// readable.
+    pub fn wait_for(event: RawFd) {
         let mut poll = libc::pollfd {
-            fd: event.as_raw_fd(),
+            fd: event,
             events: libc::POLLIN,
             revents: 0,
         };
@@ -612,7 +612,7 @@ pub mod tests {
         assert_eq!(engine.completed(), []);
         engine.submit().unwrap();
 
-        wait_for(engine.event());
+        wait_for(engine.event().as_raw_fd());
         engine.event().read().unwrap();
         assert_eq!(engine.completed(), [(4, true)]);
         assert_eq!(bytes(&mem, 0x1000, 512), [2; 512]);

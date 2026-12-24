@@ -25,6 +25,8 @@ mod vmm;
 
 use virtio::block::{Block, CacheMode, EngineKind};
 use virtio::device::VirtioDevice;
+use virtio::net::tap::Tap;
+use virtio::net::{Mac, Net};
 use virtio::test_device::TestDevice;
 
 /// Kernel command line when there is no initramfs. The kernel finds no init
@@ -86,6 +88,17 @@ struct Args {
     #[arg(long, value_enum, default_value = "buffered", value_name = "MODE")]
     drive_cache: CacheMode,
 
+    /// Give the guest a network card connected to the host tap device
+    /// NAME. The tap must exist and belong to you: "just net-up" makes one
+    /// called naos-tap0.
+    #[arg(long, value_name = "NAME")]
+    tap: Option<String>,
+
+    /// The network card's MAC address, like 02:00:00:12:34:56. The default
+    /// is made from the tap's name, so it is the same on every run.
+    #[arg(long, requires = "tap", value_name = "ADDRESS")]
+    mac: Option<Mac>,
+
     /// Give the guest the loopback virtio device that naos's own tests use.
     /// Hidden from --help: no guest has a driver for it.
     #[arg(long, hide = true)]
@@ -96,24 +109,38 @@ struct Args {
 /// The disk is always the first virtio-blk device, so it is `vda`.
 const ROOT_ON_DISK: &str = "root=/dev/vda rw";
 
+/// The kernel parameter that gives the network card its address, so that
+/// the guest is on the network before its init runs. The fields are
+/// `ip=<guest>:<server>:<gateway>:<netmask>:<hostname>:<device>:<autoconf>`:
+/// the guest is 10.0.15.2 and reaches everything else through 10.0.15.1,
+/// the host's end of the tap that `just net-up` makes. The two share a
+/// network of four addresses (a /30), and `off` means the kernel asks
+/// nobody for anything.
+const IP_ON_TAP: &str = "ip=10.0.15.2::10.0.15.1:255.255.255.252::eth0:off";
+
 impl Args {
     /// The command line to boot with: the user's, or the default for this
     /// kind of boot.
     ///
     /// With a disk, the parameters that make it the root file system go in
-    /// front. In front, because the kernel hands whatever follows a `--` to
-    /// init, and because the last `root=` wins, so the user's does.
+    /// front, and with a network card the one that gives it its address. In
+    /// front, because the kernel hands whatever follows a `--` to init, and
+    /// because the last `root=` or `ip=` wins, so the user's does.
     fn cmdline(&self) -> String {
         let cmdline = match (&self.cmdline, &self.initramfs) {
             (Some(cmdline), _) => cmdline,
             (None, Some(_)) => CMDLINE_WITH_INITRAMFS,
             (None, None) => CMDLINE,
         };
+        let mut parts = Vec::new();
         if self.drive.is_some() {
-            format!("{ROOT_ON_DISK} {cmdline}")
-        } else {
-            cmdline.to_owned()
+            parts.push(ROOT_ON_DISK);
         }
+        if self.tap.is_some() {
+            parts.push(IP_ON_TAP);
+        }
+        parts.push(cmdline);
+        parts.join(" ")
     }
 }
 
@@ -133,6 +160,11 @@ fn main() -> Result<()> {
             args.drive_engine,
             args.drive_cache,
         )?));
+    }
+    if let Some(tap) = &args.tap {
+        let mac = args.mac.unwrap_or_else(|| Mac::for_tap(tap));
+        let backend = Tap::attach(tap)?;
+        devices.push(Box::new(Net::new(mac, Box::new(backend))));
     }
     if args.virtio_test_device {
         devices.push(Box::new(TestDevice::default()));
@@ -189,9 +221,33 @@ mod tests {
         let help = Args::command().render_long_help().to_string();
         assert!(help.contains("--initramfs"), "{help}");
         assert!(!help.contains("virtio"), "{help}");
+        assert!(help.contains("--tap <NAME>"), "{help}");
+        assert!(help.contains("--mac <ADDRESS>"), "{help}");
         // The disk flag is shown, with its other name.
         assert!(help.contains("--drive <PATH>"), "{help}");
         assert!(help.contains("rootfs"), "{help}");
+    }
+
+    #[test]
+    fn a_tap_adds_a_network_card_and_a_mac_needs_one() {
+        let args = Args::try_parse_from(["naos-linux", "--kernel", "/k"]).unwrap();
+        assert_eq!((args.tap, args.mac), (None, None));
+
+        let args = Args::try_parse_from(["naos-linux", "--kernel", "/k", "--tap", "t0"]).unwrap();
+        assert_eq!(args.tap.as_deref(), Some("t0"));
+        assert_eq!(args.mac, None);
+
+        let with_mac = ["naos-linux", "--kernel", "/k", "--tap", "t0", "--mac"];
+        let args = Args::try_parse_from(with_mac.into_iter().chain(["02:00:00:00:00:01"])).unwrap();
+        assert_eq!(args.mac, Some("02:00:00:00:00:01".parse().unwrap()));
+        // An address the card cannot have is refused when it is given.
+        assert!(Args::try_parse_from(with_mac.into_iter().chain(["01:00:00:00:00:01"])).is_err());
+        assert!(Args::try_parse_from(with_mac.into_iter().chain(["nonsense"])).is_err());
+
+        // The name is needed, and a MAC is for a card.
+        assert!(Args::try_parse_from(["naos-linux", "--kernel", "/k", "--tap"]).is_err());
+        let alone = ["naos-linux", "--kernel", "/k", "--mac", "02:00:00:00:00:01"];
+        assert!(Args::try_parse_from(alone).is_err());
     }
 
     #[test]
@@ -288,6 +344,31 @@ mod tests {
             args.cmdline(),
             "root=/dev/vda rw console=ttyS0 reboot=k panic=1 pci=off rdinit=/init"
         );
+    }
+
+    #[test]
+    fn a_tap_puts_the_address_parameter_in_front() {
+        let address = "ip=10.0.15.2::10.0.15.1:255.255.255.252::eth0:off";
+        let base = ["naos-linux", "--kernel", "/k", "--tap", "t0"];
+
+        let args = Args::try_parse_from(base).unwrap();
+        assert_eq!(
+            args.cmdline(),
+            format!("{address} console=ttyS0 reboot=k panic=1 pci=off")
+        );
+
+        // After the disk's parameters, and still in front of the user's,
+        // whose `--` must stay last.
+        let more = ["--drive", "/d", "--cmdline", "quiet ip=off -- -c true"];
+        let args = Args::try_parse_from(base.into_iter().chain(more)).unwrap();
+        assert_eq!(
+            args.cmdline(),
+            format!("root=/dev/vda rw {address} quiet ip=off -- -c true")
+        );
+
+        // No card, no address.
+        let args = Args::try_parse_from(["naos-linux", "--kernel", "/k"]).unwrap();
+        assert!(!args.cmdline().contains("ip="));
     }
 
     #[test]

@@ -95,12 +95,12 @@ test *args:
 # Generate an lcov coverage report at lcov.info
 [group('test')]
 coverage:
-    cargo llvm-cov -p {{ crate }} --lcov --output-path lcov.info
+    cargo llvm-cov nextest -p {{ crate }} --lcov --output-path lcov.info
 
 # Build an HTML coverage report and open it in a browser
 [group('test')]
 coverage-html:
-    cargo llvm-cov -p {{ crate }} --html --open
+    cargo llvm-cov nextest -p {{ crate }} --html --open
 
 # Build the pinned x86_64 vmlinux for naos-linux tests
 [group('kernel')]
@@ -116,6 +116,21 @@ initramfs:
 [group('kernel')]
 rootfs:
     ./scripts/build-rootfs-image.sh
+
+# Make the tap device naos-tap0 for a guest's network card (asks for sudo)
+[group('network')]
+net-up:
+    ./scripts/naos-net.sh up
+
+# Let a guest on naos-tap0 reach the network through this host (asks for sudo)
+[group('network')]
+net-nat:
+    ./scripts/naos-net.sh nat
+
+# Remove naos-tap0, and the NAT rule if there is one (asks for sudo)
+[group('network')]
+net-down:
+    ./scripts/naos-net.sh down
 
 # Build the aarch64 Image for naos-macos tests (placeholder until stage 2)
 [group('kernel')]
