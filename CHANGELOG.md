@@ -34,6 +34,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Define a VM in one place, from flags or a JSON file
 - Give naos-net.sh a tap name and a host address
 - A control socket, and a VM that pauses, resumes and stops on request
+- Build the VM again in the same process, behind a hidden test flag
 
 ### Bug Fixes
 

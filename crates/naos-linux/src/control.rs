@@ -34,7 +34,8 @@ use crate::config::VmConfig;
 use crate::protocol::{self, Info, Request, Response, State};
 use crate::signals;
 use crate::term::RawTermGuard;
-use crate::virtio::device::VirtioDevice;
+use crate::vcpu::Ended;
+use crate::virtio::test_device::TestDevice;
 use crate::vm::{RunningVm, Vm};
 
 /// What woke the control loop.
@@ -59,19 +60,40 @@ impl Dispatch {
     }
 }
 
+/// What `run` is given besides the VM's definition.
+#[derive(Debug, Default)]
+pub struct Options<'a> {
+    /// Where to make the control socket, if there is to be one.
+    pub api_socket: Option<&'a Path>,
+    /// Give the VM the loopback device that tests use, after the
+    /// definition's own devices. It is not part of a definition.
+    pub test_device: bool,
+    /// For tests: how many times to build the VM again, from the same
+    /// definition, when the guest resets. A process that only ever runs
+    /// one VM cannot show that a VM gives back everything it took.
+    pub test_rebuilds: u32,
+}
+
+/// How a VM's time under the control loop ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Outcome {
+    /// The guest asked to reset, and nothing else has happened since.
+    GuestReset,
+    /// Anything else: the process is to end.
+    End,
+}
+
 /// Run the VM that `config` defines until it ends or the process is asked
-/// to, answering requests on `api_socket` if there is one.
-///
-/// `extra_devices` are devices that are not part of a definition, added
-/// after the definition's own.
+/// to, answering requests on the control socket if there is one.
 ///
 /// Returns `Ok` when the guest stopped, and when the process was asked to
 /// end. Returns the error if the VM could not be made or failed.
-pub fn run(
-    config: &VmConfig,
-    extra_devices: Vec<Box<dyn VirtioDevice>>,
-    api_socket: Option<&Path>,
-) -> Result<()> {
+///
+/// What outlives a VM is made here, before the first one, and dropped
+/// here, after the last: the signal thread, the control socket, and the
+/// terminal's saved mode. Everything else belongs to the VM and goes with
+/// it (see `vm.rs`).
+pub fn run(config: &VmConfig, options: &Options) -> Result<()> {
     // Before any thread exists, so that every thread blocks them.
     signals::block()?;
     let exit = EventFd::new(libc::EFD_NONBLOCK).context("Failed to create the exit eventfd")?;
@@ -81,33 +103,42 @@ pub fn run(
     )?;
 
     // Before the VM: a socket that cannot be made should cost nothing.
-    let api = api_socket.map(Api::start).transpose()?;
-
-    let mut devices = config.devices()?;
-    devices.extend(extra_devices);
-    let vm = Vm::new(config, devices)?;
+    let api = options.api_socket.map(Api::start).transpose()?;
 
     // Raw mode before anything reads stdin, and restored when this function
-    // returns, by which time the VM's threads have been joined: `running`
-    // is declared after it, and so dropped before it.
-    let _raw_term = if vm.console_is_stdio() {
+    // returns, by which time the VM's threads have been joined: every VM
+    // below is dropped before this is.
+    let _raw_term = if config.console.is_stdio() {
         let guard = RawTermGuard::new(libc::STDIN_FILENO)
             .context("Failed to put the terminal into raw mode")?;
         Some(guard)
     } else {
         None
     };
-    let running = vm.start(&exit)?;
 
-    Control {
-        epoll: watch(&exit, &running, api.as_ref())?,
-        config,
-        exit,
-        api,
-        state: State::Running,
-        running: Some(running),
+    let mut rebuilds_left = options.test_rebuilds;
+    loop {
+        let mut devices = config.devices()?;
+        if options.test_device {
+            devices.push(Box::new(TestDevice::default()));
+        }
+        let running = Vm::new(config, devices)?.start(&exit)?;
+        let outcome = Control {
+            epoll: watch(&exit, &running, api.as_ref())?,
+            config,
+            exit: &exit,
+            api: api.as_ref(),
+            state: State::Running,
+            running: Some(running),
+        }
+        .wait()?;
+        // The VM is gone by now, all of it: `wait` joined its threads and
+        // dropped it.
+        if outcome == Outcome::End || rebuilds_left == 0 {
+            return Ok(());
+        }
+        rebuilds_left -= 1;
     }
-    .wait()
 }
 
 /// Put everything the control loop waits for into one epoll set.
@@ -136,16 +167,18 @@ fn watch(exit: &EventFd, vm: &RunningVm, api: Option<&Api>) -> Result<Epoll> {
 struct Control<'a> {
     epoll: Epoll,
     config: &'a VmConfig,
-    exit: EventFd,
-    api: Option<Api>,
+    exit: &'a EventFd,
+    api: Option<&'a Api>,
     state: State,
     /// The VM, until it has been stopped.
     running: Option<RunningVm>,
 }
 
 impl Control<'_> {
-    /// Wait, and act on what happens, until the process is to end.
-    fn wait(mut self) -> Result<()> {
+    /// Wait, and act on what happens, until this VM is gone. Says whether
+    /// that was the guest resetting, which is the one ending after which a
+    /// VM may be built again.
+    fn wait(mut self) -> Result<Outcome> {
         let mut events = [EpollEvent::default(); Dispatch::ALL.len()];
         loop {
             let count = match self.epoll.wait(-1, &mut events) {
@@ -159,15 +192,20 @@ impl Control<'_> {
                     // VM is stopped, and that is not a failure.
                     Some(Dispatch::Exit) => {
                         let _ = self.exit.read();
-                        return self.stop_vm();
+                        return self.stop_vm().map(|_| Outcome::End);
                     }
-                    // The guest stopped by itself. One-shot: the process
-                    // ends with it, whichever way it stopped. Joining says
-                    // whether a thread failed.
-                    Some(Dispatch::Reset | Dispatch::GuestExit) => return self.stop_vm(),
+                    // The guest stopped by itself. Joining says whether a
+                    // thread failed, and how the guest ended: an event for
+                    // a reset can be followed by a failure.
+                    Some(Dispatch::Reset | Dispatch::GuestExit) => {
+                        return self.stop_vm().map(|ended| match ended {
+                            Ended::Reset => Outcome::GuestReset,
+                            Ended::Halted | Ended::Stopped => Outcome::End,
+                        });
+                    }
                     Some(Dispatch::Api) => {
                         if self.answer_calls()? {
-                            return Ok(());
+                            return Ok(Outcome::End);
                         }
                     }
                     None => bail!("The control loop was woken by nothing it knows"),
@@ -176,25 +214,26 @@ impl Control<'_> {
         }
     }
 
-    /// Stop the VM if it is still there, and wait for its threads.
-    fn stop_vm(&mut self) -> Result<()> {
+    /// Stop the VM if it is still there, wait for its threads, and say
+    /// how the guest ended.
+    fn stop_vm(&mut self) -> Result<Ended> {
         self.state = State::Stopped;
         match self.running.take() {
-            Some(running) => running.join().map(|_| ()),
-            None => Ok(()),
+            Some(running) => running.join(),
+            None => Ok(Ended::Stopped),
         }
     }
 
     /// Answer every request that is waiting. Returns `true` when one of
     /// them ended the VM, and with it the process.
     fn answer_calls(&mut self) -> Result<bool> {
-        let Some(api) = &self.api else {
+        let Some(api) = self.api else {
             return Ok(false);
         };
         // Before taking the requests: one that arrives after this is read
         // writes again.
         let _ = api.event().read();
-        while let Some(Call { request, reply }) = self.api.as_ref().and_then(Api::next_call) {
+        while let Some(Call { request, reply }) = api.next_call() {
             let (response, result) = self.answer(request);
             // The client may have gone, which changes nothing here.
             let _ = reply.send(response);
@@ -226,7 +265,7 @@ impl Control<'_> {
                 // The answer says how it went, and then the process ends,
                 // with an error if the VM had failed.
                 return match self.stop_vm() {
-                    Ok(()) => (Response::Ok(None), Some(Ok(()))),
+                    Ok(_) => (Response::Ok(None), Some(Ok(()))),
                     Err(error) => (Response::Error(format!("{error:#}")), Some(Err(error))),
                 };
             }
