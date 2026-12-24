@@ -17,11 +17,12 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::fd::AsRawFd;
-use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use vmm_sys_util::epoll::{ControlOperation, Epoll, EpollEvent, EventSet};
@@ -35,6 +36,9 @@ const MAX_CLIENTS: usize = 32;
 /// The longest path a Unix socket can have: `sun_path` holds 108 bytes, the
 /// last of which ends the string.
 const SOCKET_PATH_MAX: usize = 107;
+
+/// How long to leave a connection that could not be accepted.
+const ACCEPT_RETRY: Duration = Duration::from_millis(10);
 
 /// What the thread's epoll set says woke it.
 const LISTENER: u64 = 0;
@@ -146,9 +150,9 @@ impl Drop for SocketFile {
 /// that nothing is listening on, which a naos that was killed leaves
 /// behind. Anything else at the path is left alone.
 ///
-/// The socket is made under another name, given its mode there, and then
-/// renamed, so that the file at `path` is never open to anyone but its
-/// owner.
+/// The socket is made in a directory of its own that nobody else can
+/// enter, given its mode there, and then renamed to `path`, so that at no
+/// moment can anyone but its owner connect to it.
 fn bind(path: &Path) -> Result<(UnixListener, SocketFile)> {
     let shown = path.display();
     match fs::symlink_metadata(path) {
@@ -171,7 +175,8 @@ fn bind(path: &Path) -> Result<(UnixListener, SocketFile)> {
         .with_context(|| format!("{shown} is not the name of a file"))?
         .to_owned();
     name.push(format!(".{}", std::process::id()));
-    let temporary = path.with_file_name(name);
+    let directory = path.with_file_name(name);
+    let temporary = directory.join("s");
     // The kernel's limit, which the longer of the two names has to meet.
     // Said here because the error for it names neither the path nor the
     // limit.
@@ -180,26 +185,36 @@ fn bind(path: &Path) -> Result<(UnixListener, SocketFile)> {
     if path.as_os_str().len() > spare {
         bail!("{shown} is too long for a socket: its path can have {spare} bytes at most");
     }
-    let _ = fs::remove_file(&temporary);
-    let listener = UnixListener::bind(&temporary)
-        .with_context(|| format!("Failed to make the control socket {shown}"))?;
-    let placed = fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600))
-        .and_then(|()| fs::rename(&temporary, path))
-        .and_then(|()| fs::symlink_metadata(path));
-    match placed {
-        Ok(made) => Ok((
-            listener,
-            SocketFile {
-                path: path.to_owned(),
-                device: made.dev(),
-                inode: made.ino(),
-            },
-        )),
-        Err(error) => {
-            let _ = fs::remove_file(&temporary);
-            Err(error).with_context(|| format!("Failed to make the control socket {shown}"))
-        }
+
+    let failed = || format!("Failed to make the control socket {shown}");
+    // A directory is made with its mode, where a socket is made with
+    // whatever the umask leaves and is listening from that moment. Inside
+    // this one nobody else can reach it.
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&directory)
+        .with_context(failed)?;
+    let placed = UnixListener::bind(&temporary).and_then(|listener| {
+        fs::set_permissions(&temporary, fs::Permissions::from_mode(0o600))?;
+        // Which file it is, asked before it has the name that somebody
+        // else's socket may take a moment later.
+        let made = fs::symlink_metadata(&temporary)?;
+        fs::rename(&temporary, path)?;
+        Ok((listener, made))
+    });
+    if placed.is_err() {
+        let _ = fs::remove_file(&temporary);
     }
+    let _ = fs::remove_dir(&directory);
+    let (listener, made) = placed.with_context(failed)?;
+    Ok((
+        listener,
+        SocketFile {
+            path: path.to_owned(),
+            device: made.dev(),
+            inode: made.ino(),
+        },
+    ))
 }
 
 /// One client.
@@ -286,9 +301,20 @@ impl Server {
 
     /// Take every connection that is waiting.
     fn accept(&mut self) {
-        // Ends on `WouldBlock`, when there are no more, and on any other
-        // error, which leaves the rest for the next wake-up.
-        while let Ok((stream, _)) = self.listener.accept() {
+        loop {
+            let stream = match self.listener.accept() {
+                Ok((stream, _)) => stream,
+                // There are no more.
+                Err(error) if error.kind() == ErrorKind::WouldBlock => return,
+                Err(error) if error.kind() == ErrorKind::Interrupted => continue,
+                // Out of file descriptors, most likely. The connection is
+                // still waiting and would wake this thread again at once,
+                // so give whatever is short a moment to come back.
+                Err(_) => {
+                    thread::sleep(ACCEPT_RETRY);
+                    return;
+                }
+            };
             if self.clients.len() >= MAX_CLIENTS || stream.set_nonblocking(true).is_err() {
                 // Dropped, which closes it.
                 continue;
@@ -494,7 +520,7 @@ mod tests {
         let (listener, file) = bind(&path).unwrap();
         let mode = std::fs::metadata(&path).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
-        // Nothing was left beside it.
+        // Nothing was left beside it: the directory it was made in is gone.
         let name = path.file_name().unwrap().to_str().unwrap().to_owned();
         let beside: Vec<_> = std::fs::read_dir(path.parent().unwrap())
             .unwrap()
@@ -632,6 +658,19 @@ mod tests {
         control.finish();
     }
 
+    /// Everything the server sends until it closes the connection. Panics
+    /// if it does not close it.
+    fn until_closed(stream: &mut UnixStream) -> Vec<u8> {
+        let mut all = Vec::new();
+        match stream.read_to_end(&mut all) {
+            Ok(_) => {}
+            // Closed with something from this side still unread.
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => {}
+            Err(error) => panic!("the connection was not closed: {error}"),
+        }
+        all
+    }
+
     #[test]
     fn a_line_that_is_too_long_ends_the_connection() {
         let path = socket_path("long");
@@ -640,11 +679,11 @@ mod tests {
         // The server may close while this is still being written.
         let _ = client.stream.write_all(&vec![b'x'; MAX_LINE + 2]);
         let _ = client.stream.write_all(b"\n{\"request\": \"info\"}\n");
-        if let Ok(Some(answer)) = std::panic::catch_unwind(move || client.answer()) {
-            assert_eq!(
-                answer,
-                error(&format!("a line is longer than {MAX_LINE} bytes"))
-            );
+        // It says why, once, if it says anything, and closes.
+        let said = until_closed(&mut client.stream);
+        if !said.is_empty() {
+            let why = format!("{{\"error\":\"a line is longer than {MAX_LINE} bytes\"}}\n");
+            assert_eq!(String::from_utf8_lossy(&said), why);
         }
         // What followed the long line was not taken for a request, and
         // other clients are served.
@@ -707,9 +746,7 @@ mod tests {
         // closed without an answer.
         let mut extra = Client::connect(&path);
         let _ = extra.stream.write_all(b"{\"request\": \"info\"}\n");
-        let mut rest = Vec::new();
-        let closed = extra.stream.read_to_end(&mut rest);
-        assert!(closed.is_err() || rest.is_empty(), "{rest:?}");
+        assert_eq!(until_closed(&mut extra.stream), b"");
 
         clients.pop();
         // The server has to notice that one left.

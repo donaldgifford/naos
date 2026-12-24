@@ -51,6 +51,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Net-down turns forwarding off again if net-nat turned it on
 - Let the guest through Docker's filter when net-nat is used
 - Naos-net.sh touches only taps, and a tap has one address
+- A private socket from its first moment, and a second signal kills
 
 ### Refactor
 

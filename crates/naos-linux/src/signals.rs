@@ -9,6 +9,11 @@
 //! wait for them. When one arrives it writes the control loop's exit
 //! eventfd, and the control loop ends the process the way it does for any
 //! other reason. Nothing runs in a signal handler.
+//!
+//! That asks, and asking can go unanswered: the control thread may be
+//! waiting for a vCPU thread that is itself stuck writing the guest's
+//! output to a pipe nobody reads. So a second signal is not an asking. It
+//! kills naos where it stands, as the first would have without any of this.
 
 use std::io;
 use std::mem::MaybeUninit;
@@ -60,20 +65,46 @@ pub fn spawn(exit: EventFd) -> Result<()> {
         .name("signals".to_owned())
         .spawn(move || {
             let set = signal_set();
+            let mut asked = false;
             loop {
                 let mut signal = 0;
                 // SAFETY: `set` is an initialized signal set and `signal`
                 // is a local the call writes the signal's number to.
                 let failed = unsafe { libc::sigwait(&raw const set, &raw mut signal) };
-                if failed == 0 {
-                    // The write fails only when the counter is at its
-                    // maximum, and then the exit is pending anyway.
-                    let _ = exit.write(1);
+                if failed != 0 {
+                    continue;
                 }
+                if asked {
+                    die_of(signal);
+                }
+                asked = true;
+                // The write fails only when the counter is at its
+                // maximum, and then the exit is pending anyway.
+                let _ = exit.write(1);
             }
         })
         .context("Failed to spawn the signal thread")?;
     Ok(())
+}
+
+/// End the process the way `signal` would have, had it not been blocked:
+/// at once, with nothing put back, and with a status that says which signal
+/// it was.
+fn die_of(signal: libc::c_int) -> ! {
+    let mut only = MaybeUninit::<libc::sigset_t>::uninit();
+    // SAFETY: `sigemptyset` initializes the set that `sigaddset` and
+    // `pthread_sigmask` then read, and none of them keeps the pointer.
+    // Nothing has changed the signal's action from the default, which is to
+    // end the process, so raising it once this thread no longer blocks it
+    // does not return.
+    unsafe {
+        libc::sigemptyset(only.as_mut_ptr());
+        libc::sigaddset(only.as_mut_ptr(), signal);
+        libc::pthread_sigmask(libc::SIG_UNBLOCK, only.as_ptr(), std::ptr::null_mut());
+        libc::raise(signal);
+    }
+    // Not reached, unless the signal's action was changed after all.
+    std::process::abort()
 }
 
 #[cfg(test)]
@@ -102,17 +133,17 @@ mod tests {
             spawn(exit.try_clone().unwrap()).unwrap();
             assert!(exit.read().is_err());
 
+            // One signal only: a second would end the test run, as it is
+            // meant to end naos. That is tested with a real naos.
             let signals = signal_thread();
-            for signal in [libc::SIGTERM, libc::SIGINT] {
-                // SAFETY: `tgkill` takes three numbers and no pointers.
-                let sent =
-                    unsafe { libc::syscall(libc::SYS_tgkill, libc::getpid(), signals, signal) };
-                assert_eq!(sent, 0);
-                let deadline = Instant::now() + Duration::from_secs(5);
-                while exit.read().is_err() {
-                    assert!(Instant::now() < deadline, "signal {signal} was not seen");
-                    std::thread::sleep(Duration::from_millis(1));
-                }
+            // SAFETY: `tgkill` takes three numbers and no pointers.
+            let sent =
+                unsafe { libc::syscall(libc::SYS_tgkill, libc::getpid(), signals, libc::SIGINT) };
+            assert_eq!(sent, 0);
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while exit.read().is_err() {
+                assert!(Instant::now() < deadline, "the signal was not seen");
+                std::thread::sleep(Duration::from_millis(1));
             }
         })
         .join()
