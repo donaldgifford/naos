@@ -106,6 +106,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - The definition file, a console in a file, and two guests
 - The control socket and its requests
 - What the review and the repeated runs of phase 2 found
+- What a VM owns and what gives it back
 
 ### Testing
 
