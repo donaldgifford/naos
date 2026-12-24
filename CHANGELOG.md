@@ -84,6 +84,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Record the open decisions in IMPL-0005
 - Networking and SSH, and close IMPL-0005
 - Mark the designs implemented and the milestone ladder climbed
+- Propose one process per VM (ADR-0011)
 
 ### Testing
 

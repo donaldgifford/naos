@@ -72,6 +72,9 @@ gRPC, a config-file + CLI surface only, or a long-running daemon (libvirt-style)
 **Blocking dependencies:** M4 complete ([[0005-guest-networking-and-ssh]]);
 the process-model decision.
 
+> **2026-12-24:** M4 is complete. The process-model decision is proposed in
+> [[0011-one-process-per-vm]].
+
 ## References
 
 - [[0002-microvm-first-incremental-milestone-ladder]]
