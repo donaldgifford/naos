@@ -1,7 +1,7 @@
 ---
 id: DESIGN-0004
 title: "Block storage via virtio-blk"
-status: Draft
+status: Implemented
 author: Donald Gifford
 created: 2026-07-05
 ---
@@ -9,7 +9,7 @@ created: 2026-07-05
 
 # DESIGN 0004: Block storage via virtio-blk
 
-**Status:** Draft
+**Status:** Implemented
 **Author:** Donald Gifford
 **Date:** 2026-07-05
 

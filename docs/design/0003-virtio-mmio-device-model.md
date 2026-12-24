@@ -1,7 +1,7 @@
 ---
 id: DESIGN-0003
 title: "virtio-mmio device model"
-status: Draft
+status: Implemented
 author: Donald Gifford
 created: 2026-07-05
 ---
@@ -9,7 +9,7 @@ created: 2026-07-05
 
 # DESIGN 0003: virtio-mmio device model
 
-**Status:** Draft
+**Status:** Implemented
 **Author:** Donald Gifford
 **Date:** 2026-07-05
 

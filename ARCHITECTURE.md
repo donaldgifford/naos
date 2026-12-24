@@ -114,6 +114,12 @@ entry, GDT construction, page table setup, sregs, vCPU exit dispatch, PIO device
 emulation. Design lives in `docs/decisions/` under a separate DESIGN doc. This
 is the current focus of the project.
 
+As of 2026-12-24 naos-linux does more than this stage asked for. It has gone up
+the milestone ladder of ADR-0002: an interactive serial console, a disk
+(virtio-blk), and a network card (virtio-net on a host tap) that a guest can be
+reached through by SSH. The designs and plans are under `docs/design/` and
+`docs/impl/`.
+
 **Stage 2: naos-macos.** A minimum viable hypervisor targeting macOS hosts with
 Hypervisor.framework and aarch64 guests (on Apple Silicon). Parallel to
 naos-linux in philosophy and scope — boots an aarch64 Linux kernel to dmesg and
