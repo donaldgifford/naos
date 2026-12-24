@@ -92,6 +92,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Accept ADR-0011 and record the decisions in DESIGN-0006
 - Draft IMPL-0006, the plan for the VM definition and control socket
 - Record IMPL-0006 decisions and compare with the reference VMMs
+- Shape IMPL-0006's control path after Cloud Hypervisor
 
 ### Testing
 

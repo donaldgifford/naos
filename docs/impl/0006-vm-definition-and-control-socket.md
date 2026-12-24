@@ -111,40 +111,45 @@ the work:
 | The kick signal's handler is installed process-wide, once per vCPU thread, harmlessly | Nothing to do for a second VM |
 | `scripts/naos-net.sh` has one tap name and one address | Phase 1 gives it arguments |
 
-What the reference VMMs do, read from their source on 2026-12-24 before
-choosing the control loop (open question 3):
+What the reference VMMs do, read from their source on 2026-12-24. naos
+shares no code with either: it is built on the rust-vmm crates
+(`kvm-ioctls`, `vm-memory`, `virtio-queue`, `vm-superio`, `event-manager`,
+`vmm-sys-util`), which both of them also use. The question was which of
+the two to be shaped like, and the answer, decided on 2026-12-24, is
+**Cloud Hypervisor**, because its shape is the one that leads to pause,
+snapshot and reboot in place.
 
 | | Firecracker | Cloud Hypervisor | This plan |
 | --- | --- | --- | --- |
-| Threads | API, VMM, one per vCPU | HTTP, VMM, signals, one per vCPU, one or more per device | Control (main), event loop, vCPU |
-| Device emulation | One `event-manager` loop on the VMM thread | A thread and an epoll loop for each device | One `event-manager` loop, as now |
-| Who owns the VM's life | The VMM thread, in the same loop as the devices | The VMM thread, in a loop of its own (`epoll` and a `match` on an event number) | The control thread, in a loop of its own |
-| How a request arrives | The API thread parses HTTP, sends the request down a channel and writes an eventfd; the VMM thread handles it and answers on a channel | The same: a channel and `api_evt` | The control thread reads the socket itself |
-| The guest stops | The vCPU writes an eventfd the VMM thread watches | Three eventfds: exit, reset, guest exit | One eventfd, and the vCPU thread's result says why |
-| The guest resets | The process exits | Configurable: reboot in place, shut the VM down, or exit. Reboot drops the VM and builds a new one from its definition | One-shot exits; reusable builds a new VM |
-| Pause | A message to each vCPU thread and a kick; the vCPU answers when paused. The device loop is not run while paused | vCPUs first, then the guest's clock is saved, then the devices | See open questions 6 and 10 |
-| `SIGTERM` | Not handled | A thread turns `SIGTERM` and `SIGINT` into the exit event, and the terminal is restored | Handled as `shutdown` |
+| Threads | API, VMM, one per vCPU | HTTP, VMM, signals, one per vCPU, one or more per device | Control (main), API, signals, event loop, vCPU |
+| Who owns the VM's life | The VMM thread, in the same loop as the devices | The VMM thread, in a loop of its own: `epoll` and a `match` on an event number | As Cloud Hypervisor: the control thread, `epoll` and a `match` |
+| How a request arrives | The API thread parses it, sends it down a channel and writes an eventfd; the VMM thread handles it and answers on a channel | The same: a channel and `api_evt` | As both: an API thread, a channel and an eventfd |
+| The guest stops | The vCPU writes one eventfd | Three eventfds: exit, reset, guest exit | As Cloud Hypervisor: three eventfds |
+| The guest resets | The process exits | Configurable: reboot in place, shut the VM down, or exit. A reboot drops the VM and builds a new one from its definition | One-shot exits; reusable drops the VM and builds a new one |
+| Pause | A message to each vCPU and a kick; the device loop is not run while paused; `KVM_KVMCLOCK_CTRL` | vCPUs first, then the guest's clock is saved, then the devices; the clock is put back on resume | As Cloud Hypervisor, if open questions 6 and 10 are answered that way |
+| `SIGTERM` | Not handled: it kills the process | A thread turns `SIGTERM` and `SIGINT` into the exit event, and the terminal is restored | As Cloud Hypervisor |
+| Device emulation | One `event-manager` loop | A thread and an epoll loop for each device | **Unchanged:** the one `event-manager` loop naos has |
 
 What follows for this plan:
 
-- **The shape holds.** A control loop apart from the device loop is Cloud
-  Hypervisor's shape. Firecracker's single loop works because its API
-  thread does the slow part. `event-manager` is Firecracker's own crate
-  for exactly this.
-- **Rebuilding a VM from its definition is how a reboot is done** in the
-  one VMM that reboots in place. Phase 3 does the same.
-- **Why the guest stopped has to be carried**, and each reason needs its
-  own action. The plan has this; Cloud Hypervisor's three events confirm
-  it.
-- **Both parse requests off the thread that owns the VM.** Here the
-  control thread reads the socket itself, which is safe only if a slow or
-  silent client can never make it wait. Connections are therefore
-  non-blocking with a buffer each: a task in Phase 2.
-- **A signal becomes an event in the loop**, not work done in a handler.
-  Here that is a `signalfd` in the control loop.
-- **Two things were missing**, and are now open questions: what a paused
-  guest is told about time (6), and whether a paused VM's devices stop
-  (10).
+- **The control loop is our own**, in Cloud Hypervisor's shape: an `epoll`
+  set (through `vmm-sys-util`, which naos already uses) and a `match` on
+  what woke it: exit, reset, guest exit, or a request.
+- **Requests are parsed off the control thread.** An API thread owns the
+  socket and its connections. It sends each request down a channel with a
+  channel to answer on, and writes an eventfd. The control thread can then
+  never be made to wait by a client.
+- **Three events, three meanings.** Exit: the process is to end. Reset:
+  the guest asked to reboot. Guest exit: the guest halted for good. What
+  the control thread does with each depends on the rule.
+- **A reboot is a new VM from the same definition**, as Cloud Hypervisor's
+  `vm_reboot` does. Phase 3 does the same.
+- **Signals are turned into the exit event by a thread of their own.**
+- **The device loop is left alone.** naos serves all its devices from one
+  `event-manager` loop on one thread, decided in
+  [[0001-event-loop-and-concurrency-model]]. Cloud Hypervisor gives each
+  device its own thread. That difference is not touched by this plan, and
+  pausing one loop is simpler than pausing many.
 
 One correction to the design. Its test for `pause` was "the guest's clock,
 read before and after, shows the gap". It does not: the guest's clock is
@@ -244,9 +249,10 @@ its socket. One pull request.
 - [ ] Rename for what the things are (open question 2): today's `Vmm`
   becomes `Vm` in `vm.rs`, and the process-level code goes in `control.rs`.
 - [ ] `vcpu::run` returns why it ended: the guest reset, the guest halted
-  for good, or the host asked. Its callers and tests follow.
+  for good, or the host asked. The vCPU thread then writes the eventfd for
+  that reason: reset or guest exit. Its callers and tests follow.
 - [ ] Split `Vm::run` into `start`, which returns a handle holding both
-  threads, the stop flag and an eventfd written when the VM has stopped,
+  threads, the stop flag and the reset and guest-exit eventfds,
   and `join`, which does what `supervise` does now and returns the reason.
 - [ ] Add the pause flag: the vCPU thread checks it where it checks the
   stop flag, and waits on a condition variable while it is set. `pause`
@@ -261,26 +267,34 @@ its socket. One pull request.
   listening there, replace a dead file, mode `0600` with no moment at
   which it is wider (open question 4), and remove the file on every
   way out that runs destructors.
-- [ ] The control loop (open question 3): the listener, the connections,
-  and the VM's stopped eventfd. Requests one at a time. Every connection is
-  non-blocking and has its own buffer, so that no client can make the loop
-  wait. With no
-  `--api-socket` the loop has only the eventfd, and naos behaves as now.
+- [ ] The control loop (open question 3), in `control.rs`: an `epoll` set
+  from `vmm-sys-util` over the exit, reset, guest-exit and request
+  eventfds, and a `match` on which fired. With no `--api-socket` there is
+  no request eventfd, and naos behaves as now.
+- [ ] The API thread, in `api.rs`: it owns the listener and the
+  connections, reads and frames requests, sends each to the control thread
+  down a channel together with a channel for the answer, writes the
+  request eventfd, and writes the answer back to the client. The control
+  thread handles one request at a time.
 - [ ] `info` returns the state and the definition. `shutdown` stops the VM
   if there is one and ends the process with status 0.
-- [ ] Handle `SIGTERM` as `shutdown` (open question 5): block the signal
-  in every thread and read it from a `signalfd` in the control loop.
+- [ ] Signals (open question 5): block `SIGTERM` and `SIGINT` in every
+  thread, and wait for them on a thread of their own, which writes the
+  exit eventfd. The control loop then ends the VM, restores the terminal
+  and removes the socket, as for `shutdown`.
 - [ ] The `ctl` subcommand: one request, the answer printed, a non-zero
   status for an error or a socket that cannot be reached.
 - [ ] Unit tests: the state machine as a table of every request in every
   state; the framing cases above; two clients at once; a request cut off
-  by a client that leaves.
+  by a client that leaves; a client that connects and sends nothing does
+  not delay a guest's exit.
 - [ ] Guest tests: `info` says running; a guest printing ten lines a
   second prints none for two seconds after `pause` and goes on after
   `resume`; `stop` while paused; `stop` and `shutdown` end naos with
   status 0 and remove the socket; a second naos on the same socket path is
   refused; Ctrl-a x and the guest's own `reboot -f` still end naos with a
-  socket present; `SIGTERM` restores the terminal and removes the socket.
+  socket present; `SIGTERM`, and `SIGINT` with a file console, each end
+  naos with status 0, the terminal restored and the socket removed.
 - [ ] Run the pause and stop tests two hundred times each, looking for a
   request that hangs.
 - [ ] Deliberate breakages of the state machine, the framing and the pause
@@ -288,7 +302,7 @@ its socket. One pull request.
 - [ ] An independent review of the threads' interplay before the pull
   request, as for the tap.
 - [ ] `DEVELOPMENT.md`: the socket, the requests, `ctl`. `CLAUDE.md`:
-  `vm.rs`, `control.rs`, `protocol.rs`.
+  `vm.rs`, `control.rs`, `api.rs`, `signals.rs`, `protocol.rs`.
 
 <!--docz:tasks:end-->
 
@@ -435,7 +449,9 @@ one-shot rule becomes something the VMM enforces. One pull request.
 | `crates/naos-linux/src/config.rs` | Create | `VmConfig` and its rules, the command line, the devices |
 | `crates/naos-linux/src/main.rs` | Modify | Flags become optional; `--config`, `--api-socket`, `--reusable`, `--console`, `--ip`, `--gateway`; the `ctl` subcommand |
 | `crates/naos-linux/src/vmm.rs` | Rename | Becomes `vm.rs`; `Vm::new(&VmConfig)`, `start`, `join` |
-| `crates/naos-linux/src/control.rs` | Create | The control loop, the socket, the state machine |
+| `crates/naos-linux/src/control.rs` | Create | The control loop and the state machine |
+| `crates/naos-linux/src/api.rs` | Create | The API thread: the socket and its connections |
+| `crates/naos-linux/src/signals.rs` | Create | The thread that turns signals into the exit event |
 | `crates/naos-linux/src/protocol.rs` | Create | Requests, responses, line framing |
 | `crates/naos-linux/src/vcpu.rs` | Modify | Why the vCPU ended; the pause flag |
 | `crates/naos-linux/src/serial.rs` | Modify | The output is a parameter |
@@ -492,8 +508,9 @@ one-shot rule becomes something the VMM enforces. One pull request.
 
 Each question has lettered options. **a** is the recommendation, the
 others are alternatives, and **other** is for an answer not listed.
-Questions 1 to 5 and 7 to 9 were decided on 2026-12-24. Questions 6 and 10
-are open.
+Questions 1 to 5 and 7 to 9 were decided on 2026-12-24, with 3 and 5
+revised the same day to follow Cloud Hypervisor. Questions 6 and 10 are
+open.
 
 ### 1. Pull requests
 
@@ -525,11 +542,15 @@ it, the process that holds one.
 
 - **a.** `event-manager`, as the VM's event loop uses. One way of
   writing a loop in the codebase, and the subscriber tests carry over.
-- **b.** `poll(2)` directly. A few dozen lines, no trait, and nothing
+- **b.** A loop of our own. A few dozen lines, no trait, and nothing
   shared with the VM's loop.
-- **other:**
+- **other:** A loop of our own in Cloud Hypervisor's shape: `epoll` and a
+  `match` on an event, with requests handed over from an API thread by a
+  channel and an eventfd.
 
-**Decision:** a, on 2026-12-24. `event-manager`. Decided after reading how Firecracker and Cloud Hypervisor do it: see "What the reference VMMs do" above.
+**Decision:** other, on 2026-12-24, replacing a first answer of a. The
+control loop is shaped like Cloud Hypervisor's, as is the rest of the
+control path: see "What the reference VMMs do" above.
 
 ### 4. The serial port's output, and the socket's permissions
 
@@ -561,7 +582,11 @@ Phase 2 a socket file would stay too. A service manager stops things with
   file console, since a raw terminal sends Ctrl-C to the guest.
 - **other:**
 
-**Decision:** a, on 2026-12-24. Handle `SIGTERM` as `shutdown`, in Phase 2. What stopping the manager means for running VMs is a question for the manager's design, not this plan: see Out of Scope.
+**Decision:** c, on 2026-12-24, replacing a first answer of a, to match
+Cloud Hypervisor: `SIGTERM` and `SIGINT` both end the VMM in an orderly
+way, through a thread that writes the exit event. (Firecracker handles
+neither; `SIGTERM` kills it.) What stopping the manager means for running
+VMs is a question for the manager's design: see Out of Scope.
 
 ### 6. A paused guest's clock
 
@@ -575,18 +600,18 @@ resume", and ignores a failure. Cloud Hypervisor does the same and also
 reads the guest's clock at pause and writes it back at resume, so that the
 guest's time does not move across the pause.
 
-Having read them, the recommendation moves from a to b. The letters are
-kept as they were when the question was first asked.
+With Cloud Hypervisor as the shape to follow, the recommendation is c.
+The letters are kept as they were when the question was first asked.
 
 - **a.** Wait only, and document that a paused guest's clock runs on.
 - **b.** Call `KVM_KVMCLOCK_CTRL` when the vCPU pauses, ignoring a failure,
-  as Firecracker does. **Recommended now.** One ioctl, which `kvm-ioctls`
+  as Firecracker does. One ioctl, which `kvm-ioctls`
   already has. Its limits: it stops the watchdog's false alarm and nothing
   else, so the guest's clock still jumps and every timer that came due
   fires at once on resume; it fails, harmlessly, for a guest that does not
   use KVM's clock; it is x86 only; and the test kernel has no watchdog, so
   a test can show that the call is made and not that it helps.
-- **c.** b, and also save and restore the guest's clock (`KVM_GET_CLOCK`,
+- **c.** **Recommended.** b, and also save and restore the guest's clock (`KVM_GET_CLOCK`,
   `KVM_SET_CLOCK`), as Cloud Hypervisor does. The guest then does not see
   the pause at all. It is what a snapshot needs, and it can be tested (the
   guest's clock does not move). More to get right, and it makes the
@@ -643,7 +668,8 @@ event loop while the microVM is paused; Cloud Hypervisor pauses its
 device threads after its vCPUs. A snapshot needs it: memory must not move
 while it is copied.
 
-- **a.** `pause` stops the VM's event loop too, in Phase 2: the loop's
+- **a.** As Cloud Hypervisor: `pause` stops the VM's event loop too, after
+  the vCPU, in Phase 2: the loop's
   thread waits, as the vCPU thread does, and `pause` returns when both are
   waiting. "Paused" then means what a snapshot will need it to mean, and
   that meaning does not change later. Frames that arrive wait in the tap,
