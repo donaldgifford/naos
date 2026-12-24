@@ -46,6 +46,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Stop naos when the guest halts for good or panics
 - Give the test kernel futexes, which a glibc SSH server needs
 - Net-down turns forwarding off again if net-nat turned it on
+- Let the guest through Docker's filter when net-nat is used
 
 ### Refactor
 
@@ -82,6 +83,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Refresh IMPL-0005 against the current code
 - Record the open decisions in IMPL-0005
 - Networking and SSH, and close IMPL-0005
+- Mark the designs implemented and the milestone ladder climbed
 
 ### Testing
 
@@ -94,6 +96,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Prove the virtio disk keeps data intact and durable
 - Check the link's flags, not its state line
 - Show the SSH server's log when it cannot be reached
+- Test net-nat with a guest and a second network namespace
 
 ### Miscellaneous Tasks
 

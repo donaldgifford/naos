@@ -368,9 +368,15 @@ packets on between all its interfaces, not only for the guest, and a firewall
 that does not filter forwarded traffic will not stop that. `net-down` removes
 the rule, and turns forwarding off again if `net-nat` was what turned it on.
 
-`net-nat` has been tested in a network namespace, where a guest reached an
-address beyond the host with the rule and not without it. It has not been run
-against a real host's firewall, which may drop forwarded packets by itself.
+On a host with Docker, which drops forwarded packets it has no rule for,
+`net-nat` also adds two rules to Docker's `DOCKER-USER` chain to let the guest
+through, and `net-down` removes them. Any other firewall that drops forwarded
+packets you must open yourself.
+
+`just test-net-nat` tests it: a guest must reach an address in a second network
+namespace with the rule and not without it, and `net-down` must put forwarding
+back. CI runs it. It needs `sudo` and `nft`; the top of
+`scripts/test-net-nat.sh` says how to run it with neither.
 
 To put the guest on your LAN instead, with an address from your own DHCP server,
 a bridge does it. naos does not set one up. In outline: make a bridge, add your

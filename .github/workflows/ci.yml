@@ -138,6 +138,11 @@ jobs:
           ip -brief address show naos-tap0
       - name: Run tests
         run: just test
+      # After the tests: this takes the tap away when it is done.
+      - name: Test NAT for the guest
+        run: |
+          command -v nft >/dev/null || sudo apt-get install -y nftables
+          just test-net-nat
 
   coverage:
     name: Coverage

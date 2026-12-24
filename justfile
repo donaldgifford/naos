@@ -127,6 +127,12 @@ net-up:
 net-nat:
     ./scripts/naos-net.sh nat
 
+# Test net-nat with a guest and a second network namespace (asks for sudo)
+[group('network')]
+test-net-nat:
+    cargo build -p {{ crate }}
+    sudo ./scripts/test-net-nat.sh target/debug/{{ crate }}
+
 # Remove naos-tap0, and the NAT rule if there is one (asks for sudo)
 [group('network')]
 net-down:

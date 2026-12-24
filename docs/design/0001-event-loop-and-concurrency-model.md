@@ -1,7 +1,7 @@
 ---
 id: DESIGN-0001
 title: "Event loop and concurrency model"
-status: Draft
+status: Implemented
 author: Donald Gifford
 created: 2026-07-05
 ---
@@ -9,7 +9,7 @@ created: 2026-07-05
 
 # DESIGN 0001: Event loop and concurrency model
 
-**Status:** Draft
+**Status:** Implemented
 **Author:** Donald Gifford
 **Date:** 2026-07-05
 

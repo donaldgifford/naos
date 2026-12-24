@@ -53,6 +53,35 @@ need() {
     || die "Required tool not found: $1 ($2). See DEVELOPMENT.md."
 }
 
+# Docker makes the host drop every forwarded packet it has no rule for, and
+# gives its users one chain to put their own rules in. A rule in a table of
+# ours could not let a packet through: a drop anywhere is final.
+has_docker_chain() {
+  command -v iptables >/dev/null 2>&1 \
+    && iptables -w -n -L DOCKER-USER >/dev/null 2>&1
+}
+
+# Add (-I) or remove (-D) one rule of Docker's chain: add only what is not
+# there, and remove only what is.
+#   docker_rule -I|-D <rule...>
+docker_rule() {
+  local action="$1" present=yes
+  shift
+  iptables -w -C DOCKER-USER "$@" 2>/dev/null || present=no
+  if [[ "${action}" == "-I" && "${present}" == "no" ]] \
+    || [[ "${action}" == "-D" && "${present}" == "yes" ]]; then
+    iptables -w "${action}" DOCKER-USER "$@"
+  fi
+}
+
+# The two rules that let the guest's packets through Docker's filter: what
+# the guest sends, and the answers to it.
+#   docker_rules -I|-D
+docker_rules() {
+  docker_rule "$1" -i "${TAP}" -j ACCEPT
+  docker_rule "$1" -o "${TAP}" -m conntrack --ctstate "RELATED,ESTABLISHED" -j ACCEPT
+}
+
 tap_exists() {
   ip link show dev "${TAP}" >/dev/null 2>&1
 }
@@ -91,9 +120,13 @@ nat() {
   # under this host's address.
   nft add rule ip "${NFT_TABLE}" postrouting \
     ip saddr "${GUEST_NETWORK}" oifname != "${TAP}" masquerade
+  if has_docker_chain; then
+    docker_rules -I
+    err "Docker's filter now lets ${TAP} through."
+  fi
   err "The guest reaches the network through this host."
   err "IPv4 forwarding is on for the whole host until \"$0 down\"."
-  err "A firewall that drops forwarded packets must also allow ${TAP}."
+  err "Any other firewall that drops forwarded packets must also allow ${TAP}."
 }
 
 down() {
@@ -104,6 +137,9 @@ down() {
       err "IPv4 forwarding is off again."
     fi
     nft delete table ip "${NFT_TABLE}"
+  fi
+  if has_docker_chain; then
+    docker_rules -D
   fi
   if tap_exists; then
     ip link delete dev "${TAP}"

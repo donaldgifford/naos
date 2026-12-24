@@ -62,6 +62,9 @@ milestone a demoable artifact with a clear success criterion:
   `ssh user@<vm-ip>` from the host, run commands, exit. Detailed in
   [[0005-guest-networking-and-ssh]].
 
+> **2026-12-24:** M2, M3 and M4 are done. The ladder does not say what comes
+> after M4.
+
 Interactive access is **serial-console-first**: "log in and run commands and
 exit" is delivered at M2 over the serial console. SSH is a *network* capability
 (M4), not a prerequisite for logging in.
