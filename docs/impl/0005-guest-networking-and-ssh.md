@@ -391,6 +391,8 @@ Done on 2026-12-23.
 - The initramfs grew from about 120 KB to about 370 KB.
 - With the host's C library on Debian or Ubuntu the build is a static
   glibc one. That is what CI builds. Here it was built with musl.
+  The glibc build aborted at start in CI until the kernel had `FUTEX`,
+  which musl had not needed.
 
 #### Success Criteria
 

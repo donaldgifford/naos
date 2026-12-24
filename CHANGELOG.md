@@ -44,6 +44,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Report an unusable virtqueue instead of stalling
 - Check the virtio device count before building the command line
 - Stop naos when the guest halts for good or panics
+- Give the test kernel futexes, which a glibc SSH server needs
 
 ### Refactor
 
@@ -91,6 +92,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Build the test kernel with the block layer and virtio_blk
 - Prove the virtio disk keeps data intact and durable
 - Check the link's flags, not its state line
+- Show the SSH server's log when it cannot be reached
 
 ### Miscellaneous Tasks
 

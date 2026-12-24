@@ -282,11 +282,9 @@ impl Guest {
         let deadline = Instant::now() + Duration::from_secs(20);
         while TcpStream::connect_timeout(&address, Duration::from_millis(200)).is_err() {
             if Instant::now() > deadline || guest.naos.try_wait().unwrap().is_some() {
-                // What the server said, and whether it is running.
-                let _ = guest
-                    .keyboard
-                    .write_all(b"\ncat /var/log/dropbear.log; ps | grep drop; dropbear -F -E -R -p 2222 & sleep 2\n");
-                std::thread::sleep(Duration::from_secs(3));
+                // What the server said when it started.
+                let _ = guest.keyboard.write_all(b"\ncat /var/log/dropbear.log\n");
+                std::thread::sleep(Duration::from_secs(1));
                 let console = guest.stop();
                 panic!("no SSH server at {address}\n--- console ---\n{console}");
             }
