@@ -88,7 +88,7 @@ impl Naos {
             child,
             socket,
             log,
-            deadline: Instant::now() + Duration::from_secs(GUEST_TIMEOUT_SECS.parse().unwrap()),
+            deadline: Instant::now() + DEADLINE,
         }
     }
 
@@ -277,6 +277,13 @@ impl Holdings {
 
 /// How many VMs the disk tests below run one after the other.
 const VMS: usize = 6;
+
+/// How long one of these tests may take. Twenty boots are a few seconds
+/// here, and half a minute under the coverage build with other tests
+/// running beside it, which is where one of them ran out of time. The
+/// limit in `.config/nextest.toml` for this file is above this one, so
+/// that a test that is too slow fails with what the guests said.
+const DEADLINE: Duration = Duration::from_secs(150);
 
 /// The flag for the rule under which a guest that resets is booted again.
 const REUSABLE: &[&str] = &["--reusable"];

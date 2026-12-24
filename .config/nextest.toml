@@ -11,3 +11,10 @@ tap = { max-threads = 1 }
 [[profile.default.overrides]]
 filter = 'binary(net_e2e) | test(/virtio::net::/) | (binary(rebuild_e2e) & test(/network_card/))'
 test-group = 'tap'
+
+# The rebuild tests boot a guest twenty times and more. Under the coverage
+# build that takes half a minute, so they get longer than the default, and
+# longer than their own deadline of 150 seconds.
+[[profile.default.overrides]]
+filter = 'binary(rebuild_e2e)'
+slow-timeout = { period = "60s", terminate-after = 3 }

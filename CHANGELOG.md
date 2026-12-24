@@ -129,6 +129,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Twenty VMs in one process leave it no bigger
 - Both rules against real guests, and the leak tests on --reusable
 - Wait for the pipe to fill, and not three seconds, before the first signal
+- Give the rebuild tests the time the coverage build needs
 
 ### Miscellaneous Tasks
 
