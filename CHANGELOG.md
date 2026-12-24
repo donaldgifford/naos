@@ -86,6 +86,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Mark the designs implemented and the milestone ladder climbed
 - Propose one process per VM (ADR-0011)
 - Rewrite ADR-0011 as one VM per VMM process, which may outlive it
+- ADR-0011 keeps both rules, one-shot by default and reusable by choice
 
 ### Testing
 

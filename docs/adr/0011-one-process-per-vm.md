@@ -60,7 +60,8 @@ on 2026-12-24:
   `vm.boot`, `vm.delete`) names no VM, because there is only one. The
   difference is that the process and the VM have separate lives. The VMM
   can start with no VM, be given one over its socket, delete it, and be
-  given another. Arguments can only launch; everything after that goes
+  given another. Its live migration depends on this: the destination is
+  started empty and told to receive. Arguments can only launch; everything after that goes
   through the socket.
 
 Neither holds several VMs in one process, and neither contains the program
@@ -72,16 +73,27 @@ that manages a fleet.
    time. Many VMs are many processes, and nothing in naos limits how many
    run at once.
 
-2. **The VMM may outlive its VM.** The VM is a thing inside the process
-   with a life of its own, as in Cloud Hypervisor: the process can exist
-   with no VM yet, and can be given another when one has stopped. Started
-   from arguments alone, as now, naos still exits when the guest stops;
-   that is the case with nobody to give it another.
+2. **The VM has a life of its own inside the process, and each VMM is
+   told which of two rules to follow.** The mechanism is Cloud
+   Hypervisor's: the process can exist with no VM yet, and outlast one.
+   Firecracker's rule is then a choice made on top of it, not a different
+   design.
+
+   - **One-shot**, the default. The VMM takes exactly one VM. When that
+     guest stops, the process exits. It refuses a second VM, whoever asks.
+     This is what naos does today, and it is the rule for a guest that is
+     not trusted.
+   - **Reusable**, chosen per VMM. The VMM stays when its guest stops. It
+     can reboot the guest, take a new definition, restore a snapshot, or
+     wait, empty, for a VM to arrive.
+
+   One-shot is kept by the VMM itself. A manager that promised not to
+   reuse a process would be one bug away from breaking the promise.
 
 3. **Each VMM has a control surface for its one VM**: a definition file to
    start from and a socket to be asked things on. This is the next
-   milestone, designed in [[0007-management-and-control-api]]. Point 2 has
-   no meaning until it exists.
+   milestone, designed in [[0007-management-and-control-api]]. The reusable
+   rule of point 2 has no meaning until it exists.
 
 4. **The manager is a separate program, and comes later.** Knowing every
    VM, giving each its tap, address and disk, and starting and stopping VMM
@@ -106,7 +118,12 @@ that manages a fleet.
   its own sandbox, user and resource limits.
 - **The host's tools already work.** `ps`, `kill`, cgroups and exit
   statuses each describe one VM.
-- **A VM can be replaced without replacing its process.** A guest's reboot
+- **Neither kind of workload is given up.** A guest that is not trusted
+  gets a process of its own that is never reused. A long-lived guest of the
+  operator's own gets a VMM that it can be rebooted, redefined and restored
+  in. The one-shot rule costs nothing to keep: it is today's behaviour.
+- **A VM can be replaced without replacing its process**, under the
+  reusable rule. A guest's reboot
   can become a real reboot, where today naos exits. A VM can be stopped and
   defined again over the same socket. A VMM can wait, empty, for a VM that
   arrives later: restored from a snapshot, or one day moved from another
@@ -115,24 +132,28 @@ that manages a fleet.
 
 ### Negative
 
-- **More states to get right.** "A VMM with no VM" and "a VM that has
+- **More states to get right**, all of them in the reusable rule. "A VMM
+  with no VM" and "a VM that has
   stopped, in a VMM that has not" do not exist today. Everything a VM owns
   (memory, vCPU thread, devices, file descriptors, the terminal's mode)
   must be given back when the VM goes, not when the process does. Today
   the process exiting does that for free.
 - **Reuse weakens confinement.** A process that has run one guest and then
-  runs another carries whatever the first did to it. Firecracker ends the
-  process with the microVM for this reason. Where guests are not trusted,
-  the manager should start a new process for each.
+  runs another carries whatever the first did to it. This is why one-shot
+  is the default and why the VMM enforces it.
+- **Two rules are more to explain and to test than one.** naos prefers
+  opinions to options. This option is kept because the two rules serve
+  different guests, and because having the mechanism and forbidding its
+  use would save nothing.
 - **Until the manager exists, running many VMs is manual**: one tap, one
   address and one command per guest, by hand.
 - **A control surface per VM** means one socket per guest to name and find.
 
 ### Neutral
 
-- Snapshot and restore do not depend on point 2. Firecracker restores a
-  snapshot into a new process. Point 2 makes restoring into a running VMM
-  possible; it is not what makes snapshots possible. naos has no snapshot
+- Snapshot and restore do not depend on the reusable rule. Firecracker
+  restores a snapshot into a new process. The reusable rule makes restoring
+  into a running VMM possible; it is not what makes snapshots possible. naos has no snapshot
   design yet.
 - Memory and start-up cost per process are small beside a guest's memory.
 - The terminal-as-console suits one foreground VM. An unattended VMM needs
@@ -147,10 +168,12 @@ that manages a fleet.
   other, and the VMM gains shared state and locking. Neither Firecracker
   nor Cloud Hypervisor works this way.
 - **The process ends with its VM, always (Firecracker's rule).** Simpler:
-  no empty VMM, and exit cleans everything up. Rejected as the rule, kept
-  as the behaviour when naos is started from arguments. Making the VM's
-  life separable later, after a control surface and a manager had been
-  built on the other assumption, would cost more than doing it now.
+  no empty VMM, and exit cleans everything up. Rejected as the only rule,
+  kept as the default one. It rules out a real reboot, restoring into a
+  running VMM, and receiving a VM from elsewhere.
+- **The VMM always outlives its VM (Cloud Hypervisor's rule).** Rejected as
+  the only rule: it leaves the safety of never reusing a process to
+  whoever starts the VMMs.
 - **Leave many VMs to the host's service manager.** An earlier draft of
   this record said so. Rejected: running many VMs manageably is a goal of
   naos, not something to hand to another tool.
