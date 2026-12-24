@@ -2,3 +2,12 @@
 # test instead of letting the run hang until the CI job times out.
 [profile.default]
 slow-timeout = { period = "20s", terminate-after = 3 }
+
+# A tap carries one guest at a time, so the tests that attach to the test tap
+# take turns.
+[test-groups]
+tap = { max-threads = 1 }
+
+[[profile.default.overrides]]
+filter = 'binary(net_e2e) | test(/virtio::net::/)'
+test-group = 'tap'

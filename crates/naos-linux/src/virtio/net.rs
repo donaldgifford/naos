@@ -20,9 +20,20 @@
 // Where frames go
 // ---------------
 // The device does not know. It hands outgoing frames to a `Backend` and
-// asks it for incoming ones. Until the tap backend exists the only one
-// outside the tests is `Discard`: the guest gets a working `eth0` on a
-// network with nobody else on it.
+// asks it for incoming ones. The backend of a real guest is a host tap
+// device (`net/tap.rs`); the tests have one they hold the other end of.
+//
+// What brings a frame in
+// ----------------------
+// Two things make the device look for incoming frames, and both run the
+// same pass (`receive`):
+//
+//   - the backend's descriptor becomes readable: a frame arrived
+//   - the driver kicks the receive queue: it posted buffers
+//
+// The pass delivers frames until the backend has no more, the driver has
+// no buffer left, or it has done a queue's worth and asks to be called
+// again.
 //
 // When the guest is slow
 // ----------------------
@@ -30,9 +41,17 @@
 // device then keeps that one frame, asks the backend for no more, and
 // delivers it when the driver posts buffers and kicks the receive queue.
 // Nothing is lost here; whatever is behind the backend does the queueing.
+//
+// The event loop hears of the descriptor once per arrival, not for as long
+// as frames wait (see `VirtioDevice::event`). So a pass that stops early
+// must be sure of being run again: by the kick when it stopped for want of
+// a buffer, and by returning `true` when it stopped at its limit. A pass
+// that stopped because the device is not running is picked up by the kick
+// that follows the driver's first buffers.
 
 use std::fmt;
 use std::io::{self, Read};
+use std::os::fd::RawFd;
 use std::str::FromStr;
 use std::sync::Arc;
 
@@ -43,6 +62,8 @@ use vm_memory::{Bytes, GuestMemoryMmap};
 
 use super::device::{Interrupt, VirtioDevice};
 use super::queue::{Buffer, serve_requests, take_requests};
+
+pub mod tap;
 
 /// The device type of a network card (virtio 1.2 section 5.1.1).
 const DEVICE_TYPE: u32 = 1;
@@ -111,6 +132,10 @@ impl FromStr for Mac {
         if bytes[0] & 1 != 0 {
             bail!("this is a multicast address, which a network card cannot have");
         }
+        // Linux will not bring up a card whose address is all zeros.
+        if bytes == [0; 6] {
+            bail!("the all-zero address is not one a network card can have");
+        }
         Ok(Self(bytes))
     }
 }
@@ -142,19 +167,10 @@ pub trait Backend: Send {
     /// The backend is broken. The device stops and asks the driver for a
     /// reset.
     fn receive(&mut self, frame: &mut [u8]) -> io::Result<Option<usize>>;
-}
 
-/// A network with nobody on it: what is sent is gone and nothing arrives.
-pub struct Discard;
-
-impl Backend for Discard {
-    fn send(&mut self, _frame: &[u8]) -> io::Result<()> {
-        Ok(())
-    }
-
-    fn receive(&mut self, _frame: &mut [u8]) -> io::Result<Option<usize>> {
-        Ok(None)
-    }
+    /// A descriptor that becomes readable when a frame arrives, for the
+    /// event loop to watch: see `VirtioDevice::event`.
+    fn event(&self) -> Option<RawFd>;
 }
 
 /// What a running device holds, from `activate` to `reset`.
@@ -350,6 +366,15 @@ impl VirtioDevice for Net {
         }
     }
 
+    fn event(&self) -> Option<RawFd> {
+        self.backend.event()
+    }
+
+    // A frame arrived.
+    fn process_event(&mut self) -> Result<bool> {
+        self.receive()
+    }
+
     fn reset(&mut self) {
         self.running = None;
         // A frame that arrived for a driver that has gone away.
@@ -361,6 +386,7 @@ impl VirtioDevice for Net {
 mod tests {
     use std::collections::VecDeque;
     use std::io;
+    use std::os::fd::RawFd;
     use std::sync::{Arc, Mutex};
 
     use virtio_queue::desc::RawDescriptor;
@@ -369,7 +395,7 @@ mod tests {
     use virtio_queue::{Queue, QueueT};
     use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
 
-    use super::{Backend, Discard, HEADER_LEN, MAX_FRAME, Mac, Net, QUEUE_SIZE};
+    use super::{Backend, HEADER_LEN, MAX_FRAME, Mac, Net, QUEUE_SIZE};
     use crate::virtio::device::{Interrupt, VirtioDevice};
 
     #[test]
@@ -404,6 +430,12 @@ mod tests {
         ] {
             assert!(text.parse::<Mac>().is_err(), "{text:?}");
         }
+    }
+
+    #[test]
+    fn an_all_zero_mac_is_refused() {
+        assert!("00:00:00:00:00:00".parse::<Mac>().is_err());
+        assert!("00:00:00:00:00:01".parse::<Mac>().is_ok());
     }
 
     #[test]
@@ -467,6 +499,10 @@ mod tests {
                 arrived.len()
             }))
         }
+
+        fn event(&self) -> Option<RawFd> {
+            None
+        }
     }
 
     const MAC: Mac = Mac([0x02, 0x11, 0x22, 0x33, 0x44, 0x55]);
@@ -479,7 +515,7 @@ mod tests {
 
     #[test]
     fn it_is_a_network_card_with_two_queues_that_offers_its_mac() {
-        let net = Net::new(MAC, Box::new(Discard));
+        let net = Net::new(MAC, Box::new(Fake::default()));
         assert_eq!(net.device_type(), 1);
         assert_eq!(net.queue_max_sizes(), [QUEUE_SIZE, QUEUE_SIZE]);
         assert_eq!(net.device_features(), 1 << 5);
@@ -487,7 +523,7 @@ mod tests {
 
     #[test]
     fn the_config_space_is_the_mac_and_then_zero() {
-        let net = Net::new(MAC, Box::new(Discard));
+        let net = Net::new(MAC, Box::new(Fake::default()));
         assert_eq!(config(&net, 0, 6), MAC.0);
         // Read a byte at a time, as Linux does, and past the end.
         assert_eq!(config(&net, 5, 1), [0x55]);
@@ -498,7 +534,7 @@ mod tests {
 
     #[test]
     fn a_config_write_does_not_change_the_mac() {
-        let mut net = Net::new(MAC, Box::new(Discard));
+        let mut net = Net::new(MAC, Box::new(Fake::default()));
         net.write_config(0, &[0xFF; 6]);
         assert_eq!(config(&net, 0, 6), MAC.0);
     }
@@ -910,6 +946,157 @@ mod tests {
     }
 
     #[test]
+    fn a_frame_arriving_is_delivered_without_a_kick() {
+        let mem = memory();
+        let mut card = card(&mem);
+        post_buffers(&card, 0, 4, BUFFER_LEN);
+        let arrived = frame(60, 7);
+        card.wire
+            .lock()
+            .unwrap()
+            .arriving
+            .push_back(arrived.clone());
+
+        // What the event loop calls when the backend's descriptor becomes
+        // readable.
+        assert!(!card.net.process_event().unwrap());
+
+        assert_eq!(used(&mem, RECEIVE_USED), 1);
+        assert_eq!(bytes(&mem, buffer(0) + 12, 60), arrived);
+        assert_eq!(card.interrupt.status(), 1);
+    }
+
+    #[test]
+    fn a_frame_arriving_before_the_driver_is_up_waits_for_it() {
+        let mem = memory();
+        let fake = Fake::default();
+        let wire = Arc::clone(&fake.0);
+        let mut net = Net::new(MAC, Box::new(fake));
+        wire.lock().unwrap().arriving.push_back(frame(60, 7));
+
+        // Not running: the frame stays where it is.
+        assert!(!net.process_event().unwrap());
+        assert_eq!(wire.lock().unwrap().asked, 0);
+
+        // The driver comes up, posts buffers and kicks.
+        let (receive, _transmit, device_side) = queues(&mem);
+        net.activate(Arc::clone(&mem), device_side, Interrupt::new().unwrap());
+        let buffers = [RawDescriptor::from(Descriptor::new(
+            buffer(0),
+            BUFFER_LEN,
+            WRITE,
+            0,
+        ))];
+        receive.add_desc_chains(&buffers, 0).unwrap();
+        net.process_queue(0).unwrap();
+        assert_eq!(used(&mem, RECEIVE_USED), 1);
+    }
+
+    #[test]
+    fn the_backends_descriptor_is_the_devices() {
+        struct WithEvent;
+        impl Backend for WithEvent {
+            fn send(&mut self, _frame: &[u8]) -> io::Result<()> {
+                Ok(())
+            }
+            fn receive(&mut self, _frame: &mut [u8]) -> io::Result<Option<usize>> {
+                Ok(None)
+            }
+            fn event(&self) -> Option<RawFd> {
+                Some(42)
+            }
+        }
+        assert_eq!(Net::new(MAC, Box::new(WithEvent)).event(), Some(42));
+        assert_eq!(Net::new(MAC, Box::new(Fake::default())).event(), None);
+    }
+
+    // The whole of receive against a real tap, with a driver that is slow
+    // to post buffers: more frames than the tap itself will queue.
+    #[test]
+    fn a_flood_on_a_real_tap_is_delivered_in_order_and_the_card_still_works_after() {
+        use super::tap::tests::{HostSide, is_test_frame, test_frame, test_tap};
+
+        let Some(tap) = test_tap() else {
+            return;
+        };
+        let Some(host) = HostSide::open() else {
+            return;
+        };
+        let mem = memory();
+        let mut net = Net::new(MAC, Box::new(tap));
+        let (receive, _transmit, device_side) = queues(&mem);
+        net.activate(Arc::clone(&mem), device_side, Interrupt::new().unwrap());
+
+        // The host sends 1500 frames while the driver has no buffer
+        // posted. The tap queues what it can and the host drops the rest.
+        let sent: u16 = 1500;
+        for number in 0..sent {
+            let mut frame = test_frame(64, 0);
+            frame[14..16].copy_from_slice(&number.to_be_bytes());
+            host.send(&frame);
+        }
+        // The event loop's call: one frame is taken and held.
+        assert!(!net.process_event().unwrap());
+        assert_eq!(used(&mem, RECEIVE_USED), 0);
+
+        // The driver posts 8 buffers at a time and kicks, until nothing
+        // more comes. Frames of the host's own may be among them.
+        // The mock cannot go round the ring, so the ring is written by
+        // hand: after two 16-bit fields, flags and index, one 16-bit
+        // descriptor number per slot. The same 8 descriptors each time.
+        for slot in 0..8 {
+            let buffer = Descriptor::new(buffer(slot), BUFFER_LEN, WRITE, 0);
+            receive
+                .desc_table()
+                .store(slot, RawDescriptor::from(buffer))
+                .unwrap();
+        }
+        let ring = receive.avail_addr().0;
+        let mut numbers = Vec::new();
+        let mut posted: u16 = 0;
+        loop {
+            for slot in 0..8 {
+                let at = ring + 4 + u64::from((posted + slot) % 16) * 2;
+                mem.write_obj(slot.to_le(), GuestAddress(at)).unwrap();
+            }
+            let index = posted.wrapping_add(8);
+            mem.write_obj(index.to_le(), GuestAddress(ring + 2))
+                .unwrap();
+            net.process_queue(0).unwrap();
+            let delivered = used(&mem, RECEIVE_USED).wrapping_sub(posted);
+            for slot in 0..delivered {
+                let frame = bytes(&mem, buffer(slot) + 12, 64);
+                if is_test_frame(&frame) {
+                    numbers.push(u16::from_be_bytes([frame[14], frame[15]]));
+                }
+            }
+            if delivered < 8 {
+                break;
+            }
+            posted += 8;
+        }
+
+        // Everything the tap queued came through, in the order sent, and
+        // the first frames were not among the dropped.
+        assert!(numbers.len() >= 500, "only {} arrived", numbers.len());
+        assert!(numbers.len() < usize::from(sent), "the tap dropped nothing");
+        assert!(numbers.is_sorted(), "{numbers:?}");
+        assert_eq!(numbers[..3], [0, 1, 2]);
+
+        // The tap ran dry with buffers still posted. A frame that comes
+        // now is news, and is delivered on the event loop's call.
+        let before = used(&mem, RECEIVE_USED);
+        let mut last = test_frame(64, 0);
+        last[14..16].copy_from_slice(&0xFFFF_u16.to_be_bytes());
+        host.send(&last);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while used(&mem, RECEIVE_USED) == before {
+            assert!(std::time::Instant::now() < deadline, "the frame never came");
+            net.process_event().unwrap();
+        }
+    }
+
+    #[test]
     fn a_reset_forgets_the_frame_it_was_holding() {
         let mem = memory();
         let mut card = card(&mem);
@@ -947,7 +1134,7 @@ mod tests {
     #[test]
     fn a_device_given_one_queue_does_not_run() {
         let mem = memory();
-        let mut net = Net::new(MAC, Box::new(Discard));
+        let mut net = Net::new(MAC, Box::new(Fake::default()));
         let only = MockSplitQueue::create(&*mem, GuestAddress(RECEIVE_QUEUE), 16);
         net.activate(
             Arc::clone(&mem),
@@ -955,12 +1142,5 @@ mod tests {
             Interrupt::new().unwrap(),
         );
         assert!(net.running.is_none());
-    }
-
-    #[test]
-    fn discard_takes_frames_and_gives_none() {
-        let mut discard = Discard;
-        discard.send(&[0; 60]).unwrap();
-        assert_eq!(discard.receive(&mut [0; 60]).unwrap(), None);
     }
 }

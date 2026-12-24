@@ -81,8 +81,10 @@ jobs:
           path: |
             testdata/initramfs.cpio.gz
             testdata/rootfs.ext4
+            testdata/ssh-test-key
+            testdata/ssh-test-key.pub
           key: test-initramfs-${{ hashFiles('scripts/build-initramfs.sh', 'scripts/build-rootfs-image.sh') }}
-      - name: Build the initramfs and the disk image
+      - name: Build the initramfs, the disk image and the SSH test key
         if: steps.cache.outputs.cache-hit != 'true'
         run: |
           sudo apt-get update
@@ -115,14 +117,25 @@ jobs:
           path: testdata/vmlinux
           key: test-kernel-${{ hashFiles('scripts/build-test-kernel-x86_64.sh') }}
           fail-on-cache-miss: true
-      - name: Restore the test initramfs and disk image
+      # The key is the one the image lets in, so the two travel together.
+      - name: Restore the test initramfs, disk image and SSH key
         uses: actions/cache/restore@v6
         with:
           path: |
             testdata/initramfs.cpio.gz
             testdata/rootfs.ext4
+            testdata/ssh-test-key
+            testdata/ssh-test-key.pub
           key: test-initramfs-${{ hashFiles('scripts/build-initramfs.sh', 'scripts/build-rootfs-image.sh') }}
           fail-on-cache-miss: true
+      # Without the tap the guest network tests would skip and still pass.
+      # The script calls sudo itself and makes the tap the runner user's.
+      # Two unit tests also need a raw socket, which the runner user cannot
+      # open, and they skip here.
+      - name: Make the test tap
+        run: |
+          ./scripts/naos-net.sh up
+          ip -brief address show naos-tap0
       - name: Run tests
         run: just test
 
@@ -151,14 +164,25 @@ jobs:
           path: testdata/vmlinux
           key: test-kernel-${{ hashFiles('scripts/build-test-kernel-x86_64.sh') }}
           fail-on-cache-miss: true
-      - name: Restore the test initramfs and disk image
+      # The key is the one the image lets in, so the two travel together.
+      - name: Restore the test initramfs, disk image and SSH key
         uses: actions/cache/restore@v6
         with:
           path: |
             testdata/initramfs.cpio.gz
             testdata/rootfs.ext4
+            testdata/ssh-test-key
+            testdata/ssh-test-key.pub
           key: test-initramfs-${{ hashFiles('scripts/build-initramfs.sh', 'scripts/build-rootfs-image.sh') }}
           fail-on-cache-miss: true
+      # Without the tap the guest network tests would skip and still pass.
+      # The script calls sudo itself and makes the tap the runner user's.
+      # Two unit tests also need a raw socket, which the runner user cannot
+      # open, and they skip here.
+      - name: Make the test tap
+        run: |
+          ./scripts/naos-net.sh up
+          ip -brief address show naos-tap0
       - name: Generate coverage
         run: just coverage
       - name: Upload coverage

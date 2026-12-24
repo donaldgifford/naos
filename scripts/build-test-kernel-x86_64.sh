@@ -22,7 +22,8 @@ readonly KERNEL_URL="https://cdn.kernel.org/pub/linux/kernel/v${KERNEL_VERSION%%
 
 # Enough to boot under naos-linux, print to serial, run an init from an
 # initramfs, find virtio-mmio devices, drive a virtio disk, mount an ext4 root
-# filesystem from it, and drive a virtio network card, on top of tinyconfig.
+# filesystem from it, drive a virtio network card, take an IP address from the
+# command line, and give an SSH session a terminal, on top of tinyconfig.
 readonly KERNEL_OPTIONS=(
   64BIT
   PRINTK
@@ -46,10 +47,15 @@ readonly KERNEL_OPTIONS=(
   BLOCK
   VIRTIO_BLK
   EXT4_FS
+  POSIX_TIMERS
+  MULTIUSER
   NET
+  UNIX
   INET
   NETDEVICES
   VIRTIO_NET
+  IP_PNP
+  UNIX98_PTYS
 )
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
