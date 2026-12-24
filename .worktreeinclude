@@ -1,0 +1,16 @@
+# Files that git ignores and that Claude Code copies from the main checkout
+# into each worktree it makes. The syntax is .gitignore's.
+#
+# The guest tests skip without these, and building them takes minutes and
+# build tools that mise does not install (see DEVELOPMENT.md). They are
+# copied and not shared: a branch may change the kernel's options or the
+# image, and its rebuild must not reach other worktrees. A copy goes stale
+# when the build scripts change; run `just kernel-linux`, `just initramfs`
+# and `just rootfs` again when it does.
+#
+# The key belongs with the images: they let in only this one.
+testdata/vmlinux
+testdata/initramfs.cpio.gz
+testdata/rootfs.ext4
+testdata/ssh-test-key
+testdata/ssh-test-key.pub
