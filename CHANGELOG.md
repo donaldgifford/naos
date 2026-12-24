@@ -74,6 +74,8 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Mark IMPL-0003 completed
 - Refresh IMPL-0004 against the virtio device model
 - Start IMPL-0004
+- Refresh IMPL-0005 against the current code
+- Record the open decisions in IMPL-0005
 
 ### Testing
 
