@@ -80,7 +80,12 @@ overrides the file, and ADR-0011 accepted first.
 - An attachable console (a socket or a pty).
 - HTTP, access over a network, authentication.
 - Metrics and the jailer.
-- More than one vCPU, more than one disk or network card.
+- More than one disk or network card.
+- **More than one vCPU, and a thread for each device.** Both are left, on
+  purpose, for designs of their own. Neither is needed here, and neither
+  decides the other: a guest can have many vCPUs with one device thread.
+  Phase 2 is written so as not to stand in the way of either: see its
+  tasks on a list of vCPU threads and on the order of pausing.
 - **What happens to VMs when something above them stops.** In this plan a
   VM lives exactly as long as its VMM process: `SIGTERM` to that process
   is a request to stop that one VM. Keeping VMs running while the thing
@@ -271,6 +276,15 @@ its socket. One pull request.
 - [ ] Add the pause flag: the vCPU thread checks it where it checks the
   stop flag, and waits on a condition variable while it is set. `pause`
   returns only when the thread is waiting. `stop` wakes a paused thread.
+- [ ] Keep the vCPU threads in a list, though it has one entry. `pause`,
+  `resume`, `stop` and `join` each act on every entry, and `pause` returns
+  when all of them are waiting. No other part of the code is made general
+  for this.
+- [ ] Define pausing as an order over kinds of thread and not over
+  particular threads: every vCPU, then the clock, then every device
+  thread; and the reverse on resume. Write it in one function, with the
+  order and its reason in a comment, so that a second device thread or a
+  second vCPU changes a list and not the order.
 - [ ] Pause the VM's event loop too (open question 10): after the vCPU
   has stopped, the loop's thread is woken by an eventfd and waits. `pause`
   returns when both are waiting. `resume` starts the loop, then the vCPU.
@@ -340,6 +354,8 @@ its socket. One pull request.
 - No request hangs in two hundred runs of the pause and stop tests.
 - While a VM is paused nothing writes to its memory, and its clock does
   not move.
+- Nothing outside one function knows how many vCPU threads or device
+  threads a VM has.
 - naos never leaves its socket file behind, except when killed with
   `SIGKILL`.
 - The socket file's mode is `0600` from the moment it exists.
