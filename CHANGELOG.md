@@ -93,6 +93,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Draft IMPL-0006, the plan for the VM definition and control socket
 - Record IMPL-0006 decisions and compare with the reference VMMs
 - Shape IMPL-0006's control path after Cloud Hypervisor
+- Decide IMPL-0006's last two questions and answer the device-thread one
 
 ### Testing
 

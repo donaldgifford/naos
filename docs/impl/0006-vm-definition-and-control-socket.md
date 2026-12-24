@@ -126,7 +126,7 @@ snapshot and reboot in place.
 | How a request arrives | The API thread parses it, sends it down a channel and writes an eventfd; the VMM thread handles it and answers on a channel | The same: a channel and `api_evt` | As both: an API thread, a channel and an eventfd |
 | The guest stops | The vCPU writes one eventfd | Three eventfds: exit, reset, guest exit | As Cloud Hypervisor: three eventfds |
 | The guest resets | The process exits | Configurable: reboot in place, shut the VM down, or exit. A reboot drops the VM and builds a new one from its definition | One-shot exits; reusable drops the VM and builds a new one |
-| Pause | A message to each vCPU and a kick; the device loop is not run while paused; `KVM_KVMCLOCK_CTRL` | vCPUs first, then the guest's clock is saved, then the devices; the clock is put back on resume | As Cloud Hypervisor, if open questions 6 and 10 are answered that way |
+| Pause | A message to each vCPU and a kick; the device loop is not run while paused; `KVM_KVMCLOCK_CTRL` | vCPUs first, then the guest's clock is saved, then the devices; the clock is put back on resume | As Cloud Hypervisor (open questions 6 and 10) |
 | `SIGTERM` | Not handled: it kills the process | A thread turns `SIGTERM` and `SIGINT` into the exit event, and the terminal is restored | As Cloud Hypervisor |
 | Device emulation | One `event-manager` loop | A thread and an epoll loop for each device | **Unchanged:** the one `event-manager` loop naos has |
 
@@ -150,6 +150,20 @@ What follows for this plan:
   [[0001-event-loop-and-concurrency-model]]. Cloud Hypervisor gives each
   device its own thread. That difference is not touched by this plan, and
   pausing one loop is simpler than pausing many.
+
+Whether one device thread stands in the way of anything later was asked
+on 2026-12-24. It does not:
+
+| Later feature | Needs a thread per device? | Why |
+| --- | --- | --- |
+| Snapshot | No | It needs the devices to be still, which is one thread to stop here and many there. Firecracker snapshots with a single device loop |
+| Stop a VM, change its definition, start it | No | That is `delete` and `create`: a new VM with new devices |
+| Add a device to a running guest | No | `event-manager` takes and drops subscribers while it runs. What limits naos is elsewhere: three fixed device slots, and a guest with no way to be told of a new device |
+| Throughput on many cores | Yes | One thread serves every device, so a busy disk and a busy card share one core. This is what a thread per device buys, with isolation between devices' faults and a seccomp filter for each |
+
+So the device loop stays as it is. If throughput ever asks for more
+threads, that is a change to the device model with its own design, and
+nothing in this plan makes it harder.
 
 One correction to the design. Its test for `pause` was "the guest's clock,
 read before and after, shows the gap". It does not: the guest's clock is
@@ -257,7 +271,15 @@ its socket. One pull request.
 - [ ] Add the pause flag: the vCPU thread checks it where it checks the
   stop flag, and waits on a condition variable while it is set. `pause`
   returns only when the thread is waiting. `stop` wakes a paused thread.
-  What else pausing does depends on open questions 6 and 10.
+- [ ] Pause the VM's event loop too (open question 10): after the vCPU
+  has stopped, the loop's thread is woken by an eventfd and waits. `pause`
+  returns when both are waiting. `resume` starts the loop, then the vCPU.
+  A frame that arrives meanwhile stays in the tap.
+- [ ] The guest's clock (open question 6): as the vCPU pauses, call
+  `KVM_KVMCLOCK_CTRL` and ignore a failure; once it has paused, read the
+  clock with `KVM_GET_CLOCK`; before it resumes, write it back with
+  `KVM_SET_CLOCK`. Order on pause: vCPU, clock, devices. On resume:
+  clock, devices, vCPU.
 - [ ] `protocol.rs`: the request and response types, and line framing over
   a stream: partial reads, several requests in one read, a limit of 64 KiB
   a line, and a client that goes away.
@@ -290,15 +312,18 @@ its socket. One pull request.
   not delay a guest's exit.
 - [ ] Guest tests: `info` says running; a guest printing ten lines a
   second prints none for two seconds after `pause` and goes on after
-  `resume`; `stop` while paused; `stop` and `shutdown` end naos with
+  `resume`; across a three-second pause the guest's own clock moves by
+  far less than three seconds, and its disk and card work afterwards; a
+  disk write in flight when `pause` arrives is complete after `resume`;
+  `stop` while paused; `stop` and `shutdown` end naos with
   status 0 and remove the socket; a second naos on the same socket path is
   refused; Ctrl-a x and the guest's own `reboot -f` still end naos with a
   socket present; `SIGTERM`, and `SIGINT` with a file console, each end
   naos with status 0, the terminal restored and the socket removed.
 - [ ] Run the pause and stop tests two hundred times each, looking for a
   request that hangs.
-- [ ] Deliberate breakages of the state machine, the framing and the pause
-  flag, each caught.
+- [ ] Deliberate breakages of the state machine, the framing, the pause
+  flag, the order of pausing and the clock's restore, each caught.
 - [ ] An independent review of the threads' interplay before the pull
   request, as for the tap.
 - [ ] `DEVELOPMENT.md`: the socket, the requests, `ctl`. `CLAUDE.md`:
@@ -313,6 +338,8 @@ its socket. One pull request.
 - From a second terminal, `ctl` reports a running guest's state, pauses
   it, resumes it and stops it.
 - No request hangs in two hundred runs of the pause and stop tests.
+- While a VM is paused nothing writes to its memory, and its clock does
+  not move.
 - naos never leaves its socket file behind, except when killed with
   `SIGKILL`.
 - The socket file's mode is `0600` from the moment it exists.
@@ -499,6 +526,10 @@ one-shot rule becomes something the VMM enforces. One pull request.
 - **Host, for the tests:** a second tap in CI and locally. The local
   namespace wrapper used for the tap tests makes both.
 - **Nothing blocks Phase 1.** Each later phase needs the one before it.
+- **Risk:** the guest's clock in Phase 2. Saving and restoring it works
+  for a guest whose clock is KVM's, which the test kernel's should be. If
+  the test shows the guest's clock still moving, the cause is found before
+  the phase is called done, not worked around.
 - **Risk:** Phase 3. If a resource cannot be given back, the reusable rule
   waits and ADR-0011 says so; phases 1 and 2 are useful without it.
 
@@ -508,9 +539,8 @@ one-shot rule becomes something the VMM enforces. One pull request.
 
 Each question has lettered options. **a** is the recommendation, the
 others are alternatives, and **other** is for an answer not listed.
-Questions 1 to 5 and 7 to 9 were decided on 2026-12-24, with 3 and 5
-revised the same day to follow Cloud Hypervisor. Questions 6 and 10 are
-open.
+All ten were decided on 2026-12-24, with 3 and 5 revised the same day to
+follow Cloud Hypervisor.
 
 ### 1. Pull requests
 
@@ -618,7 +648,8 @@ The letters are kept as they were when the question was first asked.
   guest's clock fall behind the host's by the length of every pause.
 - **other:**
 
-**Decision:**
+**Decision:** c, on 2026-12-24. Tell the guest it was paused, and save
+and restore its clock, as Cloud Hypervisor does.
 
 ### 7. Reaching Phase 3's code before Phase 4
 
@@ -679,7 +710,8 @@ while it is copied.
   snapshots are designed.
 - **other:**
 
-**Decision:**
+**Decision:** a, on 2026-12-24. `pause` stops the vCPU and then the VM's
+event loop.
 
 <!--docz:references:start-->
 ## References
