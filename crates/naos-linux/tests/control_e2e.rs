@@ -85,13 +85,43 @@ impl Naos {
         let cmdline = format!(
             "console=ttyS0 reboot=k panic=1 pci=off {params} rdinit=/bin/sh -- -c \"{script}\""
         );
+        let console = format!("file:{}", log.display());
+        let (kernel, initramfs) = (kernel_path(), busybox_initramfs_path());
+        let mut args = vec![
+            "--kernel",
+            kernel.to_str().unwrap(),
+            "--initramfs",
+            initramfs.to_str().unwrap(),
+            "--mem",
+            "128",
+            "--cmdline",
+            &cmdline,
+            "--console",
+            &console,
+        ];
+        args.extend_from_slice(flags);
+        Self::launch(socket, log, &args)
+    }
+
+    /// Start naos with no VM: only a socket, and `flags`. A VM made later
+    /// from `definition` prints to the log named for `name`.
+    fn start_empty(name: &str, flags: &[&str]) -> Self {
+        let log = scratch(&format!("control_e2e_{name}.log"));
+        let mut naos = Self::launch(&socket_path(name), log, flags);
+        while std::fs::symlink_metadata(&naos.socket).is_err() {
+            if Instant::now() > naos.deadline || naos.child.try_wait().unwrap().is_some() {
+                naos.fail("naos made no socket");
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        naos
+    }
+
+    /// Start naos with a socket at `socket` and `args`, and nothing else.
+    fn launch(socket: &Path, log: PathBuf, args: &[&str]) -> Self {
         let child = Command::new(env!("CARGO_BIN_EXE_naos-linux"))
-            .args(["--kernel", kernel_path().to_str().unwrap()])
-            .args(["--initramfs", busybox_initramfs_path().to_str().unwrap()])
-            .args(["--mem", "128", "--cmdline", &cmdline])
-            .args(["--console", &format!("file:{}", log.display())])
             .args(["--api-socket", socket.to_str().unwrap()])
-            .args(flags)
+            .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::piped())
@@ -103,6 +133,43 @@ impl Naos {
             log,
             deadline: Instant::now() + Duration::from_secs(GUEST_TIMEOUT_SECS.parse().unwrap()),
         }
+    }
+
+    /// Write a definition file for a guest that runs `script` with `mib`
+    /// of memory and its console in this naos's log, and return its path.
+    fn definition(&self, name: &str, script: &str, mib: u32) -> PathBuf {
+        let definition = serde_json::json!({
+            "kernel": kernel_path(),
+            "initramfs": busybox_initramfs_path(),
+            "cmdline": format!(
+                "console=ttyS0 reboot=k panic=1 pci=off rdinit=/bin/sh -- -c \"{script}\""
+            ),
+            "memory_mib": mib,
+            "console": { "file": self.log },
+        });
+        let file = scratch(&format!("control_e2e_{name}.json"));
+        std::fs::write(&file, definition.to_string()).unwrap();
+        file
+    }
+
+    /// The whole of what `info` reports.
+    fn info(&mut self) -> serde_json::Value {
+        serde_json::from_str(&self.ok("info")).unwrap()
+    }
+
+    /// Wait until `info` reports `state`.
+    fn wait_for_state(&mut self, state: &str) {
+        while self.state() != state {
+            if Instant::now() > self.deadline {
+                self.fail(&format!("the VM never became {state}"));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Send `ctl create` with the definition in `file`.
+    fn create(&self, file: &Path) -> Output {
+        self.ctl_with(&["create", file.to_str().unwrap()])
     }
 
     /// What the guest has printed so far.
@@ -145,15 +212,16 @@ impl Naos {
 
     /// Send one request with `naos-linux ctl`.
     fn ctl(&self, request: &str) -> Output {
+        self.ctl_with(&[request])
+    }
+
+    /// Run `naos-linux ctl` with `words` after the socket.
+    fn ctl_with(&self, words: &[&str]) -> Output {
         Command::new("timeout")
             .arg(GUEST_TIMEOUT_SECS)
             .arg(env!("CARGO_BIN_EXE_naos-linux"))
-            .args([
-                "ctl",
-                "--api-socket",
-                self.socket.to_str().unwrap(),
-                request,
-            ])
+            .args(["ctl", "--api-socket", self.socket.to_str().unwrap()])
+            .args(words)
             .stdin(Stdio::null())
             .output()
             .expect("failed to spawn naos-linux ctl")
@@ -255,6 +323,7 @@ fn ctl_reports_pauses_resumes_and_stops_a_guest() {
 
     let info: serde_json::Value = serde_json::from_str(&naos.ok("info")).unwrap();
     assert_eq!(info["state"], "running");
+    assert_eq!(info["rule"], "one-shot");
     assert_eq!(info["config"]["memory_mib"], 128);
     assert_eq!(info["config"]["kernel"], kernel_path().to_str().unwrap());
     assert_eq!(
@@ -271,7 +340,7 @@ fn ctl_reports_pauses_resumes_and_stops_a_guest() {
     assert_eq!(naos.state(), "running");
 
     // What is not a request never leaves `ctl`.
-    let output = naos.ctl("reboot");
+    let output = naos.ctl("restart");
     assert_eq!(output.status.code(), Some(2), "{output:?}");
 
     assert_eq!(naos.ok("stop"), "");
@@ -720,4 +789,442 @@ fn a_signal_during_startup_ends_naos() {
         naos.signal(libc::SIGTERM);
         naos.ends_cleanly();
     }
+}
+
+/// Why a one-shot VMM refuses the two requests that are a reusable one's.
+const ONE_SHOT: &str = "Error: this is a one-shot VMM: start naos with --reusable for this";
+
+/// A guest that says its name and how much memory it has, and then waits.
+fn named(name: &str) -> String {
+    format!(
+        "mount -t proc proc /proc; read label kb unit < /proc/meminfo; echo $label $kb; \
+         echo name={name}; read line"
+    )
+}
+
+/// What a `ctl` that was refused said.
+fn why(output: &Output) -> String {
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    String::from_utf8_lossy(&output.stderr).trim().to_owned()
+}
+
+// A reusable VMM outlives its VMs. A guest that halts leaves a stopped VM
+// and a living process, the stopped VM is deleted, and a second, different
+// VM is created and booted in the same process.
+#[test]
+fn a_reusable_naos_keeps_a_halted_vm_and_then_runs_a_different_one() {
+    if !can_run() {
+        return;
+    }
+    let mut naos = Naos::start("halts", "echo first-up; poweroff -f", &["--reusable"]);
+    naos.wait_for("first-up");
+    naos.wait_for_state("stopped");
+
+    // The process is there, with its socket and the VM's definition.
+    assert!(naos.child.try_wait().unwrap().is_none());
+    let info = naos.info();
+    assert_eq!(info["rule"], "reusable");
+    assert_eq!(info["config"]["memory_mib"], 128);
+    // A stopped VM takes none of these.
+    assert_eq!(naos.refused("stop"), "Error: the VM has stopped");
+    assert_eq!(naos.refused("pause"), "Error: the VM has stopped");
+    let again = "Error: the VM has stopped: delete it and create it again";
+    assert_eq!(naos.refused("start"), again);
+    assert_eq!(naos.refused("reboot"), again);
+    let second = naos.definition("second", &named("second"), 96);
+    assert_eq!(
+        why(&naos.create(&second)),
+        "Error: there is a stopped VM: delete it before creating another"
+    );
+    assert_eq!(naos.state(), "stopped");
+
+    naos.ok("delete");
+    let info = naos.info();
+    assert_eq!(info["state"], "deleted");
+    assert_eq!(info["status"], "none");
+    assert_eq!(info["config"], serde_json::Value::Null);
+    assert_eq!(naos.refused("delete"), "Error: there is no VM");
+    assert_eq!(naos.refused("start"), "Error: there is no VM");
+
+    // A different VM: less memory, another script.
+    let created = naos.create(&second);
+    assert!(created.status.success(), "{created:?}");
+    let info = naos.info();
+    assert_eq!(info["state"], "created");
+    assert_eq!(info["config"]["memory_mib"], 96);
+    assert_eq!(naos.lines_starting("name=second"), 0);
+    assert_eq!(why(&naos.create(&second)), "Error: there is already a VM");
+    assert_eq!(naos.refused("stop"), "Error: the VM has not been started");
+    assert_eq!(naos.refused("reboot"), "Error: the VM has not been started");
+
+    naos.ok("start");
+    naos.wait_for("name=second");
+    assert_eq!(naos.state(), "running");
+    assert_eq!(naos.refused("start"), "Error: the VM is already running");
+    assert_eq!(
+        naos.refused("delete"),
+        "Error: stop the VM before deleting it"
+    );
+    // It has the second definition's memory, less what the kernel keeps.
+    let console = naos.console();
+    let memory: u64 = console
+        .lines()
+        .rfind(|line| line.starts_with("MemTotal:"))
+        .and_then(|line| line.split_whitespace().nth(1))
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!((70_000..98_304).contains(&memory), "{memory} kB");
+
+    // `stop` ends the VM and not the process.
+    naos.ok("stop");
+    assert_eq!(naos.state(), "stopped");
+    assert!(naos.child.try_wait().unwrap().is_none());
+    naos.ok("shutdown");
+    naos.ends_cleanly();
+}
+
+// `reboot` stops the guest and starts it again from its definition, in the
+// same process, and the new guest finds what the old one wrote to the disk.
+// It does so to a paused guest too.
+#[test]
+fn reboot_from_the_socket_starts_the_guest_again_with_its_disk() {
+    if !can_run() {
+        return;
+    }
+    let image = scratch("control_e2e_reboot.img");
+    let mut bytes = vec![0_u8; 8 << 20];
+    bytes[..2].copy_from_slice(b"x\n");
+    std::fs::write(&image, bytes).unwrap();
+    // The image has no arithmetic, so the count is a row of letters.
+    let script = "mount -t devtmpfs dev /dev; read row < /dev/vda; echo found=$row; \
+                  echo x$row | dd of=/dev/vda conv=fsync 2>/dev/null; echo ready; read line";
+    let flags = ["--reusable", "--drive", image.to_str().unwrap()];
+    let mut naos = Naos::start("reboot_request", script, &flags);
+
+    for boot in 1..=4 {
+        while naos.lines_starting("ready") < boot {
+            if Instant::now() > naos.deadline {
+                naos.fail(&format!("boot {boot} never came"));
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(naos.state(), "running");
+        if boot % 2 == 0 {
+            naos.ok("pause");
+        }
+        if boot < 4 {
+            assert_eq!(naos.ok("reboot"), "");
+        }
+    }
+    let console = naos.console();
+    let found: Vec<&str> = console
+        .lines()
+        .filter(|line| line.starts_with("found="))
+        .map(str::trim_end)
+        .collect();
+    assert_eq!(found, ["found=x", "found=xx", "found=xxx", "found=xxxx"]);
+    // The same process throughout.
+    assert!(naos.child.try_wait().unwrap().is_none());
+    naos.ok("shutdown");
+    naos.ends_cleanly();
+    let _ = std::fs::remove_file(image);
+}
+
+// A naos started with no VM waits for one: `create` gives it a definition
+// and `start` starts it.
+#[test]
+fn a_naos_started_empty_is_given_a_vm_with_create_and_start() {
+    if !can_run() {
+        return;
+    }
+    let mut naos = Naos::start_empty("empty", &["--reusable"]);
+    let info = naos.info();
+    assert_eq!(info["state"], "empty");
+    assert_eq!(info["config"], serde_json::Value::Null);
+    for request in ["start", "pause", "resume", "stop", "reboot", "delete"] {
+        assert_eq!(naos.refused(request), "Error: there is no VM", "{request}");
+    }
+
+    // A definition that is not one is refused by `ctl`, against the file,
+    // and nothing reaches naos.
+    let bad = scratch("control_e2e_empty_bad.json");
+    std::fs::write(&bad, r#"{"kernel": "/k", "cpus": 2}"#).unwrap();
+    let said = why(&naos.create(&bad));
+    assert!(said.contains("control_e2e_empty_bad.json"), "{said}");
+    assert!(why(&naos.ctl_with(&["create"])).contains("create needs a definition file"));
+    assert!(why(&naos.ctl_with(&["start", bad.to_str().unwrap()])).contains("only create"));
+    assert_eq!(naos.state(), "empty");
+
+    // A definition that reads as one and breaks one of a definition's
+    // rules is refused by naos, which is where it is checked.
+    let wrong = scratch("control_e2e_empty_wrong.json");
+    let json = r#"{"kernel": "/k", "net": {"tap": "t", "address": "10.0.0.2/24",
+        "gateway": "10.9.9.9"}}"#;
+    std::fs::write(&wrong, json).unwrap();
+    let said = why(&naos.create(&wrong));
+    assert!(
+        said.starts_with("Error: not a definition: net.gateway"),
+        "{said}"
+    );
+    assert_eq!(naos.state(), "empty");
+
+    // A kernel that is not there: the definition is taken, the start fails
+    // and says why, and the VM stays created, with the reason in `info`.
+    let missing = scratch("control_e2e_empty_missing.json");
+    std::fs::write(&missing, r#"{"kernel": "/no/such/kernel"}"#).unwrap();
+    assert!(naos.create(&missing).status.success());
+    assert_eq!(naos.info()["status"], "none");
+    let said = naos.refused("start");
+    assert!(said.contains("/no/such/kernel"), "{said}");
+    let info = naos.info();
+    assert_eq!(info["state"], "created");
+    assert_eq!(info["status"], "error");
+    assert_eq!(format!("Error: {}", info["error"].as_str().unwrap()), said);
+    assert_eq!(info["config"]["kernel"], "/no/such/kernel");
+
+    // The way on is to delete it and create one that can be started, in
+    // the same naos.
+    naos.ok("delete");
+    let info = naos.info();
+    assert_eq!(info["state"], "deleted");
+    assert_eq!(info["status"], "none");
+    assert_eq!(info["error"], serde_json::Value::Null);
+    let definition = naos.definition("empty", &named("from-create"), 96);
+    assert!(naos.create(&definition).status.success());
+    assert_eq!(naos.lines_starting("name="), 0);
+    naos.ok("start");
+    naos.wait_for("name=from-create");
+    assert_eq!(naos.state(), "running");
+    naos.ok("shutdown");
+    naos.ends_cleanly();
+}
+
+// A one-shot VMM takes one VM in its life, whatever it is asked: a second
+// `create`, `reboot` and `delete` are each refused, and the VM it has is
+// not disturbed.
+#[test]
+fn a_one_shot_naos_takes_one_vm_and_no_more() {
+    if !can_run() {
+        return;
+    }
+    // Started empty, with no `--reusable`.
+    let mut naos = Naos::start_empty("one_shot", &[]);
+    let info = naos.info();
+    assert_eq!(info["state"], "empty");
+    assert_eq!(info["rule"], "one-shot");
+    assert_eq!(naos.refused("reboot"), ONE_SHOT);
+    assert_eq!(naos.refused("delete"), ONE_SHOT);
+
+    let first = naos.definition("one_shot", TICKING, 96);
+    let other = naos.definition("one_shot_other", &named("other"), 128);
+    assert!(naos.create(&first).status.success());
+    assert_eq!(why(&naos.create(&other)), "Error: there is already a VM");
+    assert_eq!(naos.refused("reboot"), ONE_SHOT);
+    // Not even of a VM that has not been started: with it gone, a one-shot
+    // VMM could take no other.
+    assert_eq!(naos.refused("delete"), ONE_SHOT);
+    assert_eq!(naos.state(), "created");
+    naos.ok("start");
+    naos.wait_for("tick=");
+
+    let before = naos.info();
+    assert_eq!(why(&naos.create(&other)), "Error: there is already a VM");
+    assert_eq!(naos.refused("reboot"), ONE_SHOT);
+    assert_eq!(naos.refused("delete"), ONE_SHOT);
+    assert_eq!(naos.refused("start"), "Error: the VM is already running");
+    // Nothing changed: the same state and definition, and the same guest,
+    // which is still printing.
+    assert_eq!(naos.info(), before);
+    assert_eq!(before["config"]["memory_mib"], 96);
+    let ticks = naos.lines_starting("tick=");
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(naos.lines_starting("tick=") > ticks);
+    assert_eq!(naos.lines_starting("name=other"), 0);
+    assert_eq!(naos.lines_starting("ticking"), 1);
+
+    // Paused, the same.
+    naos.ok("pause");
+    assert_eq!(naos.refused("reboot"), ONE_SHOT);
+    assert_eq!(naos.refused("delete"), ONE_SHOT);
+    assert_eq!(naos.state(), "paused");
+
+    // Its VM stopped, a one-shot VMM ends: there is no second VM to ask
+    // for.
+    naos.ok("stop");
+    naos.ends_cleanly();
+}
+
+// Started empty and given a guest that resets, a one-shot VMM ends with
+// that guest, as one started with a definition does.
+#[test]
+fn a_one_shot_naos_started_empty_ends_when_its_guest_resets() {
+    if !can_run() {
+        return;
+    }
+    let mut naos = Naos::start_empty("one_shot_reset", &[]);
+    let definition = naos.definition("one_shot_reset", "echo up; reboot -f", 96);
+    assert!(naos.create(&definition).status.success());
+    naos.ok("start");
+    naos.ends_cleanly();
+    assert_eq!(naos.lines_starting("up"), 1);
+}
+
+// What naos is started with has to leave it something to do, and a flag
+// that describes a VM has to have a VM to describe.
+#[test]
+fn starting_with_nothing_to_do_is_refused() {
+    let naos = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_naos-linux"))
+            .args(args)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap()
+    };
+    let output = naos(&[]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(said.contains("Nothing to do: give a VM to run"), "{said}");
+
+    let unused = socket_path("unused");
+    let output = naos(&["--mem", "64", "--api-socket", unused.to_str().unwrap()]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let said = String::from_utf8_lossy(&output.stderr);
+    assert!(said.contains("--mem describes a VM"), "{said}");
+    assert!(!unused.exists());
+
+    // A reusable VMM with no socket could never be told to end.
+    let output = naos(&["--reusable", "--kernel", "/k"]);
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+}
+
+// A reusable naos ends on a signal whatever it holds: no VM, one that was
+// never booted, a running one, a paused one, a stopped one. It ends in good
+// order, with its socket removed.
+#[test]
+fn a_signal_ends_a_reusable_naos_whatever_it_holds() {
+    if !can_run() {
+        return;
+    }
+    for (holding, signal) in [
+        ("empty", libc::SIGTERM),
+        ("created", libc::SIGINT),
+        ("running", libc::SIGTERM),
+        ("paused", libc::SIGINT),
+        ("stopped", libc::SIGTERM),
+    ] {
+        let name = format!("reusable_signal_{holding}");
+        let mut naos = Naos::start_empty(&name, &["--reusable"]);
+        if holding != "empty" {
+            let definition = naos.definition(&name, TICKING, 96);
+            assert!(naos.create(&definition).status.success());
+        }
+        if !matches!(holding, "empty" | "created") {
+            naos.ok("start");
+            naos.wait_for("tick=");
+        }
+        match holding {
+            "paused" => drop(naos.ok("pause")),
+            "stopped" => drop(naos.ok("stop")),
+            _ => {}
+        }
+        assert_eq!(naos.state(), holding);
+        naos.signal(signal);
+        naos.ends_cleanly();
+        assert!(!naos.socket.exists(), "{holding}");
+    }
+
+    // One-shot and empty, the same.
+    let mut naos = Naos::start_empty("one_shot_signal_empty", &[]);
+    naos.signal(libc::SIGTERM);
+    naos.ends_cleanly();
+    assert!(!naos.socket.exists());
+}
+
+// A `reboot` that stops the VM and then cannot boot it says that it did
+// both, and leaves a stopped VM in a living process.
+#[test]
+fn a_reboot_that_cannot_boot_again_leaves_a_stopped_vm_and_says_so() {
+    if !can_run() {
+        return;
+    }
+    // The kernel is a copy, so that it can be taken away.
+    let kernel = scratch("control_e2e_reboot_fails.vmlinux");
+    std::fs::copy(kernel_path(), &kernel).unwrap();
+    let mut naos = Naos::start_empty("reboot_fails", &["--reusable"]);
+    let definition = serde_json::json!({
+        "kernel": kernel,
+        "initramfs": busybox_initramfs_path(),
+        "cmdline": format!(
+            "console=ttyS0 reboot=k panic=1 pci=off rdinit=/bin/sh -- -c \"{TICKING}\""
+        ),
+        "memory_mib": 96,
+        "console": { "file": naos.log },
+    });
+    let file = scratch("control_e2e_reboot_fails.json");
+    std::fs::write(&file, definition.to_string()).unwrap();
+    assert!(naos.create(&file).status.success());
+    naos.ok("start");
+    naos.wait_for("tick=");
+
+    std::fs::remove_file(&kernel).unwrap();
+    let said = naos.refused("reboot");
+    assert!(
+        said.starts_with("Error: the VM was stopped and could not be started again: "),
+        "{said}"
+    );
+    assert!(said.contains("control_e2e_reboot_fails.vmlinux"), "{said}");
+    let info = naos.info();
+    assert_eq!(info["state"], "stopped");
+    assert_eq!(info["status"], "error");
+    assert_eq!(format!("Error: {}", info["error"].as_str().unwrap()), said);
+    assert!(naos.child.try_wait().unwrap().is_none());
+    naos.ok("shutdown");
+    naos.ends_cleanly();
+}
+
+// A guest that resets and cannot be started again, its kernel having gone,
+// leaves a stopped VM in a living process, and `info` says why.
+#[test]
+fn a_guest_that_resets_and_cannot_start_again_is_stopped_with_an_error() {
+    if !can_run() {
+        return;
+    }
+    let kernel = scratch("control_e2e_reset_fails.vmlinux");
+    std::fs::copy(kernel_path(), &kernel).unwrap();
+    let mut naos = Naos::start_empty("reset_fails", &["--reusable"]);
+    // The guest gives the test two seconds, and then resets.
+    let definition = serde_json::json!({
+        "kernel": kernel,
+        "initramfs": busybox_initramfs_path(),
+        "cmdline": "console=ttyS0 reboot=k panic=1 pci=off rdinit=/bin/sh -- -c \
+                    \"echo up; read -t 2 line; echo down; reboot -f\"",
+        "memory_mib": 96,
+        "console": { "file": naos.log },
+    });
+    let file = scratch("control_e2e_reset_fails.json");
+    std::fs::write(&file, definition.to_string()).unwrap();
+    assert!(naos.create(&file).status.success());
+    naos.ok("start");
+    naos.wait_for("up");
+    assert_eq!(naos.info()["status"], "none");
+    std::fs::remove_file(&kernel).unwrap();
+
+    naos.wait_for_state("stopped");
+    let info = naos.info();
+    assert_eq!(info["status"], "error");
+    let error = info["error"].as_str().unwrap();
+    assert!(
+        error.starts_with("the guest reset and could not be started again: "),
+        "{error}"
+    );
+    assert!(error.contains("control_e2e_reset_fails.vmlinux"), "{error}");
+    assert_eq!(naos.lines_starting("up"), 1);
+    assert!(naos.child.try_wait().unwrap().is_none());
+
+    // Deleting it clears the error with it.
+    naos.ok("delete");
+    assert_eq!(naos.info()["status"], "none");
+    naos.ok("shutdown");
+    naos.ends_cleanly();
 }

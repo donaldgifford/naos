@@ -126,6 +126,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Drive a guest through the control socket
 - The guest's clock on both clock sources, writes from four writers, and a paused console
 - Twenty VMs in one process leave it no bigger
+- Both rules against real guests, and the leak tests on --reusable
 
 ### Miscellaneous Tasks
 
