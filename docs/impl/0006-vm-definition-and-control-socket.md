@@ -218,23 +218,23 @@ destination. No socket yet. One pull request.
 - [x] Add `--console <stdio|file:PATH>`. With a file: output is appended,
   the file is made with mode `0600` if it is new, no stdin subscriber is
   added, and `RawTermGuard` is not made.
-- [ ] Give `scripts/naos-net.sh` a tap name and a host address as optional
+- [x] Give `scripts/naos-net.sh` a tap name and a host address as optional
   arguments (open question 8), keeping today's as the defaults. `nat` and
   `down` take the name too. Update the `just` recipes.
-- [ ] CI: make a second tap, `naos-tap1` at `10.0.15.5/30`, beside the
+- [x] CI: make a second tap, `naos-tap1` at `10.0.15.5/30`, beside the
   first, in the Test and Coverage jobs.
 - [x] Unit tests: flags and a file that say the same thing give equal
   `VmConfig`s; a flag overrides the file; every rule holds for a file;
   unknown fields, a missing file, bad JSON and bad values are errors that
   name the field or the line; the `ip=` parameter for prefixes 8, 24, 30
   and 31.
-- [ ] Guest tests: boot from a file alone; boot from a file with one flag
+- [x] Guest tests: boot from a file alone; boot from a file with one flag
   overriding it; with a file console, the file holds the boot log and the
   terminal's settings (on a pty) never change; two guests on two taps,
   each reached by SSH while the other runs.
 - [ ] Deliberately break each new rule and each field's wiring, and check
   that a test catches it.
-- [ ] `DEVELOPMENT.md`: the definition file with an example, the console
+- [x] `DEVELOPMENT.md`: the definition file with an example, the console
   file, running two guests. `CLAUDE.md`: `config.rs`.
 
 <!--docz:tasks:end-->
