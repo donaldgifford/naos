@@ -72,8 +72,12 @@ gRPC, a config-file + CLI surface only, or a long-running daemon (libvirt-style)
 **Blocking dependencies:** M4 complete ([[0005-guest-networking-and-ssh]]);
 the process-model decision.
 
-> **2026-12-24:** M4 is complete. The process-model decision is proposed in
-> [[0011-one-process-per-vm]].
+> **2026-12-24:** M4 is complete, and the process model is decided in
+> [[0011-one-process-per-vm]]. Both blocking dependencies are met.
+>
+> The per-VM part of this need (a definition file and a control socket) is
+> designed in DESIGN-0006, `docs/design/0006-vm-definition-and-control-socket.md`.
+> The part about many VMs waits for a manager.
 
 ## References
 

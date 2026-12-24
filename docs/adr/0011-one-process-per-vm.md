@@ -1,7 +1,7 @@
 ---
 id: ADR-0011
 title: "One VM per VMM process"
-status: Proposed
+status: Accepted
 author: Donald Gifford
 created: 2026-12-24
 ---
@@ -23,7 +23,7 @@ created: 2026-12-24
 
 ## Status
 
-Proposed
+Accepted (2026-12-24)
 
 ## Context
 
