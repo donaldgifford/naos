@@ -12,6 +12,9 @@
 # at 192.0.2.2. It has no route to the guest's network, so an answer comes
 # back only if the host sent the guest's packets on under its own address.
 #
+# It removes the taps naos-tap0 and naos-tap1 when it is done: make them
+# again afterwards for "just test".
+#
 # Needs root, a kernel and an initramfs in testdata/, and nft. It changes
 # the host's IPv4 forwarding while it runs and puts it back at the end. To
 # run it without root, in a network namespace of its own:
@@ -35,6 +38,8 @@ readonly HOST2="10.0.15.9"
 # succeed from the other.
 readonly GUEST2_BEFORE="10.0.15.10/29"
 readonly GUEST2="10.0.15.11/29"
+# An interface that is not a tap, which the script must refuse to touch.
+readonly NOT_A_TAP="naos-dummy0"
 readonly VETH="naos-test0"
 readonly VETH_OUTSIDE="naos-test1"
 readonly HOST_OUTSIDE="192.0.2.1/24"
@@ -62,6 +67,7 @@ cleanup() {
     kill "${outside_pid}" 2>/dev/null || true
   fi
   ip link delete dev "${VETH}" 2>/dev/null || true
+  ip link delete dev "${NOT_A_TAP}" 2>/dev/null || true
   "${NET}" down 2>/dev/null || true
   "${NET}" down "${TAP2}" 2>/dev/null || true
   if [[ -n "${forwarding_before}" ]]; then
@@ -140,6 +146,26 @@ main() {
   nsenter -t "${outside_pid}" -n sh -c \
     "ip addr add ${OUTSIDE}/24 dev ${VETH_OUTSIDE} && ip link set ${VETH_OUTSIDE} up"
 
+  # An interface of that name that is not a tap is left alone.
+  ip link add "${NOT_A_TAP}" type dummy
+  ip addr add 198.51.100.1/24 dev "${NOT_A_TAP}"
+  local verb
+  for verb in up down; do
+    if "${NET}" "${verb}" "${NOT_A_TAP}" 2>/dev/null; then
+      die "\"${verb}\" accepted ${NOT_A_TAP}, which is not a tap"
+    fi
+    expect "an interface that is not a tap, after \"${verb}\"" 1 \
+      "$(ip -4 -o addr show dev "${NOT_A_TAP}" | grep -c 198.51.100.1 || true)"
+  done
+  ip link delete dev "${NOT_A_TAP}"
+
+  # A tap made again with another address has only the new one.
+  "${NET}" up "${TAP2}" 10.0.15.5/30
+  "${NET}" up "${TAP2}" "${HOST2}/29"
+  expect "addresses on a tap made twice" "${HOST2}/29" \
+    "$(ip -4 -o addr show dev "${TAP2}" | awk '{ print $4 }' | paste -sd' ')"
+  "${NET}" down "${TAP2}"
+
   "${NET}" up
   sysctl -q -w net.ipv4.ip_forward=0
   expect "the guest reaches outside with no NAT" no "$(guest_reaches_outside)"
@@ -176,6 +202,8 @@ main() {
     "$(guest_reaches_outside "${second[@]}")"
   "${NET}" down
   expect "forwarding after the first tap is down" 1 "$(forwarding)"
+  expect "masquerade rules after the first tap is down" 1 \
+    "$(nft list table ip naos | grep -c masquerade)"
   expect "the second guest still reaches outside" yes \
     "$(guest_reaches_outside "${second[@]}")"
   "${NET}" down "${TAP2}"

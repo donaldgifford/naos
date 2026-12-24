@@ -101,6 +101,21 @@ tap_exists() {
   ip link show dev "${TAP}" >/dev/null 2>&1
 }
 
+# Stop unless the interface with the tap's name, if there is one, is a
+# tap. The name comes from the command line, and this script deletes the
+# interface it names: it must never be a bridge or a card that happens to
+# have that name. Asked of ip and not read from /sys, which may show
+# another network namespace's interfaces.
+tap_details() {
+  ip -details link show dev "${TAP}" 2>/dev/null
+}
+
+must_be_a_tap() {
+  if tap_exists && [[ "$(tap_details)" != *"tun type tap"* ]]; then
+    die "${TAP} exists and is not a tap. Choose another name."
+  fi
+}
+
 # The name of this tap's chain in the table.
 nat_chain() {
   echo "nat-${TAP}"
@@ -117,14 +132,20 @@ up() {
   uid="$(id -u "${owner}")"
   # A tap that is somebody else's is no use to this user: naos would be
   # refused. Make it again.
-  if tap_exists && [[ "$(cat "/sys/class/net/${TAP}/owner" 2>/dev/null)" != "${uid}" ]]; then
+  # ip shows the owner by name where it can, and by number where not.
+  local details
+  # Empty when there is no such interface, which is not a failure.
+  details="$(tap_details || true)"
+  if tap_exists && [[ "${details}" != *" user ${owner} "* && "${details}" != *" user ${uid} "* ]]; then
     ip link delete dev "${TAP}"
   fi
   if ! tap_exists; then
     ip tuntap add dev "${TAP}" mode tap user "${owner}"
   fi
-  # "replace" and not "add", which fails if the address is already there.
-  ip addr replace "${HOST_ADDRESS}" dev "${TAP}"
+  # Take away what a run with another address left, so that the tap has
+  # one address and "nat" one network to work from.
+  ip -4 addr flush dev "${TAP}"
+  ip addr add "${HOST_ADDRESS}" dev "${TAP}"
   ip link set dev "${TAP}" up
   err "${TAP} is up at ${HOST_ADDRESS}, for ${owner}."
   if [[ "${HOST_ADDRESS}" == "${DEFAULT_HOST_ADDRESS}" ]]; then
@@ -172,7 +193,11 @@ down() {
     fi
     # Forwarding and the table last until the last tap's rule is gone:
     # another guest may still be using them.
-    if ! nft list table ip "${NFT_TABLE}" | grep -q 'chain nat-'; then
+    # Listed first and searched after: a search that stops at its first
+    # match would end the listing early and look like a failure.
+    local table
+    table="$(nft list table ip "${NFT_TABLE}")"
+    if [[ "${table}" != *"chain nat-"* ]]; then
       if nft list chain ip "${NFT_TABLE}" "${FORWARDING_WAS_OFF}" >/dev/null 2>&1; then
         sysctl -q -w net.ipv4.ip_forward=0
         err "IPv4 forwarding is off again."
@@ -205,6 +230,7 @@ main() {
   [[ "${HOST_ADDRESS}" =~ ^[0-9]+(\.[0-9]+){3}/[0-9]+$ ]] \
     || die "Not an address with a prefix length, like 10.0.15.5/30: \"${HOST_ADDRESS}\""
   need ip iproute2
+  must_be_a_tap
 
   # Everything here needs root. Remember who asked: the tap is for them.
   if [[ "${EUID}" -ne 0 ]]; then

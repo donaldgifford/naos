@@ -4,8 +4,8 @@
 //! is built from nothing else. It is plain data: it can be read from a file
 //! and written back.
 //!
-//! A file names only what it wants to change. A field it leaves out takes
-//! the default its flag has, and a field naos does not know is an error, so
+//! A file names its kernel and whatever else it wants to change. A field it
+//! leaves out takes the default its flag has, and a field naos does not know is an error, so
 //! that a misspelt name is not silently ignored.
 //!
 //! ```json

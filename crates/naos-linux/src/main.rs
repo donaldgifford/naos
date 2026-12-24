@@ -51,7 +51,8 @@ struct Args {
     #[arg(long, value_name = "FILE")]
     config: Option<PathBuf>,
 
-    /// Path to a vmlinux ELF file. Needed unless --config names one.
+    /// Path to a vmlinux ELF file. Needed unless --config is given: a
+    /// definition file always names its kernel.
     #[arg(long, required_unless_present = "config")]
     kernel: Option<PathBuf>,
 

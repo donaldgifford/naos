@@ -375,7 +375,8 @@ packets you must open yourself.
 
 `just test-net-nat` tests it: a guest must reach an address in a second network
 namespace with the rule and not without it, and `net-down` must put forwarding
-back. CI runs it. It needs `sudo` and `nft`; the top of
+back. CI runs it. It removes `naos-tap0` and `naos-tap1` when it is done, so
+make them again afterwards. It needs `sudo` and `nft`; the top of
 `scripts/test-net-nat.sh` says how to run it with neither.
 
 To put the guest on your LAN instead, with an address from your own DHCP server,
