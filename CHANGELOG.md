@@ -102,6 +102,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Review ADR-0007 as a two-layer control proposal
 - Record where ADR-0007's questions stand; it stays Proposed
 - The definition file, a console in a file, and two guests
+- The control socket and its requests
 
 ### Testing
 
