@@ -45,6 +45,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Check the virtio device count before building the command line
 - Stop naos when the guest halts for good or panics
 - Give the test kernel futexes, which a glibc SSH server needs
+- Net-down turns forwarding off again if net-nat turned it on
 
 ### Refactor
 

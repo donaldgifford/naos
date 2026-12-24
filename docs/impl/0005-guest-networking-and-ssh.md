@@ -345,9 +345,12 @@ Done on 2026-12-23.
 - The recipes are `just net-up`, `just net-nat` and `just net-down`. The
   script calls `sudo` itself and makes the tap the property of whoever ran
   it.
-- `up` and `down` were run, twice each, in a user namespace. **`nat` has
-  not been run at all**: this machine has no `nft`, and the rule changes
-  the host's forwarding. Treat it as untested until someone runs it.
+- `up` and `down` were run, twice each, in a user namespace. `nat` was
+  not run before this plan was closed. It was on 2026-12-24, in a
+  namespace with a second one as the network beyond the host: a guest
+  reached an address there with the rule, and not without it, nor with
+  forwarding on and no rule. `down` now turns forwarding off again if
+  `nat` turned it on. It has not been run on a real host.
 - The MAC derivation was already done in Phase 1.
 - The address is fixed: every guest is `10.0.15.2`. One guest at a time
   is what a single tap gives anyway.
@@ -575,7 +578,7 @@ a secret.
 - [x] Deliberate breakages of the new code, each caught by a test, as for
   the disk: 14 of the device, 10 of the tap, the event loop and the
   command line.
-- [ ] `just net-nat`. Not run.
+- [x] `just net-nat`, in a network namespace. Not on a real host.
 
 ## References
 

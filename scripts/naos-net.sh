@@ -17,9 +17,11 @@
 # is made the property of the user who ran this script, who can then attach
 # to it with no privilege. Run as that user: the script calls sudo itself.
 #
-# "up" and "down" can be run twice. "nat" turns on IPv4 forwarding for the
-# whole host, and "down" does not turn it off again: it may have been on
-# before, and other things may rely on it.
+# All three can be run twice. "nat" turns on IPv4 forwarding, which is a
+# setting of the whole host: while it is on, the host passes packets on
+# between all its interfaces, not only for the guest. "down" turns it off
+# again if "nat" was what turned it on, and leaves it alone if it was on
+# before.
 
 set -Eeuo pipefail
 
@@ -28,6 +30,10 @@ readonly HOST_ADDRESS="10.0.15.1/30"
 readonly GUEST_NETWORK="10.0.15.0/30"
 # The nftables table that holds the NAT rule, and nothing else.
 readonly NFT_TABLE="naos"
+# An empty chain in that table, there only to say that forwarding was off
+# before "nat" ran. In the table, so that it lasts exactly as long as the
+# setting does: both are gone after a reboot.
+readonly FORWARDING_WAS_OFF="forwarding-was-off"
 
 err() {
   echo "[$(date +'%Y-%m-%dT%H:%M:%S%z')]: $*" >&2
@@ -71,10 +77,14 @@ up() {
 nat() {
   need nft nftables
   tap_exists || die "There is no ${TAP}. Run \"$0 up\" first."
-  sysctl -q -w net.ipv4.ip_forward=1
   # Start the table afresh, so that a second run does not add a second rule.
+  # Flushing empties the chains and keeps them, the note below among them.
   nft add table ip "${NFT_TABLE}"
   nft flush table ip "${NFT_TABLE}"
+  if [[ "$(sysctl -n net.ipv4.ip_forward)" == "0" ]]; then
+    nft add chain ip "${NFT_TABLE}" "${FORWARDING_WAS_OFF}"
+    sysctl -q -w net.ipv4.ip_forward=1
+  fi
   nft add chain ip "${NFT_TABLE}" postrouting \
     '{ type nat hook postrouting priority srcnat; }'
   # What comes from the guest and leaves by any other interface goes out
@@ -82,12 +92,17 @@ nat() {
   nft add rule ip "${NFT_TABLE}" postrouting \
     ip saddr "${GUEST_NETWORK}" oifname != "${TAP}" masquerade
   err "The guest reaches the network through this host."
+  err "IPv4 forwarding is on for the whole host until \"$0 down\"."
   err "A firewall that drops forwarded packets must also allow ${TAP}."
 }
 
 down() {
   if command -v nft >/dev/null 2>&1 \
     && nft list table ip "${NFT_TABLE}" >/dev/null 2>&1; then
+    if nft list chain ip "${NFT_TABLE}" "${FORWARDING_WAS_OFF}" >/dev/null 2>&1; then
+      sysctl -q -w net.ipv4.ip_forward=0
+      err "IPv4 forwarding is off again."
+    fi
     nft delete table ip "${NFT_TABLE}"
   fi
   if tap_exists; then
