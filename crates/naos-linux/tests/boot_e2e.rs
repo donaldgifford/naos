@@ -694,6 +694,92 @@ fn a_terminal_session_types_commands_and_quits_with_ctrl_a_x() {
     assert_eq!(terminal_settings(&console.terminal), cooked);
 }
 
+// The guest's virtio-net driver completes the handshake with the network
+// card, and the kernel has an `eth0` with the address naos gave it.
+#[test]
+fn a_guest_has_a_network_card_with_the_mac_naos_chose() {
+    let kernel = kernel_path();
+    let initramfs = busybox_initramfs_path();
+    if !kvm_accessible() || !kernel.exists() || !initramfs.exists() {
+        eprintln!(
+            "skipping boot_e2e: needs /dev/kvm access, a kernel at {}, and an initramfs at {}",
+            kernel.display(),
+            initramfs.display()
+        );
+        return;
+    }
+
+    let script = "mount -t sysfs sysfs /sys && echo mac=$(cat /sys/class/net/eth0/address) \
+                  && echo type=$(cat /sys/class/net/eth0/type); reboot -f";
+    let cmdline = format!("console=ttyS0 reboot=k pci=off rdinit=/bin/sh -- -c \"{script}\"");
+
+    // The first address is the one made from the tap's name, pinned by a
+    // unit test of `Mac::for_tap`. The second is given.
+    for (flags, mac) in [
+        (vec!["--tap", "naos-tap0"], "02:df:d4:ac:ae:26"),
+        (
+            vec!["--tap", "naos-tap0", "--mac", "02:00:00:AB:cd:01"],
+            "02:00:00:ab:cd:01",
+        ),
+    ] {
+        let output = Command::new("timeout")
+            .arg(GUEST_TIMEOUT_SECS)
+            .arg(env!("CARGO_BIN_EXE_naos-linux"))
+            .args(["--kernel", kernel.to_str().unwrap()])
+            .args(["--initramfs", initramfs.to_str().unwrap()])
+            .args(["--cmdline", &cmdline])
+            .args(&flags)
+            .output()
+            .expect("failed to spawn naos-linux");
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            stdout.contains(&format!("mac={mac}\r\n")),
+            "{flags:?}: no eth0 with the address {mac}\n--- stdout ---\n{stdout}"
+        );
+        // 1 is Ethernet (ARPHRD_ETHER).
+        assert!(stdout.contains("type=1\r\n"), "--- stdout ---\n{stdout}");
+        assert!(
+            output.status.success(),
+            "expected a clean exit, got {:?}\n--- stdout ---\n{stdout}",
+            output.status
+        );
+    }
+}
+
+// Without `--tap` the guest has no network card at all.
+#[test]
+fn a_guest_without_a_tap_has_no_network_card() {
+    let kernel = kernel_path();
+    let initramfs = busybox_initramfs_path();
+    if !kvm_accessible() || !kernel.exists() || !initramfs.exists() {
+        eprintln!(
+            "skipping boot_e2e: needs /dev/kvm access, a kernel at {}, and an initramfs at {}",
+            kernel.display(),
+            initramfs.display()
+        );
+        return;
+    }
+
+    let script = "mount -t sysfs sysfs /sys && test -e /sys/class/net/lo \
+                  && { test -e /sys/class/net/eth0 && echo card=yes || echo card=no; }; reboot -f";
+    let cmdline = format!("console=ttyS0 reboot=k pci=off rdinit=/bin/sh -- -c \"{script}\"");
+    let output = Command::new("timeout")
+        .arg(GUEST_TIMEOUT_SECS)
+        .arg(env!("CARGO_BIN_EXE_naos-linux"))
+        .args(["--kernel", kernel.to_str().unwrap()])
+        .args(["--initramfs", initramfs.to_str().unwrap()])
+        .args(["--cmdline", &cmdline])
+        .output()
+        .expect("failed to spawn naos-linux");
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    // The kernel has networking, since it has a loopback interface, and
+    // no card.
+    assert!(stdout.contains("card=no\r\n"), "--- stdout ---\n{stdout}");
+    assert!(output.status.success(), "--- stdout ---\n{stdout}");
+}
+
 // `halt` and `poweroff` end naos, though the guest has no way to power off:
 // the kernel halts the CPU with interrupts off, and naos notices.
 #[test]

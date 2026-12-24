@@ -29,6 +29,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Let a virtio device have an eventfd of its own
 - Serve the virtio disk through io_uring
 - Add a direct cache mode for the virtio disk
+- Add a virtio network card
 
 ### Bug Fixes
 

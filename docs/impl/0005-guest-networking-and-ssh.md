@@ -194,27 +194,45 @@ the transport, so the kernel options come in here.
 
 #### Tasks
 
-- [ ] Add `NET`, `INET`, `NETDEVICES` and `VIRTIO_NET` to `KERNEL_OPTIONS`
+- [x] Add `NET`, `INET`, `NETDEVICES` and `VIRTIO_NET` to `KERNEL_OPTIONS`
   and rebuild the test kernel.
-- [ ] Add `crates/naos-linux/src/virtio/net.rs`: `device_type` 1, two
+- [x] Add `crates/naos-linux/src/virtio/net.rs`: `device_type` 1, two
   queues, `VIRTIO_NET_F_MAC` offered, the MAC served from config offset 0.
-- [ ] Transmit (`process_queue(1)`): for each request, skip the 12-byte
+- [x] Transmit (`process_queue(1)`): for each request, skip the 12-byte
   header and hand the rest to the backend as one frame. A request shorter
   than the header is returned and nothing is sent.
-- [ ] Receive: given a frame, take one chain from queue 0, write a zeroed
+- [x] Receive: given a frame, take one chain from queue 0, write a zeroed
   header with `num_buffers` 1 and then the frame, and return it with the
   length written. A frame larger than the chain is dropped and counted.
-- [ ] Put the backend behind the smallest thing that lets a test stand in
+- [x] Put the backend behind the smallest thing that lets a test stand in
   for the tap: reading a frame and writing a frame. In this phase the only
   implementation is the test's.
-- [ ] Add `--tap <NAME>` and `--mac`, and push the device after the disk.
+- [x] Add `--tap <NAME>` and `--mac`, and push the device after the disk.
   Without `--tap` nothing changes.
-- [ ] Unit tests: the header length; the feature bits; the MAC in config
+- [x] Unit tests: the header length; the feature bits; the MAC in config
   space; a transmitted frame reaches the backend without its header; a
   received frame arrives with a header in front; a frame too large for the
   buffer is dropped; a transmit request with no room for a header.
-- [ ] Guest test: boot with the device and a backend that discards, and
+- [x] Guest test: boot with the device and a backend that discards, and
   find `eth0` with the expected MAC in `/sys/class/net`.
+
+#### Notes
+
+Done on 2026-12-23.
+
+- `--tap` and `--mac` are hidden from `--help` until Phase 2 connects the
+  tap. Until then the card's backend discards what is sent and receives
+  nothing, and the tap's name only decides the MAC.
+- The MAC derivation was brought forward from Phase 3, since the card
+  needs an address from the start. `naos-tap0` gives `02:df:d4:ac:ae:26`.
+- Dropped frames are not counted. Nothing would read the count yet, and
+  the lints refuse a field that is only written.
+- Enabling `INET` brought IPv6 in with it, so a guest also has a `sit0`
+  interface. The kernel grew from 12.7 MB to 13.1 MB.
+- A guest with a disk and a card has both, on slots 0 and 1, checked by
+  hand. The guest never brings `eth0` up in this phase, so the Linux
+  driver has done the handshake but sent no frame: Phase 2 is where the
+  data path first meets a real driver.
 
 #### Success Criteria
 

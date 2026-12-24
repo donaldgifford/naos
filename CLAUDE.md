@@ -27,8 +27,9 @@ lints; crates live under `crates/`.
   (`notify.rs`), and the fixed device slots (`slot.rs`). Its devices are a disk
   (`block.rs` and `block/`, `--drive`; served through `io_uring` by default, see
   `block/uring.rs`; `--drive-cache direct` for `O_DIRECT`, see
-  `block/direct.rs`) and a loopback for tests (`test_device.rs`, the hidden
-  `--virtio-test-device`).
+  `block/direct.rs`), a network card (`net.rs`, the hidden `--tap`; not yet
+  connected to a tap, see IMPL-0005), and a loopback for tests
+  (`test_device.rs`, the hidden `--virtio-test-device`).
 - **`crates/naos-macos/`**: placeholder for the Hypervisor.framework backend.
 
 Decisions and plans live under `docs/` and are managed with `docz`: ADRs,

@@ -25,6 +25,7 @@ mod vmm;
 
 use virtio::block::{Block, CacheMode, EngineKind};
 use virtio::device::VirtioDevice;
+use virtio::net::{Discard, Mac, Net};
 use virtio::test_device::TestDevice;
 
 /// Kernel command line when there is no initramfs. The kernel finds no init
@@ -86,6 +87,18 @@ struct Args {
     #[arg(long, value_enum, default_value = "buffered", value_name = "MODE")]
     drive_cache: CacheMode,
 
+    /// Give the guest a network card on the host tap device NAME.
+    ///
+    /// Hidden from --help until the tap is connected: for now the card is
+    /// on a network with nobody else on it, and NAME only decides its MAC.
+    #[arg(long, hide = true, value_name = "NAME")]
+    tap: Option<String>,
+
+    /// The network card's MAC address, like 02:00:00:12:34:56. The default
+    /// is made from the tap's name, so it is the same on every run.
+    #[arg(long, hide = true, requires = "tap", value_name = "ADDRESS")]
+    mac: Option<Mac>,
+
     /// Give the guest the loopback virtio device that naos's own tests use.
     /// Hidden from --help: no guest has a driver for it.
     #[arg(long, hide = true)]
@@ -133,6 +146,10 @@ fn main() -> Result<()> {
             args.drive_engine,
             args.drive_cache,
         )?));
+    }
+    if let Some(tap) = &args.tap {
+        let mac = args.mac.unwrap_or_else(|| Mac::for_tap(tap));
+        devices.push(Box::new(Net::new(mac, Box::new(Discard))));
     }
     if args.virtio_test_device {
         devices.push(Box::new(TestDevice::default()));
@@ -192,6 +209,28 @@ mod tests {
         // The disk flag is shown, with its other name.
         assert!(help.contains("--drive <PATH>"), "{help}");
         assert!(help.contains("rootfs"), "{help}");
+    }
+
+    #[test]
+    fn a_tap_adds_a_network_card_and_a_mac_needs_one() {
+        let args = Args::try_parse_from(["naos-linux", "--kernel", "/k"]).unwrap();
+        assert_eq!((args.tap, args.mac), (None, None));
+
+        let args = Args::try_parse_from(["naos-linux", "--kernel", "/k", "--tap", "t0"]).unwrap();
+        assert_eq!(args.tap.as_deref(), Some("t0"));
+        assert_eq!(args.mac, None);
+
+        let with_mac = ["naos-linux", "--kernel", "/k", "--tap", "t0", "--mac"];
+        let args = Args::try_parse_from(with_mac.into_iter().chain(["02:00:00:00:00:01"])).unwrap();
+        assert_eq!(args.mac, Some("02:00:00:00:00:01".parse().unwrap()));
+        // An address the card cannot have is refused when it is given.
+        assert!(Args::try_parse_from(with_mac.into_iter().chain(["01:00:00:00:00:01"])).is_err());
+        assert!(Args::try_parse_from(with_mac.into_iter().chain(["nonsense"])).is_err());
+
+        // The name is needed, and a MAC is for a card.
+        assert!(Args::try_parse_from(["naos-linux", "--kernel", "/k", "--tap"]).is_err());
+        let alone = ["naos-linux", "--kernel", "/k", "--mac", "02:00:00:00:00:01"];
+        assert!(Args::try_parse_from(alone).is_err());
     }
 
     #[test]
