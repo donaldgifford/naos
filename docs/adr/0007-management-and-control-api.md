@@ -74,6 +74,10 @@ the process-model decision.
 
 > **2026-12-24:** M4 is complete. The process-model decision is proposed in
 > [[0011-one-process-per-vm]].
+>
+> The per-VM part of this need (a definition file and a control socket) is
+> designed in DESIGN-0006, `docs/design/0006-vm-definition-and-control-socket.md`.
+> The part about many VMs waits for a manager.
 
 ## References
 
