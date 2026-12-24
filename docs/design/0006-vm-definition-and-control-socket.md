@@ -139,8 +139,8 @@ flowchart LR
     new --> vm["A VM"]
 ```
 
-`--config <FILE>` reads the definition. How a flag given with it combines
-with the file is open question 7. The rules the flags enforce now (a MAC needs a tap; the
+`--config <FILE>` reads the definition. A flag given with it overrides the
+file's value (open question 7). The rules the flags enforce now (a MAC needs a tap; the
 disk's parameters go in front of the command line) move from `Args` to
 `VmConfig`, so that they hold whichever way the definition arrived.
 
@@ -188,8 +188,8 @@ flag there is no socket and naos behaves as it does today.
 - Several clients may connect. Requests are handled one at a time, in the
   order they arrive.
 
-The protocol proposed is one JSON object per line in each direction (see
-open question 2):
+The protocol is one JSON object per line in each direction (open
+question 2):
 
 ```mermaid
 sequenceDiagram
@@ -366,7 +366,7 @@ enum ConsoleConfig { Stdio, File(PathBuf) }
 enum VmState { Empty, Created, Running, Paused, Stopped }
 ```
 
-The same definition as a file, if question 1 is answered with JSON:
+The same definition as a file:
 
 ```json
 {
@@ -382,8 +382,7 @@ A field the file does not name takes the default its flag has now. A field
 naos does not know is an error, so that a misspelt name is not silently
 ignored.
 
-New dependencies, with the recommended answers to questions 1 and 2:
-`serde` and `serde_json`. They are the first that are not
+New dependencies: `serde` and `serde_json`. They are the first that are not
 about virtualization or the command line, and both the file and the socket
 need them.
 
@@ -448,7 +447,7 @@ waits.
 
 Each question has lettered options. **a** is the recommendation, the
 others are alternatives, and **other** is for an answer not listed.
-Nothing here is decided.
+All eight were decided on 2026-12-24, each with option a.
 
 ### 1. The definition's format
 
@@ -463,7 +462,7 @@ kinder to write by hand and allows comments.
 - **c.** Both accepted for the file, chosen by its extension.
 - **other:**
 
-**Decision:**
+**Decision:** a, on 2026-12-24. JSON, for the file and the socket.
 
 ### 2. The socket's protocol
 
@@ -480,7 +479,7 @@ they take from its git repository and not from crates.io.
   unused.
 - **other:**
 
-**Decision:**
+**Decision:** a, on 2026-12-24. One JSON object per line.
 
 ### 3. Where the client lives
 
@@ -491,7 +490,7 @@ they take from its git repository and not from crates.io.
 - **c.** No client. Document the protocol and use `socat` or `nc`.
 - **other:**
 
-**Decision:**
+**Decision:** a, on 2026-12-24. A `ctl` subcommand of `naos-linux`.
 
 ### 4. The unattended console
 
@@ -504,7 +503,7 @@ they take from its git repository and not from crates.io.
 - **c.** A pty that naos opens and names, as QEMU and Cloud Hypervisor can.
 - **other:**
 
-**Decision:**
+**Decision:** a, on 2026-12-24. A file only, for now.
 
 ### 5. Pause and resume in the first version
 
@@ -517,7 +516,7 @@ will need them. They are not needed to run VMs on a homelab.
   `info`, `stop` and `shutdown` only.
 - **other:**
 
-**Decision:**
+**Decision:** a, on 2026-12-24. Include pause and resume in the first version.
 
 ### 6. What a guest's reset means in one-shot mode
 
@@ -534,7 +533,7 @@ can, a one-shot VMM has a choice.
   whoever started it can start a fresh process.
 - **other:**
 
-**Decision:**
+**Decision:** a, on 2026-12-24. A one-shot VMM exits when its guest resets, as now.
 
 ### 7. How `--config` and flags combine
 
@@ -544,12 +543,12 @@ can, a one-shot VMM has a choice.
   truth, nothing to explain about precedence.
 - **other:**
 
-**Decision:**
+**Decision:** a, on 2026-12-24. A flag overrides the file's value.
 
 ### 8. Whether ADR-0011 is accepted first
 
-This design implements [[0011-one-process-per-vm]], which is still
-Proposed.
+This design implements [[0011-one-process-per-vm]], which was Proposed
+when the question was asked.
 
 - **a.** Accept ADR-0011 before implementation starts, and mark
   [[0007-management-and-control-api]] as answered in part by this design.
@@ -557,7 +556,7 @@ Proposed.
   rule, and decide after.
 - **other:**
 
-**Decision:**
+**Decision:** a, on 2026-12-24. ADR-0011 was accepted on 2026-12-24, before implementation.
 
 <!--docz:open-questions:end-->
 

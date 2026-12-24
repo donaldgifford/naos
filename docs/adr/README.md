@@ -41,5 +41,5 @@ docz create adr "Your ADR Title"
 | ADR-0008 | Observability and metrics via rondo | Proposed | 2026-07-05 | Donald Gifford | [0008-observability-and-metrics-via-rondo.md](0008-observability-and-metrics-via-rondo.md) |
 | ADR-0009 | naos-vmm hypervisor abstraction layer | Proposed | 2026-07-05 | Donald Gifford | [0009-naos-vmm-hypervisor-abstraction-layer.md](0009-naos-vmm-hypervisor-abstraction-layer.md) |
 | ADR-0010 | Guest isolation via a jailer | Proposed | 2026-07-05 | Donald Gifford | [0010-guest-isolation-jailer.md](0010-guest-isolation-jailer.md) |
-| ADR-0011 | One VM per VMM process | Proposed | 2026-12-24 | Donald Gifford | [0011-one-process-per-vm.md](0011-one-process-per-vm.md) |
+| ADR-0011 | One VM per VMM process | Accepted | 2026-12-24 | Donald Gifford | [0011-one-process-per-vm.md](0011-one-process-per-vm.md) |
 <!-- END DOCZ AUTO-GENERATED -->

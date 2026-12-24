@@ -89,6 +89,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - ADR-0011 keeps both rules, one-shot by default and reusable by choice
 - Draft DESIGN-0006, VM definition and control socket
 - Redo DESIGN-0006 from the docz template
+- Accept ADR-0011 and record the decisions in DESIGN-0006
 
 ### Testing
 
