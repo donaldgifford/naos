@@ -1,7 +1,7 @@
 ---
 id: IMPL-0005
 title: "Guest networking and SSH"
-status: Draft
+status: Completed
 author: Donald Gifford
 created: 2026-07-06
 ---
@@ -9,7 +9,7 @@ created: 2026-07-06
 
 # IMPL 0005: Guest networking and SSH
 
-**Status:** Draft
+**Status:** Completed
 **Author:** Donald Gifford
 **Date:** 2026-07-06
 
@@ -248,31 +248,64 @@ the guest is slow.
 
 #### Tasks
 
-- [ ] Change the device trait so a device can ask the event loop to watch
+- [x] Change the device trait so a device can ask the event loop to watch
   any readable fd, and clears it itself. The disk's `io_uring` engine then
   reads its own eventfd in `process_event`.
-- [ ] Add `crates/naos-linux/src/virtio/net/tap.rs`: open `/dev/net/tun`,
+- [x] Add `crates/naos-linux/src/virtio/net/tap.rs`: open `/dev/net/tun`,
   `TUNSETIFF` with `IFF_TAP | IFF_NO_PI` and the tap's name, set the fd
   non-blocking. A tap that does not exist, or that the user may not attach,
   is an error that names the tap and the `just` recipe that creates it.
-- [ ] Receive, driven by the tap becoming readable: read one frame into
+- [x] Receive, driven by the tap becoming readable: read one frame into
   the device's buffer, then deliver it. If the guest has posted no buffer,
   keep the frame and stop reading. Resume when the guest kicks queue 0.
   The tap is registered edge-triggered, so a waiting frame does not keep
   waking the event loop (open question 2).
-- [ ] Transmit writes each frame to the tap. If the tap will not take it
+- [x] Transmit writes each frame to the tap. If the tap will not take it
   (`EAGAIN`), the frame is dropped and counted: a real network drops too,
   and the guest must not be stalled by the host.
-- [ ] Bound the work per wake to a queue's worth and return `true`, so
+- [x] Bound the work per wake to a queue's worth and return `true`, so
   neither direction starves the other or the disk.
-- [ ] One interrupt per pass, not per frame.
-- [ ] Add `ip` or `ifconfig`, and `ping`, to the busybox applets.
-- [ ] Unit tests with a tap, skipped where one cannot be made: a frame
+- [x] One interrupt per pass, not per frame.
+- [x] Add `ip` or `ifconfig`, and `ping`, to the busybox applets.
+- [x] Unit tests with a tap, skipped where one cannot be made: a frame
   written to the host side arrives in the receive queue; a transmitted
   frame can be read from the host side; frames arriving with no buffer
   posted are all delivered once buffers are.
-- [ ] Guest test, skipped without the tap: the guest gives `eth0` an
+- [x] Guest test, skipped without the tap: the guest gives `eth0` an
   address by hand and pings the host.
+
+#### Notes
+
+Done on 2026-12-23.
+
+- The trait's `event` now returns a raw descriptor that the event loop
+  watches edge-triggered, and the device reads it itself. A device can no
+  longer be called again by writing to its own descriptor, so the notifier
+  has an eventfd of its own for that.
+- An independent review of this design, before it was built, found no lost
+  wake-up, stall or spin. It asked for a retry on an interrupted read and
+  for two tests, all added. It also pointed out one case left alone: a
+  driver that kicked before `DRIVER_OK` with the tap already full would
+  never be restarted. The pinned kernel does not do that.
+- A dropped transmit frame is not counted, as in Phase 1. The task said
+  "dropped and counted".
+- The test kernel needed three more options than planned, each found by a
+  guest that misbehaved: `UNIX` (the C library looks an interface up
+  through a Unix socket, so `ip addr add` could not find `eth0`),
+  `POSIX_TIMERS` (`ping -c 2` sent one ping and waited for ever), and
+  later `MULTIUSER` (the SSH server could not change user).
+- The tap is looked for in the current network namespace
+  (`if_nametoindex`), not under `/sys/class/net`, which shows the
+  namespace that mounted it.
+- There is no test in which the host pings the guest: an unprivileged
+  host cannot always send a ping. The SSH tests of Phase 5 open the
+  connection from the host.
+- The unit tests that use the tap's host side need a raw socket
+  (`CAP_NET_RAW`) and skip without it, which includes CI. They ran here
+  in a user namespace. The guest tests need only the tap.
+- The thousand-ping guest test failed once in about 165 runs, on the run
+  right after a rebuild, and its output was not kept. It then passed 120
+  runs in a row. Unexplained.
 
 #### Success Criteria
 
@@ -286,24 +319,40 @@ The privileged part, kept out of naos, and the address the guest boots with.
 
 #### Tasks
 
-- [ ] Add `scripts/naos-net.sh` with `up` and `down`. `up` creates
+- [x] Add `scripts/naos-net.sh` with `up` and `down`. `up` creates
   `naos-tap0` owned by the calling user and gives the host side
   `10.0.15.1/30`. `down` removes it. Both are safe to run twice.
-- [ ] A separate `nat` step that turns on forwarding and adds an `nftables`
+- [x] A separate `nat` step that turns on forwarding and adds an `nftables`
   masquerade rule, and is undone by `down`. The SSH milestone does not need
   it; a guest that wants the internet does.
-- [ ] `just net-up`, `just net-down`.
-- [ ] Derive the MAC from the tap name (open question 3). `--mac`
+- [x] `just net-up`, `just net-down`.
+- [x] Derive the MAC from the tap name (open question 3). `--mac`
   overrides.
-- [ ] Add `IP_PNP` to the kernel, and put
+- [x] Add `IP_PNP` to the kernel, and put
   `ip=10.0.15.2::10.0.15.1:255.255.255.252::eth0:off` in front of the
   command line when the device is present.
-- [ ] Document the bridge layout in `DEVELOPMENT.md` without building it.
-- [ ] Unit tests: the derived MAC is stable, unicast and locally
+- [x] Document the bridge layout in `DEVELOPMENT.md` without building it.
+- [x] Unit tests: the derived MAC is stable, unicast and locally
   administered; the command line carries the `ip=` parameter in front, and
   not when the device is absent.
-- [ ] Guest test, skipped without the tap: the guest boots with no network
+- [x] Guest test, skipped without the tap: the guest boots with no network
   commands in its script and answers the host's ping.
+
+#### Notes
+
+Done on 2026-12-23.
+
+- The recipes are `just net-up`, `just net-nat` and `just net-down`. The
+  script calls `sudo` itself and makes the tap the property of whoever ran
+  it.
+- `up` and `down` were run, twice each, in a user namespace. **`nat` has
+  not been run at all**: this machine has no `nft`, and the rule changes
+  the host's forwarding. Treat it as untested until someone runs it.
+- The MAC derivation was already done in Phase 1.
+- The address is fixed: every guest is `10.0.15.2`. One guest at a time
+  is what a single tap gives anyway.
+- The bridge layout is described in outline in `DEVELOPMENT.md`. Nobody
+  has set one up with naos.
 
 #### Success Criteria
 
@@ -315,16 +364,33 @@ The privileged part, kept out of naos, and the address the guest boots with.
 
 #### Tasks
 
-- [ ] Build `dropbear` statically in the image build, from a pinned and
+- [x] Build `dropbear` statically in the image build, from a pinned and
   checked source archive, as busybox is built.
-- [ ] Add `UNIX98_PTYS` to the kernel and mount `devpts` in `/init`, so a
+- [x] Add `UNIX98_PTYS` to the kernel and mount `devpts` in `/init`, so a
   session can have a terminal.
-- [ ] Start the server from `/init` when `eth0` exists. Host keys are made
+- [x] Start the server from `/init` when `eth0` exists. Host keys are made
   on first connection (`dropbear -R`), so none is baked into the image.
-- [ ] Make a test key pair in `testdata/` if there is none, and put the
+- [x] Make a test key pair in `testdata/` if there is none, and put the
   public half in the image as root's authorized key (open question 6).
-- [ ] Keep the image builds reproducible, or say exactly what no longer is.
-- [ ] Update CI's image job and its cache key.
+- [x] Keep the image builds reproducible, or say exactly what no longer is.
+- [x] Update CI's image job and its cache key.
+
+#### Notes
+
+Done on 2026-12-23.
+
+- dropbear 2026.95, checked against the hash its author publishes. It is
+  built as one program with `dropbearkey`, key login only.
+- The key pair is `testdata/ssh-test-key`, made with `ssh-keygen`, which
+  the image build now needs. The image is the same from build to build
+  for a given key, and differs between machines.
+- On a disk image the files belong to whoever built it, and dropbear
+  refuses a key file that is not root's. `/init` runs `chown -R 0:0 /root`
+  before starting the server.
+- The server's log goes to `/var/log/dropbear.log` in the guest.
+- The initramfs grew from about 120 KB to about 370 KB.
+- With the host's C library on Debian or Ubuntu the build is a static
+  glibc one. That is what CI builds. Here it was built with musl.
 
 #### Success Criteria
 
@@ -335,15 +401,30 @@ The privileged part, kept out of naos, and the address the guest boots with.
 
 #### Tasks
 
-- [ ] Add `crates/naos-linux/tests/net_e2e.rs`: boot with the device, wait
+- [x] Add `crates/naos-linux/tests/net_e2e.rs`: boot with the device, wait
   for port 22, run `ssh root@10.0.15.2 uname -a`, and check the output and
   the exit status. A second test copies data both ways and compares it.
   Both skip without the tap, as the other guest tests skip without KVM.
-- [ ] CI creates the tap with `sudo scripts/naos-net.sh up` before the
+- [x] CI creates the tap with `sudo scripts/naos-net.sh up` before the
   tests, and fails if a network test was skipped (open question 4).
-- [ ] `DEVELOPMENT.md`: a "Networking and SSH" section with the three
+- [x] `DEVELOPMENT.md`: a "Networking and SSH" section with the three
   commands from a clean checkout to a shell in the guest.
-- [ ] Update `CLAUDE.md`, and mark this plan and the design completed.
+- [x] Update `CLAUDE.md`, and mark this plan and the design completed.
+
+#### Notes
+
+Done on 2026-12-23.
+
+- The tests boot the image from the initramfs and from a disk, run a
+  command, check an exit status, and copy 4 MiB into the guest and back.
+- They need the tap, the key and an `ssh` client, and skip without any of
+  them.
+- A review of the whole change by a second reader found nothing wrong in
+  the device, the tap or the event loop, and seven things around them,
+  all fixed: coverage ran the tap tests in parallel (it now runs through
+  nextest), a failed SSH test left its guest holding the tap, an SSH
+  command had no time limit once connected, `net-up` kept a tap that
+  belonged to someone else, and `--mac` took the all-zero address.
 
 #### Success Criteria
 
@@ -472,25 +553,27 @@ a secret.
 
 ## Testing Plan
 
-- [ ] Unit: header length, feature bits, MAC in config space.
-- [ ] Unit: transmit strips the header; receive adds it; oversized and
+- [x] Unit: header length, feature bits, MAC in config space.
+- [x] Unit: transmit strips the header; receive adds it; oversized and
   undersized requests.
-- [ ] Unit: frames held back on an empty receive ring are all delivered,
+- [x] Unit: frames held back on an empty receive ring are all delivered,
   in order, once buffers are posted.
-- [ ] Unit: the derived MAC, and the `ip=` parameter's place on the command
+- [x] Unit: the derived MAC, and the `ip=` parameter's place on the command
   line.
-- [ ] Unit: CLI parsing with and without the flags.
-- [ ] With a tap: frames cross in both directions between the host side
-  and the queues.
-- [ ] Guest: `eth0` appears with the right MAC (no tap needed).
-- [ ] Guest, with a tap: ping both ways; a boot that takes its address
-  from `ip=`.
-- [ ] Guest, with a tap: `ssh root@10.0.15.2 uname -a`, and data copied
-  both ways and compared.
-- [ ] The disk tests on every engine and cache mode, after the trait
+- [x] Unit: CLI parsing with and without the flags.
+- [x] With a tap: frames cross in both directions between the host side
+  and the queues. Needs a raw socket as well, so it does not run in CI.
+- [x] Guest, with a tap: `eth0` appears with the right MAC.
+- [x] Guest, with a tap: the guest pings the host; a boot that takes its
+  address from `ip=`. The host does not ping the guest: see Phase 2.
+- [x] Guest, with a tap: `ssh root@10.0.15.2`, an exit status, and data
+  copied both ways and compared.
+- [x] The disk tests on every engine and cache mode, after the trait
   change.
-- [ ] Deliberate breakages of the new code, each caught by a test, as for
-  the disk.
+- [x] Deliberate breakages of the new code, each caught by a test, as for
+  the disk: 14 of the device, 10 of the tap, the event loop and the
+  command line.
+- [ ] `just net-nat`. Not run.
 
 ## References
 

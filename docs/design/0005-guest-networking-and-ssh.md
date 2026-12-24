@@ -1,7 +1,7 @@
 ---
 id: DESIGN-0005
 title: "Guest networking and SSH"
-status: Draft
+status: Implemented
 author: Donald Gifford
 created: 2026-07-05
 ---
@@ -9,7 +9,7 @@ created: 2026-07-05
 
 # DESIGN 0005: Guest networking and SSH
 
-**Status:** Draft
+**Status:** Implemented
 **Author:** Donald Gifford
 **Date:** 2026-07-05
 

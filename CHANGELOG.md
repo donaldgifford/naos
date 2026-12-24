@@ -30,6 +30,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Serve the virtio disk through io_uring
 - Add a direct cache mode for the virtio disk
 - Add a virtio network card
+- Connect the network card to a tap, and SSH into the guest
 
 ### Bug Fixes
 
@@ -48,6 +49,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 
 - *(naos-linux)* Run the vCPU on its own thread
 - Let a virtio device say how much of a request it wrote
+- Let a device watch any descriptor, edge-triggered
 
 ### Documentation
 
@@ -77,6 +79,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Start IMPL-0004
 - Refresh IMPL-0005 against the current code
 - Record the open decisions in IMPL-0005
+- Networking and SSH, and close IMPL-0005
 
 ### Testing
 

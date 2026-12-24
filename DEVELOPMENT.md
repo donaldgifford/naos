@@ -206,15 +206,21 @@ replace it.
 ### The busybox guest image
 
 `just initramfs` builds a small root filesystem to boot: a static
-[busybox](https://busybox.net/) with a shell and a dozen commands, and an
-`/init` that mounts `/proc`, `/sys` and `/dev` and starts the shell. The script
-downloads a pinned busybox into `target/initramfs/`, checks its SHA-256, and
-writes `testdata/initramfs.cpio.gz` (about 120 KB).
+[busybox](https://busybox.net/) with a shell and two dozen commands, an SSH
+server ([dropbear](https://matt.ucc.asn.au/dropbear/dropbear.html)), and an
+`/init` that mounts `/proc`, `/sys` and `/dev`, starts the SSH server if the
+guest has a network card, and starts the shell. The script downloads pinned
+versions of both into `target/initramfs/`, checks their SHA-256, and writes
+`testdata/initramfs.cpio.gz` (about 370 KB).
+
+It also makes a key pair, `testdata/ssh-test-key`, if there is none, and puts
+the public half in the image as the one key that may log in as root. See
+[Networking and SSH](#networking-and-ssh).
 
 On Debian/Ubuntu:
 
 ```bash
-sudo apt install build-essential bzip2 cpio
+sudo apt install build-essential bzip2 cpio openssh-client
 just initramfs
 ```
 
@@ -310,6 +316,64 @@ You get the same shell as with the initramfs, but files you write are still
 there on the next boot. Run `sync` before `reboot -f`: a forced reboot does not
 write out what the guest has cached. Boot a copy if you want to keep the image
 as built.
+
+### Networking and SSH
+
+`--tap <NAME>` gives the guest a network card connected to a tap device on the
+host. A tap is a network interface with no hardware behind it: what the host
+sends out through it naos hands to the guest, and what the guest sends arrives
+at the host as if a card had received it.
+
+naos attaches to a tap and does not make one, because making one needs root.
+`just net-up` makes it, with `sudo`, and makes it yours:
+
+```bash
+just net-up       # naos-tap0, with the address 10.0.15.1/30
+just run --kernel testdata/vmlinux --initramfs testdata/initramfs.cpio.gz --tap naos-tap0
+```
+
+From another terminal:
+
+```bash
+ssh -i testdata/ssh-test-key root@10.0.15.2
+```
+
+The guest boots at `10.0.15.2`, with the host, `10.0.15.1`, as its gateway. naos
+puts that on the kernel command line
+(`ip=10.0.15.2::10.0.15.1:255.255.255.252::eth0:off`), so the address is there
+before init runs and needs nothing in the image. A `ip=` of your own in
+`--cmdline` replaces it. The addresses are fixed, and a tap carries one guest: a
+second naos on the same tap stops with an error.
+
+The guest makes a new host key at every boot from the initramfs, so `ssh` will
+complain that the host has changed. For a guest you restart often:
+
+```bash
+ssh -i testdata/ssh-test-key -o StrictHostKeyChecking=no \
+  -o UserKnownHostsFile=/dev/null root@10.0.15.2
+```
+
+The key in `testdata/` is for tests. Anyone who can read this checkout can log
+in to a guest built from it, so keep such a guest on this link.
+
+The card's MAC address is made from the tap's name, so it is the same on every
+run. `--mac 02:00:00:12:34:56` sets another.
+
+`just net-down` removes the tap. `just net-nat`, run after `net-up`, lets the
+guest reach the rest of the network through the host: it turns on IPv4
+forwarding and adds an `nftables` masquerade rule, which `net-down` removes. It
+leaves forwarding on. **`net-nat` has not been tested**; read
+`scripts/naos-net.sh` before you rely on it.
+
+To put the guest on your LAN instead, with an address from your own DHCP server,
+a bridge does it. naos does not set one up. In outline: make a bridge, add your
+Ethernet interface and `naos-tap0` to it, move the host's address from the
+Ethernet interface to the bridge, and boot the guest with `ip=dhcp` in
+`--cmdline`. Wi-Fi interfaces mostly cannot be bridged.
+
+The network tests (`tests/net_e2e.rs`) skip without `naos-tap0`, so run
+`just net-up` once for `just test` to include them. The SSH tests also need the
+key and an `ssh` client.
 
 ## When it doesn't work
 
