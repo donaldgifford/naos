@@ -90,6 +90,13 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Draft DESIGN-0006, VM definition and control socket
 - Redo DESIGN-0006 from the docz template
 - Accept ADR-0011 and record the decisions in DESIGN-0006
+- Draft IMPL-0006, the plan for the VM definition and control socket
+- Record IMPL-0006 decisions and compare with the reference VMMs
+- Shape IMPL-0006's control path after Cloud Hypervisor
+- Decide IMPL-0006's last two questions and answer the device-thread one
+- Keep IMPL-0006 out of the way of more vCPUs and device threads
+- Review ADR-0007 as a two-layer control proposal
+- Record where ADR-0007's questions stand; it stays Proposed
 
 ### Testing
 

@@ -30,11 +30,15 @@ docz create impl "Your Implementation Title"
 <!-- BEGIN DOCZ AUTO-GENERATED -->
 ## All Implementation Plans
 
+<!-- markdownlint-capture -->
+<!-- markdownlint-disable MD013 -->
 | ID | Title | Status | Date | Author | Link |
-|----|-------|--------|------|--------|------|
+| --- | --- | --- | --- | --- | --- |
 | IMPL-0001 | Event loop and concurrency model | Completed | 2026-07-06 | Donald Gifford | [0001-event-loop-and-concurrency-model.md](0001-event-loop-and-concurrency-model.md) |
 | IMPL-0002 | Interactive serial console | Completed | 2026-07-06 | Donald Gifford | [0002-interactive-serial-console.md](0002-interactive-serial-console.md) |
 | IMPL-0003 | virtio-mmio device model | Completed | 2026-07-06 | Donald Gifford | [0003-virtio-mmio-device-model.md](0003-virtio-mmio-device-model.md) |
 | IMPL-0004 | Block storage via virtio-blk | Completed | 2026-07-06 | Donald Gifford | [0004-block-storage-via-virtio-blk.md](0004-block-storage-via-virtio-blk.md) |
 | IMPL-0005 | Guest networking and SSH | Completed | 2026-07-06 | Donald Gifford | [0005-guest-networking-and-ssh.md](0005-guest-networking-and-ssh.md) |
+| IMPL-0006 | VM definition and control socket | Draft | 2026-12-24 | Donald Gifford | [0006-vm-definition-and-control-socket.md](0006-vm-definition-and-control-socket.md) |
+<!-- markdownlint-restore -->
 <!-- END DOCZ AUTO-GENERATED -->
