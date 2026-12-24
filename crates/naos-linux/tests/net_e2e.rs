@@ -127,7 +127,9 @@ fn a_guest_boots_with_its_address_and_its_route() {
     let stdout = run_guest(&[], "ip addr show eth0; ip route; reboot -f");
     assert_printed(&stdout, &format!("inet {GUEST_ADDRESS}/30"));
     assert_printed(&stdout, &format!("default via {HOST_ADDRESS} dev eth0"));
-    assert_printed(&stdout, "state UP");
+    // The flags, and not "state UP": the kernel works the state out a
+    // moment after the link comes up, and may not have by now.
+    assert_printed(&stdout, "UP,LOWER_UP");
 }
 
 // Frames in both directions through the real driver: each ping is a frame
