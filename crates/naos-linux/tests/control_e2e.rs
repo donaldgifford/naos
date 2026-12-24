@@ -744,12 +744,35 @@ fn a_second_signal_kills_a_naos_that_cannot_end_in_good_order() {
         // for, so its pid is still its own.
         assert_eq!(unsafe { libc::kill(naos.id().cast_signed(), signal) }, 0);
     };
-    // Long enough for the boot's output alone to fill the pipe.
-    std::thread::sleep(Duration::from_secs(3));
+    // Wait until the pipe is full: it holds some tens of kilobytes, the
+    // guest never stops printing, and what is in it stops growing only
+    // when there is no more room. How long that takes depends on how fast
+    // the host is, so it is measured and not guessed.
+    let pipe = std::os::fd::AsRawFd::as_raw_fd(naos.stdout.as_ref().unwrap());
+    let unread = || {
+        let mut bytes: libc::c_int = 0;
+        // SAFETY: FIONREAD writes one int through the pointer, which is
+        // to a live int, and the descriptor is the child's open pipe.
+        let rc = unsafe { libc::ioctl(pipe, libc::FIONREAD, &raw mut bytes) };
+        assert_eq!(rc, 0);
+        bytes
+    };
+    let full_by = Instant::now() + Duration::from_secs(GUEST_TIMEOUT_SECS.parse().unwrap());
+    let mut last = (unread(), Instant::now());
+    while last.0 < 4096 || last.1.elapsed() < Duration::from_millis(500) {
+        assert!(Instant::now() < full_by, "the pipe never filled");
+        std::thread::sleep(Duration::from_millis(20));
+        let now = unread();
+        if now != last.0 {
+            last = (now, Instant::now());
+        }
+    }
 
     signal(&naos, libc::SIGTERM);
     std::thread::sleep(Duration::from_millis(500));
     let stuck = naos.try_wait().unwrap().is_none();
+    // If the first had been enough, this test tested nothing.
+    assert!(stuck, "naos ended at the first signal");
     signal(&naos, libc::SIGTERM);
     let deadline = Instant::now() + Duration::from_secs(10);
     let status = loop {
@@ -763,8 +786,6 @@ fn a_second_signal_kills_a_naos_that_cannot_end_in_good_order() {
         }
         std::thread::sleep(Duration::from_millis(5));
     };
-    // If the first had been enough, this test tested nothing.
-    assert!(stuck, "naos ended at the first signal: {status:?}");
     assert_eq!(
         std::os::unix::process::ExitStatusExt::signal(&status),
         Some(libc::SIGTERM),
