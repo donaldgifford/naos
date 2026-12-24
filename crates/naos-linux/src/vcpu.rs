@@ -1322,6 +1322,9 @@ mod tests {
         let vcpus = [handle];
         for _ in 0..20 {
             gate.pause(&vcpus).unwrap();
+            // It has returned, so the thread is already waiting: not about
+            // to be.
+            assert_eq!(gate.threads().waiting, 1);
             let at_pause = counter(&mem);
             thread::sleep(Duration::from_millis(20));
             assert_eq!(counter(&mem), at_pause, "the guest ran while paused");

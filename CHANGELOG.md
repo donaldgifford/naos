@@ -120,6 +120,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Boot guests from a definition file, with a file console, and two at once
 - Observe the disk's engine, its cache mode and the device order
 - Drive a guest through the control socket
+- The guest's clock on both clock sources, writes from four writers, and a paused console
 
 ### Miscellaneous Tasks
 

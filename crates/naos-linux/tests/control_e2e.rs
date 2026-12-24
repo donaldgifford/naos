@@ -67,14 +67,24 @@ impl Naos {
     /// Start a guest that runs `script` as its init. `name` keeps this
     /// test's files apart from other tests'.
     fn start(name: &str, script: &str, flags: &[&str]) -> Self {
-        Self::start_on(name, &socket_path(name), script, flags)
+        Self::spawn(name, &socket_path(name), "", script, flags)
+    }
+
+    /// The same, with `params` added to the kernel's command line.
+    fn start_with_params(name: &str, params: &str, script: &str, flags: &[&str]) -> Self {
+        Self::spawn(name, &socket_path(name), params, script, flags)
     }
 
     /// The same, on a socket path that may have something at it.
     fn start_on(name: &str, socket: &Path, script: &str, flags: &[&str]) -> Self {
+        Self::spawn(name, socket, "", script, flags)
+    }
+
+    fn spawn(name: &str, socket: &Path, params: &str, script: &str, flags: &[&str]) -> Self {
         let log = scratch(&format!("control_e2e_{name}.log"));
-        let cmdline =
-            format!("console=ttyS0 reboot=k panic=1 pci=off rdinit=/bin/sh -- -c \"{script}\"");
+        let cmdline = format!(
+            "console=ttyS0 reboot=k panic=1 pci=off {params} rdinit=/bin/sh -- -c \"{script}\""
+        );
         let child = Command::new(env!("CARGO_BIN_EXE_naos-linux"))
             .args(["--kernel", kernel_path().to_str().unwrap()])
             .args(["--initramfs", busybox_initramfs_path().to_str().unwrap()])
@@ -277,23 +287,32 @@ fn ctl_reports_pauses_resumes_and_stops_a_guest() {
     );
 }
 
-// A paused guest prints nothing, for as long as it is paused, and its own
-// clock does not move meanwhile. Resumed, it goes on from where it was.
-#[test]
-fn a_paused_guest_prints_nothing_and_its_clock_stands_still() {
+/// A paused guest prints nothing, for as long as it is paused, and its own
+/// clock does not move meanwhile. Resumed, it goes on from where it was.
+///
+/// `clocksource` is the clock the guest's kernel is told to keep time by.
+/// Each needs something different from naos to stand still.
+fn a_paused_guest_prints_nothing_and_its_clock_stands_still(clocksource: &str) {
     if !can_run() {
         return;
     }
-    let mut naos = Naos::start("ticks", TICKING, &[]);
+    let script = format!(
+        "mount -t sysfs sys /sys; \
+         read clock < /sys/devices/system/clocksource/clocksource0/current_clocksource; \
+         echo clock=$clock; {TICKING}"
+    );
+    let params = format!("clocksource={clocksource}");
+    let mut naos = Naos::start_with_params(&format!("ticks_{clocksource}"), &params, &script, &[]);
     naos.wait_for("tick=");
+    // KVM's clock is there for every guest. The TSC is only taken where
+    // the kernel trusts it, and a guest that falls back is still a test.
+    if clocksource == "kvm-clock" && naos.lines_starting("clock=kvm-clock") != 1 {
+        naos.fail("the guest is not using KVM's clock");
+    }
 
     // The short one is there because KVM treats a counter set back by less
     // than a second differently from one set back by more.
-    for pause in [
-        Duration::from_millis(300),
-        Duration::from_secs(2),
-        Duration::from_secs(3),
-    ] {
+    for pause in [Duration::from_millis(300), Duration::from_secs(3)] {
         naos.ok("pause");
         // `pause` has returned, so nothing more may come.
         let at_pause = naos.console();
@@ -336,10 +355,24 @@ fn a_paused_guest_prints_nothing_and_its_clock_stands_still() {
     let start = last_tick(&naos.console());
     std::thread::sleep(Duration::from_secs(1));
     let ran = last_tick(&naos.console()) - start;
-    assert!((70..=150).contains(&ran), "{ran} hundredths in one second");
+    if !(70..=150).contains(&ran) {
+        naos.fail(&format!(
+            "the guest's clock moved {ran} hundredths in one second"
+        ));
+    }
 
     naos.ok("stop");
     naos.ends_cleanly();
+}
+
+#[test]
+fn a_paused_guest_on_the_tsc_prints_nothing_and_its_clock_stands_still() {
+    a_paused_guest_prints_nothing_and_its_clock_stands_still("tsc");
+}
+
+#[test]
+fn a_paused_guest_on_kvm_clock_prints_nothing_and_its_clock_stands_still() {
+    a_paused_guest_prints_nothing_and_its_clock_stands_still("kvm-clock");
 }
 
 /// A disk image of `mib` MiB in which every byte is `0xAA`.
@@ -347,6 +380,105 @@ fn marked_image(name: &str, mib: usize) -> PathBuf {
     let path = scratch(name);
     std::fs::write(&path, vec![0xAA_u8; mib << 20]).unwrap();
     path
+}
+
+/// The size of the disk in the write test, and how much of it the guest
+/// overwrites with zeros, from its start.
+const DISK_MIB: usize = 72;
+const WRITTEN_MIB: usize = 64;
+
+/// A write that is under way when `pause` arrives is finished before
+/// `pause` returns, nothing is written while the guest is paused, and the
+/// rest is written after `resume`.
+///
+/// The guest has four writers going at once, each handing the device four
+/// megabytes at a time, so that at any moment the device has a queue of
+/// requests it has been given and not yet done.
+fn disk_writes_stop_at_a_pause_and_are_whole_after_resume(engine: &str, cache: &str) {
+    if !can_run() {
+        return;
+    }
+    let name = format!("write_{engine}_{cache}");
+    let image = marked_image(&format!("control_e2e_{name}.img"), DISK_MIB);
+    // Direct, so that the guest's writes go to the device as they are
+    // made. Each writer has its own sixteen megabytes.
+    let script = "mount -t devtmpfs dev /dev; echo writing; \
+                  for at in 0 4 8 12; do \
+                  dd if=/dev/zero of=/dev/vda bs=4M count=4 seek=$at oflag=direct 2>/dev/null & \
+                  done; wait; echo written; read line";
+    let flags = [
+        "--drive",
+        image.to_str().unwrap(),
+        "--drive-engine",
+        engine,
+        "--drive-cache",
+        cache,
+    ];
+    let mut naos = Naos::start(&name, script, &flags);
+    naos.wait_for("writing");
+
+    // In blocks of 4 KiB, which is as small as the guest's writes get.
+    let zeros = |bytes: &[u8]| bytes.chunks(4096).filter(|block| block[0] == 0).count() * 4096;
+    let mut paused_mid_write = 0;
+    while naos.lines_starting("written") == 0 {
+        naos.ok("pause");
+        // The host's file as it is now, and a moment later.
+        let at_pause = std::fs::read(&image).unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+        let later = std::fs::read(&image).unwrap();
+        if later != at_pause {
+            naos.fail(&format!(
+                "{name}: the disk went from {} to {} bytes written while paused",
+                zeros(&at_pause),
+                zeros(&later)
+            ));
+        }
+        if (1..WRITTEN_MIB << 20).contains(&zeros(&at_pause)) {
+            paused_mid_write += 1;
+        }
+        naos.ok("resume");
+        if Instant::now() > naos.deadline {
+            naos.fail(&format!("{name}: the write never finished"));
+        }
+        // Let the guest get somewhere before the next one.
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // Otherwise this test saw nothing.
+    assert!(
+        paused_mid_write > 0,
+        "{name}: no pause fell inside the write"
+    );
+
+    // Everything the guest wrote, and nothing else.
+    naos.ok("pause");
+    let bytes = std::fs::read(&image).unwrap();
+    let (written, rest) = bytes.split_at(WRITTEN_MIB << 20);
+    assert!(
+        written.iter().all(|byte| *byte == 0),
+        "{name}: a write is missing"
+    );
+    assert!(
+        rest.iter().all(|byte| *byte == 0xAA),
+        "{name}: a write went astray"
+    );
+    naos.ok("stop");
+    naos.ends_cleanly();
+    let _ = std::fs::remove_file(&image);
+}
+
+#[test]
+fn io_uring_writes_stop_at_a_pause_and_are_whole_after_resume() {
+    disk_writes_stop_at_a_pause_and_are_whole_after_resume("uring", "buffered");
+}
+
+#[test]
+fn direct_io_uring_writes_stop_at_a_pause_and_are_whole_after_resume() {
+    disk_writes_stop_at_a_pause_and_are_whole_after_resume("uring", "direct");
+}
+
+#[test]
+fn synchronous_writes_stop_at_a_pause_and_are_whole_after_resume() {
+    disk_writes_stop_at_a_pause_and_are_whole_after_resume("sync", "buffered");
 }
 
 /// How many bytes of the image the guest has overwritten with zeros, from
@@ -359,71 +491,6 @@ fn zeroed_bytes(image: &Path) -> usize {
         "the image has something other than the guest's zeros and then the marks"
     );
     zeros
-}
-
-/// The size of the disk in the write test, and how much of it the guest
-/// overwrites.
-const DISK_MIB: usize = 24;
-const WRITTEN_MIB: usize = 16;
-
-// A write that is under way when `pause` arrives is finished before
-// `pause` returns, nothing is written while the guest is paused, and the
-// rest is written after `resume`.
-#[test]
-fn a_disk_write_in_flight_at_a_pause_is_whole_after_resume() {
-    if !can_run() {
-        return;
-    }
-    for engine in ["uring", "sync"] {
-        let image = marked_image(&format!("control_e2e_write_{engine}.img"), DISK_MIB);
-        // Direct, so that each megabyte goes to the device as it is
-        // written and the guest waits for it.
-        let script = format!(
-            "mount -t devtmpfs dev /dev; echo writing; \
-             dd if=/dev/zero of=/dev/vda bs=1M count={WRITTEN_MIB} oflag=direct; \
-             echo written; read line"
-        );
-        let flags = ["--drive", image.to_str().unwrap(), "--drive-engine", engine];
-        let mut naos = Naos::start(&format!("write_{engine}"), &script, &flags);
-        naos.wait_for("writing");
-
-        let mut paused_mid_write = 0;
-        while naos.lines_starting("written") == 0 {
-            naos.ok("pause");
-            // The host's file as it is now, read through the same page
-            // cache the device writes through.
-            let at_pause = zeroed_bytes(&image);
-            std::thread::sleep(Duration::from_millis(30));
-            let later = zeroed_bytes(&image);
-            if later != at_pause {
-                naos.fail(&format!(
-                    "{engine}: the disk went from {at_pause} to {later} bytes while paused"
-                ));
-            }
-            if (1..WRITTEN_MIB << 20).contains(&at_pause) {
-                paused_mid_write += 1;
-            }
-            naos.ok("resume");
-            if Instant::now() > naos.deadline {
-                naos.fail(&format!(
-                    "{engine}: the write never finished: {at_pause} bytes at the last pause"
-                ));
-            }
-            // Let the guest get somewhere before the next one.
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        // Otherwise this test saw nothing.
-        assert!(
-            paused_mid_write > 0,
-            "{engine}: no pause fell inside the write"
-        );
-
-        // Everything the guest wrote, and nothing else.
-        assert_eq!(zeroed_bytes(&image), WRITTEN_MIB << 20, "{engine}");
-        naos.ok("stop");
-        naos.ends_cleanly();
-        let _ = std::fs::remove_file(&image);
-    }
 }
 
 // After a pause the disk still does what the guest asks of it.
@@ -580,6 +647,60 @@ fn sigterm_and_sigint_end_naos_in_good_order() {
         naos.signal(signal);
         naos.ends_cleanly();
     }
+}
+
+// The first signal asks. If naos cannot answer, the second kills it, so
+// that a person or a service manager is never left with only `SIGKILL`.
+// Here naos cannot answer because the guest's output goes to a pipe that
+// nobody reads: the vCPU thread is stuck writing to it, and the control
+// thread is waiting for the vCPU thread.
+#[test]
+fn a_second_signal_kills_a_naos_that_cannot_end_in_good_order() {
+    if !can_run() {
+        return;
+    }
+    let cmdline =
+        format!("console=ttyS0 reboot=k panic=1 pci=off rdinit=/bin/sh -- -c \"{TICKING}\"");
+    let mut naos = Command::new(env!("CARGO_BIN_EXE_naos-linux"))
+        .args(["--kernel", kernel_path().to_str().unwrap()])
+        .args(["--initramfs", busybox_initramfs_path().to_str().unwrap()])
+        .args(["--mem", "128", "--cmdline", &cmdline])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("failed to spawn naos-linux");
+    let signal = |naos: &Child, signal| {
+        // SAFETY: kill takes no pointers. The child has not been waited
+        // for, so its pid is still its own.
+        assert_eq!(unsafe { libc::kill(naos.id().cast_signed(), signal) }, 0);
+    };
+    // Long enough for the boot's output alone to fill the pipe.
+    std::thread::sleep(Duration::from_secs(3));
+
+    signal(&naos, libc::SIGTERM);
+    std::thread::sleep(Duration::from_millis(500));
+    let stuck = naos.try_wait().unwrap().is_none();
+    signal(&naos, libc::SIGTERM);
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let status = loop {
+        if let Some(status) = naos.try_wait().unwrap() {
+            break status;
+        }
+        if Instant::now() > deadline {
+            let _ = naos.kill();
+            let _ = naos.wait();
+            panic!("two signals did not end naos");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    };
+    // If the first had been enough, this test tested nothing.
+    assert!(stuck, "naos ended at the first signal: {status:?}");
+    assert_eq!(
+        std::os::unix::process::ExitStatusExt::signal(&status),
+        Some(libc::SIGTERM),
+        "{status:?}"
+    );
 }
 
 // A signal that arrives while naos is still setting the guest up is not

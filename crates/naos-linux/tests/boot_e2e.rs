@@ -838,6 +838,58 @@ fn every_way_out_restores_the_terminal_and_removes_the_socket() {
     }
 }
 
+// A paused guest's console waits with the rest of it. What is typed is not
+// lost, and that includes Ctrl-a x: it does nothing until the guest is
+// resumed, and then it ends naos.
+#[test]
+fn keys_typed_at_a_paused_guest_wait_for_resume() {
+    let kernel = kernel_path();
+    let initramfs = busybox_initramfs_path();
+    if !kvm_accessible() || !kernel.exists() || !initramfs.exists() {
+        eprintln!(
+            "skipping boot_e2e: needs /dev/kvm access, a kernel at {}, and an initramfs at {}",
+            kernel.display(),
+            initramfs.display()
+        );
+        return;
+    }
+    let socket = std::env::temp_dir().join(format!("naos-{}-keys.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+    let flags = [
+        "--initramfs",
+        initramfs.to_str().unwrap(),
+        "--api-socket",
+        socket.to_str().unwrap(),
+    ];
+    let mut console = Console::boot(&kernel, &flags);
+    console.wait_for("built-in shell");
+    console.wait_for("# ");
+    let ctl = |request: &str| {
+        let ctl = Command::new(env!("CARGO_BIN_EXE_naos-linux"))
+            .args(["ctl", "--api-socket", socket.to_str().unwrap(), request])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(ctl.status.success(), "{request}: {ctl:?}");
+    };
+
+    ctl("pause");
+    console.type_keys(b"echo typed-$(uname -r)\r");
+    console.type_keys(&[0x01, b'x']);
+    thread::sleep(Duration::from_millis(500));
+    assert!(
+        console.naos.try_wait().unwrap().is_none(),
+        "naos ended while paused"
+    );
+
+    ctl("resume");
+    let status = console.wait();
+    if !status.success() {
+        console.fail(&format!("expected a clean exit, got {status:?}"));
+    }
+    assert!(!socket.exists());
+}
+
 // Without `--tap` the guest has no network card at all.
 #[test]
 fn a_guest_without_a_tap_has_no_network_card() {
