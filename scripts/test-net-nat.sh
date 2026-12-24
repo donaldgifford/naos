@@ -1,0 +1,151 @@
+#!/usr/bin/env bash
+#
+# test-net-nat.sh
+#
+# Test "naos-net.sh nat": a guest reaches an address beyond this host with
+# the NAT rule, and not without it, and "naos-net.sh down" puts back what
+# "nat" changed.
+#
+#   test-net-nat.sh <path to naos-linux>
+#
+# The network beyond the host is a second network namespace on a veth pair,
+# at 192.0.2.2. It has no route to the guest's network, so an answer comes
+# back only if the host sent the guest's packets on under its own address.
+#
+# Needs root, a kernel and an initramfs in testdata/, and nft. It changes
+# the host's IPv4 forwarding while it runs and puts it back at the end. To
+# run it without root, in a network namespace of its own:
+#
+#   unshare -Urn ./scripts/test-net-nat.sh target/debug/naos-linux
+
+set -Eeuo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+readonly REPO_ROOT
+readonly NET="${REPO_ROOT}/scripts/naos-net.sh"
+readonly KERNEL="${REPO_ROOT}/testdata/vmlinux"
+readonly INITRAMFS="${REPO_ROOT}/testdata/initramfs.cpio.gz"
+readonly TAP="naos-tap0"
+readonly VETH="naos-test0"
+readonly VETH_OUTSIDE="naos-test1"
+readonly HOST_OUTSIDE="192.0.2.1/24"
+readonly OUTSIDE="192.0.2.2"
+
+outside_pid=""
+forwarding_before=""
+
+err() {
+  echo "[$(date +'%Y-%m-%dT%H:%M:%S%z')]: $*" >&2
+}
+
+die() {
+  err "FAILED: $*"
+  # What a firewall on this host does to forwarded packets is the usual
+  # reason.
+  err "--- nft list ruleset (forward and nat hooks) ---"
+  nft list ruleset 2>&1 | grep -E 'table|hook (forward|postrouting)|policy' >&2 || true
+  exit 1
+}
+
+cleanup() {
+  if [[ -n "${outside_pid}" ]]; then
+    kill "${outside_pid}" 2>/dev/null || true
+  fi
+  ip link delete dev "${VETH}" 2>/dev/null || true
+  "${NET}" down 2>/dev/null || true
+  if [[ -n "${forwarding_before}" ]]; then
+    sysctl -q -w "net.ipv4.ip_forward=${forwarding_before}" || true
+  fi
+}
+
+forwarding() {
+  sysctl -n net.ipv4.ip_forward
+}
+
+# Boot a guest that pings the outside address, and print "yes" or "no".
+guest_reaches_outside() {
+  local script="ping -c 2 -W 2 ${OUTSIDE} >/dev/null; echo ping-exit=\$?; reboot -f"
+  local out
+  out="$(timeout 30 "${NAOS}" --kernel "${KERNEL}" --initramfs "${INITRAMFS}" \
+    --tap "${TAP}" \
+    --cmdline "console=ttyS0 reboot=k panic=1 pci=off rdinit=/bin/sh -- -c \"${script}\"" \
+    </dev/null 2>&1)" || die "the guest did not stop cleanly: ${out}"
+  case "${out}" in
+    *ping-exit=0*) echo yes ;;
+    *ping-exit=1*) echo no ;;
+    *) die "the guest did not report its ping: ${out}" ;;
+  esac
+}
+
+expect() {
+  local what="$1" want="$2" got="$3"
+  [[ "${got}" == "${want}" ]] || die "${what}: expected ${want}, got ${got}"
+  err "ok: ${what}: ${got}"
+}
+
+main() {
+  [[ $# -eq 1 ]] || {
+    err "Usage: $0 <path to naos-linux>"
+    exit 1
+  }
+  NAOS="$(realpath "$1")"
+  readonly NAOS
+  [[ "${EUID}" -eq 0 ]] || {
+    err "This needs root. See the top of $0."
+    exit 1
+  }
+  local tool file
+  for tool in ip nft sysctl unshare nsenter timeout; do
+    command -v "${tool}" >/dev/null 2>&1 || {
+      err "Required tool not found: ${tool}"
+      exit 1
+    }
+  done
+  for file in "${NAOS}" "${KERNEL}" "${INITRAMFS}"; do
+    [[ -e "${file}" ]] || {
+      err "Missing ${file}. See DEVELOPMENT.md."
+      exit 1
+    }
+  done
+
+  forwarding_before="$(forwarding)"
+  trap cleanup EXIT
+
+  # The network beyond the host.
+  unshare -n sleep 300 &
+  outside_pid=$!
+  sleep 0.5
+  ip link add "${VETH}" type veth peer name "${VETH_OUTSIDE}"
+  ip link set "${VETH_OUTSIDE}" netns "${outside_pid}"
+  ip addr add "${HOST_OUTSIDE}" dev "${VETH}"
+  ip link set "${VETH}" up
+  nsenter -t "${outside_pid}" -n sh -c \
+    "ip addr add ${OUTSIDE}/24 dev ${VETH_OUTSIDE} && ip link set ${VETH_OUTSIDE} up"
+
+  "${NET}" up
+  sysctl -q -w net.ipv4.ip_forward=0
+  expect "the guest reaches outside with no NAT" no "$(guest_reaches_outside)"
+
+  "${NET}" nat
+  # Twice, as a user might.
+  "${NET}" nat
+  expect "forwarding while NAT is up" 1 "$(forwarding)"
+  expect "masquerade rules after two runs" 1 \
+    "$(nft list table ip naos | grep -c masquerade)"
+  expect "the guest reaches outside with NAT" yes "$(guest_reaches_outside)"
+
+  "${NET}" down
+  expect "forwarding after down" 0 "$(forwarding)"
+  expect "tables left after down" 0 "$(nft list tables | grep -c 'ip naos$' || true)"
+
+  # Forwarding that was on before "nat" is not turned off by "down".
+  sysctl -q -w net.ipv4.ip_forward=1
+  "${NET}" up
+  "${NET}" nat
+  "${NET}" down
+  expect "forwarding that was already on, after down" 1 "$(forwarding)"
+
+  err "net-nat works."
+}
+
+main "$@"
