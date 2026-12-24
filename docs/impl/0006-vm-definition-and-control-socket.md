@@ -81,6 +81,12 @@ overrides the file, and ADR-0011 accepted first.
 - HTTP, access over a network, authentication.
 - Metrics and the jailer.
 - More than one vCPU, more than one disk or network card.
+- **What happens to VMs when something above them stops.** In this plan a
+  VM lives exactly as long as its VMM process: `SIGTERM` to that process
+  is a request to stop that one VM. Keeping VMs running while the thing
+  that manages them is stopped, restarted or upgraded is the manager's
+  design, which follows this plan. Nothing here ties a VMM's life to
+  another process.
 
 <!--docz:out-of-scope:end-->
 <!--docz:scope:end-->
@@ -104,6 +110,41 @@ the work:
 | `UringEngine` drains its requests on drop; KVM's eventfd registrations are never undone by hand | Phase 3 checks that dropping is enough |
 | The kick signal's handler is installed process-wide, once per vCPU thread, harmlessly | Nothing to do for a second VM |
 | `scripts/naos-net.sh` has one tap name and one address | Phase 1 gives it arguments |
+
+What the reference VMMs do, read from their source on 2026-12-24 before
+choosing the control loop (open question 3):
+
+| | Firecracker | Cloud Hypervisor | This plan |
+| --- | --- | --- | --- |
+| Threads | API, VMM, one per vCPU | HTTP, VMM, signals, one per vCPU, one or more per device | Control (main), event loop, vCPU |
+| Device emulation | One `event-manager` loop on the VMM thread | A thread and an epoll loop for each device | One `event-manager` loop, as now |
+| Who owns the VM's life | The VMM thread, in the same loop as the devices | The VMM thread, in a loop of its own (`epoll` and a `match` on an event number) | The control thread, in a loop of its own |
+| How a request arrives | The API thread parses HTTP, sends the request down a channel and writes an eventfd; the VMM thread handles it and answers on a channel | The same: a channel and `api_evt` | The control thread reads the socket itself |
+| The guest stops | The vCPU writes an eventfd the VMM thread watches | Three eventfds: exit, reset, guest exit | One eventfd, and the vCPU thread's result says why |
+| The guest resets | The process exits | Configurable: reboot in place, shut the VM down, or exit. Reboot drops the VM and builds a new one from its definition | One-shot exits; reusable builds a new VM |
+| Pause | A message to each vCPU thread and a kick; the vCPU answers when paused. The device loop is not run while paused | vCPUs first, then the guest's clock is saved, then the devices | See open questions 6 and 10 |
+| `SIGTERM` | Not handled | A thread turns `SIGTERM` and `SIGINT` into the exit event, and the terminal is restored | Handled as `shutdown` |
+
+What follows for this plan:
+
+- **The shape holds.** A control loop apart from the device loop is Cloud
+  Hypervisor's shape. Firecracker's single loop works because its API
+  thread does the slow part. `event-manager` is Firecracker's own crate
+  for exactly this.
+- **Rebuilding a VM from its definition is how a reboot is done** in the
+  one VMM that reboots in place. Phase 3 does the same.
+- **Why the guest stopped has to be carried**, and each reason needs its
+  own action. The plan has this; Cloud Hypervisor's three events confirm
+  it.
+- **Both parse requests off the thread that owns the VM.** Here the
+  control thread reads the socket itself, which is safe only if a slow or
+  silent client can never make it wait. Connections are therefore
+  non-blocking with a buffer each: a task in Phase 2.
+- **A signal becomes an event in the loop**, not work done in a handler.
+  Here that is a `signalfd` in the control loop.
+- **Two things were missing**, and are now open questions: what a paused
+  guest is told about time (6), and whether a paused VM's devices stop
+  (10).
 
 One correction to the design. Its test for `pause` was "the guest's clock,
 read before and after, shows the gap". It does not: the guest's clock is
@@ -210,6 +251,7 @@ its socket. One pull request.
 - [ ] Add the pause flag: the vCPU thread checks it where it checks the
   stop flag, and waits on a condition variable while it is set. `pause`
   returns only when the thread is waiting. `stop` wakes a paused thread.
+  What else pausing does depends on open questions 6 and 10.
 - [ ] `protocol.rs`: the request and response types, and line framing over
   a stream: partial reads, several requests in one read, a limit of 64 KiB
   a line, and a client that goes away.
@@ -220,11 +262,14 @@ its socket. One pull request.
   which it is wider (open question 4), and remove the file on every
   way out that runs destructors.
 - [ ] The control loop (open question 3): the listener, the connections,
-  and the VM's stopped eventfd. Requests one at a time. With no
+  and the VM's stopped eventfd. Requests one at a time. Every connection is
+  non-blocking and has its own buffer, so that no client can make the loop
+  wait. With no
   `--api-socket` the loop has only the eventfd, and naos behaves as now.
 - [ ] `info` returns the state and the definition. `shutdown` stops the VM
   if there is one and ends the process with status 0.
-- [ ] Handle `SIGTERM` as `shutdown` (open question 5).
+- [ ] Handle `SIGTERM` as `shutdown` (open question 5): block the signal
+  in every thread and read it from a `signalfd` in the control loop.
 - [ ] The `ctl` subcommand: one request, the answer printed, a non-zero
   status for an error or a socket that cannot be reached.
 - [ ] Unit tests: the state machine as a table of every request in every
@@ -447,7 +492,8 @@ one-shot rule becomes something the VMM enforces. One pull request.
 
 Each question has lettered options. **a** is the recommendation, the
 others are alternatives, and **other** is for an answer not listed.
-Nothing here is decided.
+Questions 1 to 5 and 7 to 9 were decided on 2026-12-24. Questions 6 and 10
+are open.
 
 ### 1. Pull requests
 
@@ -458,7 +504,7 @@ Nothing here is decided.
   the console file, the address and the second tap.
 - **other:**
 
-**Decision:**
+**Decision:** a, on 2026-12-24. One pull request per phase.
 
 ### 2. Names
 
@@ -473,7 +519,7 @@ it, the process that holds one.
   thing.
 - **other:**
 
-**Decision:**
+**Decision:** a, on 2026-12-24. `Vm` in `vm.rs`, and `control.rs` for the process-level code.
 
 ### 3. The control loop
 
@@ -483,7 +529,7 @@ it, the process that holds one.
   shared with the VM's loop.
 - **other:**
 
-**Decision:**
+**Decision:** a, on 2026-12-24. `event-manager`. Decided after reading how Firecracker and Cloud Hypervisor do it: see "What the reference VMMs do" above.
 
 ### 4. The serial port's output, and the socket's permissions
 
@@ -499,7 +545,7 @@ Two small mechanisms.
   process-wide setting.
 - **other:**
 
-**Decision:**
+**Decision:** a, on 2026-12-24. `Box<dyn Write + Send>` for the output; the socket bound under a temporary name, given its mode, and renamed.
 
 ### 5. `SIGTERM`
 
@@ -515,20 +561,36 @@ Phase 2 a socket file would stay too. A service manager stops things with
   file console, since a raw terminal sends Ctrl-C to the guest.
 - **other:**
 
-**Decision:**
+**Decision:** a, on 2026-12-24. Handle `SIGTERM` as `shutdown`, in Phase 2. What stopping the manager means for running VMs is a question for the manager's design, not this plan: see Out of Scope.
 
 ### 6. A paused guest's clock
 
 While a guest is paused its clock goes on, because the clock is the host's
 counter. The guest sees time jump, and a kernel with a watchdog may report
-a stall. The test kernel is built with `KVM_GUEST`, so KVM can be asked to
-tell the guest it was paused (`KVM_KVMCLOCK_CTRL`).
+a stall. The test kernel is built with `KVM_GUEST`, so it uses KVM's clock.
+
+Both reference VMMs act on this. Firecracker calls `KVM_KVMCLOCK_CTRL` on
+each vCPU as it pauses, "to avoid guest soft lockup watchdog panics on
+resume", and ignores a failure. Cloud Hypervisor does the same and also
+reads the guest's clock at pause and writes it back at resume, so that the
+guest's time does not move across the pause.
+
+Having read them, the recommendation moves from a to b. The letters are
+kept as they were when the question was first asked.
 
 - **a.** Wait only, and document that a paused guest's clock runs on.
-  Nothing naos runs today minds, and hiding time properly belongs with
-  snapshots.
-- **b.** Call `KVM_KVMCLOCK_CTRL` on resume. One ioctl, quietens the
-  guest's watchdog, does not hide the jump.
+- **b.** Call `KVM_KVMCLOCK_CTRL` when the vCPU pauses, ignoring a failure,
+  as Firecracker does. **Recommended now.** One ioctl, which `kvm-ioctls`
+  already has. Its limits: it stops the watchdog's false alarm and nothing
+  else, so the guest's clock still jumps and every timer that came due
+  fires at once on resume; it fails, harmlessly, for a guest that does not
+  use KVM's clock; it is x86 only; and the test kernel has no watchdog, so
+  a test can show that the call is made and not that it helps.
+- **c.** b, and also save and restore the guest's clock (`KVM_GET_CLOCK`,
+  `KVM_SET_CLOCK`), as Cloud Hypervisor does. The guest then does not see
+  the pause at all. It is what a snapshot needs, and it can be tested (the
+  guest's clock does not move). More to get right, and it makes the
+  guest's clock fall behind the host's by the length of every pause.
 - **other:**
 
 **Decision:**
@@ -546,7 +608,7 @@ Teardown has nothing to call it until the reusable rule exists.
   `Vm` twenty times. No flag, and no real guest or device in the test.
 - **other:**
 
-**Decision:**
+**Decision:** a, on 2026-12-24. A hidden `--test-rebuilds <N>` in Phase 3, removed in Phase 4.
 
 ### 8. How `naos-net.sh` learns a second tap
 
@@ -557,7 +619,7 @@ Teardown has nothing to call it until the reusable rule exists.
   Less to type, and an address scheme the manager may not want to inherit.
 - **other:**
 
-**Decision:**
+**Decision:** a, on 2026-12-24. Optional arguments, with today's values as the defaults.
 
 ### 9. The hidden test device in a definition
 
@@ -565,6 +627,30 @@ Teardown has nothing to call it until the reusable rule exists.
   cannot ask for it.
 - **b.** A hidden field in `VmConfig` as well, so that tests can use a
   file for everything.
+- **other:**
+
+**Decision:** a, on 2026-12-24. A flag only.
+
+### 10. What `pause` stops
+
+The plan as written stops the vCPU and leaves the VM's event loop running.
+A paused guest's devices would still finish disk requests and take frames
+from the tap into buffers the guest had posted, so guest memory can change
+while the VM is paused.
+
+Neither reference VMM allows that. Firecracker does not run its device
+event loop while the microVM is paused; Cloud Hypervisor pauses its
+device threads after its vCPUs. A snapshot needs it: memory must not move
+while it is copied.
+
+- **a.** `pause` stops the VM's event loop too, in Phase 2: the loop's
+  thread waits, as the vCPU thread does, and `pause` returns when both are
+  waiting. "Paused" then means what a snapshot will need it to mean, and
+  that meaning does not change later. Frames that arrive wait in the tap,
+  and the tap drops what does not fit, as a busy card would.
+- **b.** `pause` stops the vCPU only, as planned, and the plan records
+  that devices go on. Smaller now. The meaning of `pause` changes when
+  snapshots are designed.
 - **other:**
 
 **Decision:**
