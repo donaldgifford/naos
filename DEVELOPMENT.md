@@ -361,9 +361,16 @@ run. `--mac 02:00:00:12:34:56` sets another.
 
 `just net-down` removes the tap. `just net-nat`, run after `net-up`, lets the
 guest reach the rest of the network through the host: it turns on IPv4
-forwarding and adds an `nftables` masquerade rule, which `net-down` removes. It
-leaves forwarding on. **`net-nat` has not been tested**; read
-`scripts/naos-net.sh` before you rely on it.
+forwarding and adds an `nftables` masquerade rule. It needs the `nft` command.
+
+Forwarding is a setting of the whole host. While it is on, the host passes
+packets on between all its interfaces, not only for the guest, and a firewall
+that does not filter forwarded traffic will not stop that. `net-down` removes
+the rule, and turns forwarding off again if `net-nat` was what turned it on.
+
+`net-nat` has been tested in a network namespace, where a guest reached an
+address beyond the host with the rule and not without it. It has not been run
+against a real host's firewall, which may drop forwarded packets by itself.
 
 To put the guest on your LAN instead, with an address from your own DHCP server,
 a bridge does it. naos does not set one up. In outline: make a bridge, add your
