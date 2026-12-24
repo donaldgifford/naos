@@ -3,7 +3,8 @@
 //! The protocol is one JSON object per line in each direction. A client
 //! sends `{"request": "pause"}` and gets back `{"ok": null}`,
 //! `{"ok": {...}}` for a request that has something to say, or
-//! `{"error": "..."}`.
+//! `{"error": "..."}`. One request carries more than its name: `create`
+//! has the VM's definition, as `{"request": "create", "config": {...}}`.
 //!
 //! Nothing in this file does any I/O or touches a VM. [`Lines`] cuts a
 //! stream of bytes into lines, and [`State::after`] says what a request
@@ -14,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use crate::config::VmConfig;
 
 /// The longest line a client may send. A request is a few dozen bytes; a
-/// VM's definition, which later requests will carry, is a few hundred.
+/// VM's definition, which `create` carries, is a few hundred.
 pub const MAX_LINE: usize = 64 * 1024;
 
 /// What a client may ask for.
@@ -30,8 +31,30 @@ pub enum Request {
     /// End the VM, as pulling its plug would. This is not a request to
     /// the guest.
     Stop,
+    /// Give naos a VM's definition. It needs a definition file.
+    Create,
+    /// Start the VM that was created.
+    Start,
+    /// Stop the guest and start it again from its definition.
+    Reboot,
+    /// Forget a VM that is stopped, or was created and never started, so
+    /// that another can be created.
+    Delete,
     /// End the process, stopping the VM first.
     Shutdown,
+}
+
+/// What a VMM does with the VMs it is given. It belongs to the process and
+/// not to a definition: it is about whether a definition may be replaced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Rule {
+    /// One VM, and the process ends when it does.
+    OneShot,
+    /// The process outlives its VMs: a guest that resets is booted again,
+    /// one that halts leaves a stopped VM, and a VM can be deleted and
+    /// another created.
+    Reusable,
 }
 
 /// One line from a client.
@@ -40,6 +63,9 @@ pub enum Request {
 pub struct RequestLine {
     /// What is asked for.
     pub request: Request,
+    /// The VM's definition, with `create` and with nothing else.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config: Option<VmConfig>,
 }
 
 /// One line to a client.
@@ -49,61 +75,149 @@ pub enum Response {
     /// The request was done. `info` has something to say; the others do
     /// not.
     Ok(Option<Info>),
-    /// The request was refused or failed, and why. Nothing changed.
+    /// The request was refused or failed, and why. Nothing changed, with
+    /// one exception that says so: a `reboot` that stopped the VM and
+    /// could not boot it again.
     Error(String),
 }
 
+/// How the last thing asked of a VM went.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Status {
+    /// Nothing is wrong.
+    None,
+    /// It failed, and the VM is in the state that left it in: created,
+    /// say, for a VM that could not be started.
+    Error,
+}
+
 /// The answer to `info`.
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Info {
     /// What the VM is doing.
     pub state: State,
-    /// The VM's definition.
-    pub config: VmConfig,
+    /// Whether the last thing asked of the VM failed.
+    pub status: Status,
+    /// Why it failed, when it did.
+    pub error: Option<String>,
+    /// What this VMM does with the VMs it is given.
+    pub rule: Rule,
+    /// The VM's definition, if there is a VM.
+    pub config: Option<VmConfig>,
 }
 
 /// What a VM is doing.
+///
+/// The states whose names end in `-ing` are a request under way, and each
+/// leads to the state named after it. The control thread does one thing at
+/// a time, so only `info`, which the API thread answers, can see one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum State {
+    /// There is no VM, and there has not been one.
+    Empty,
+    /// A definition is being taken.
+    Creating,
+    /// There is a VM's definition, and it has not been started.
+    Created,
+    /// The VM is being built and its guest started.
+    Starting,
     /// The guest is running.
     Running,
     /// The guest is stopped where it was, and can go on.
     Paused,
-    /// The VM has ended.
+    /// The VM's threads are being stopped.
+    Stopping,
+    /// The VM has ended. Its definition is still there.
     Stopped,
+    /// The VM is being forgotten.
+    Deleting,
+    /// There is no VM: the last one was deleted.
+    Deleted,
 }
 
 impl State {
-    /// The state a VM in this state is in after `request`, or why the
-    /// request is refused. A refused request changes nothing.
-    pub fn after(self, request: Request) -> Result<Self, &'static str> {
+    /// The state a VM in this state is in after `request`, under `rule`,
+    /// or why the request is refused. A refused request changes nothing.
+    ///
+    /// For `shutdown`, and for `stop` under the one-shot rule, the process
+    /// ends, and the state returned is the one a running VM ends in.
+    ///
+    /// One thing is not decided here: whether a one-shot VMM has already
+    /// had its VM. That is a count and not a state, and the one function
+    /// that creates a VM checks it (`Control::create`).
+    pub fn after(self, request: Request, rule: Rule) -> Result<Self, &'static str> {
+        const NO_VM: &str = "there is no VM";
+        const NOT_STARTED: &str = "the VM has not been started";
+        const BUSY: &str = "the VM is changing state";
+        const STOPPED: &str = "the VM has stopped";
+        const ONE_SHOT: &str = "this is a one-shot VMM: start naos with --reusable for this";
+
         match (request, self) {
             (Request::Info, state) => Ok(state),
             (Request::Shutdown, _) | (Request::Stop, Self::Running | Self::Paused) => {
                 Ok(Self::Stopped)
             }
+            // Not met by a request that waits its turn: the control thread
+            // is in one of these only while it is doing something else.
+            (_, Self::Creating | Self::Starting | Self::Stopping | Self::Deleting) => Err(BUSY),
+
+            (Request::Reboot | Request::Delete, _) if rule == Rule::OneShot => Err(ONE_SHOT),
+
+            (Request::Create, Self::Empty | Self::Deleted) => Ok(Self::Created),
+            (Request::Create, Self::Stopped) => {
+                Err("there is a stopped VM: delete it before creating another")
+            }
+            (Request::Create, _) => Err("there is already a VM"),
+            (_, Self::Empty | Self::Deleted) => Err(NO_VM),
+
+            (Request::Start, Self::Created)
+            | (Request::Resume, Self::Paused)
+            | (Request::Reboot, Self::Running | Self::Paused) => Ok(Self::Running),
+            (Request::Start | Request::Reboot, Self::Stopped) => {
+                Err("the VM has stopped: delete it and create it again")
+            }
+            (Request::Start, Self::Running | Self::Paused) => Err("the VM is already running"),
 
             (Request::Pause, Self::Running) => Ok(Self::Paused),
             (Request::Pause, Self::Paused) => Err("the VM is already paused"),
-            (Request::Resume, Self::Paused) => Ok(Self::Running),
             (Request::Resume, Self::Running) => Err("the VM is not paused"),
 
-            (Request::Pause | Request::Resume | Request::Stop, Self::Stopped) => {
-                Err("the VM has stopped")
+            (Request::Delete, Self::Created | Self::Stopped) => Ok(Self::Deleted),
+            (Request::Delete, Self::Running | Self::Paused) => {
+                Err("stop the VM before deleting it")
             }
+
+            (Request::Pause | Request::Resume | Request::Stop | Request::Reboot, Self::Created) => {
+                Err(NOT_STARTED)
+            }
+            (Request::Pause | Request::Resume | Request::Stop, Self::Stopped) => Err(STOPPED),
         }
     }
 }
 
 /// Read one line as a request. The error is for the client.
-pub fn parse(line: &[u8]) -> Result<Request, String> {
+///
+/// A `create` comes back with a definition that has passed its own
+/// checks, and any other request with none.
+pub fn parse(line: &[u8]) -> Result<RequestLine, String> {
     // Through a map first: read straight into the struct, a JSON array of
     // the fields' values would be taken for one too.
-    serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(line)
+    let line = serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(line)
         .and_then(|object| serde_json::from_value::<RequestLine>(object.into()))
-        .map(|line| line.request)
-        .map_err(|error| format!("not a request: {error}"))
+        .map_err(|error| format!("not a request: {error}"))?;
+    match (&line.config, line.request) {
+        (Some(config), Request::Create) => config
+            .validate()
+            .map_err(|error| format!("not a definition: {error:#}"))?,
+        (None, Request::Create) => {
+            return Err("create needs the VM's definition, as `config`".to_owned());
+        }
+        (Some(_), _) => return Err("only create takes a definition".to_owned()),
+        (None, _) => {}
+    }
+    Ok(line)
 }
 
 /// A response as the line to send, with its newline.
@@ -115,8 +229,8 @@ pub fn line(response: &Response) -> Vec<u8> {
 }
 
 /// A request as the line to send, with its newline.
-pub fn request_line(request: Request) -> Vec<u8> {
-    let mut line = serde_json::to_vec(&RequestLine { request }).unwrap_or_default();
+pub fn request_line(request: &RequestLine) -> Vec<u8> {
+    let mut line = serde_json::to_vec(request).unwrap_or_default();
     line.push(b'\n');
     line
 }
@@ -169,70 +283,215 @@ mod tests {
     use clap::ValueEnum;
 
     use super::{
-        Info, Lines, MAX_LINE, Request, RequestLine, Response, State, TooLong, line, parse,
-        request_line,
+        Info, Lines, MAX_LINE, Request, RequestLine, Response, Rule, State, Status, TooLong, line,
+        parse, request_line,
     };
     use crate::config::VmConfig;
 
-    // Every request in every state: allowed or refused, and the state
-    // afterwards.
-    #[test]
-    fn every_request_in_every_state() {
-        use Request::{Info, Pause, Resume, Shutdown, Stop};
-        use State::{Paused, Running, Stopped};
+    const NO_VM: Result<State, &str> = Err("there is no VM");
+    const NOT_STARTED: Result<State, &str> = Err("the VM has not been started");
+    const BUSY: Result<State, &str> = Err("the VM is changing state");
+    const HAS_STOPPED: Result<State, &str> = Err("the VM has stopped");
+    const AGAIN: Result<State, &str> = Err("the VM has stopped: delete it and create it again");
+    const ALREADY: Result<State, &str> = Err("there is already a VM");
+    const ONE_SHOT: Result<State, &str> =
+        Err("this is a one-shot VMM: start naos with --reusable for this");
 
-        let table = [
+    // Every request in every state under each rule: allowed or refused,
+    // and the state afterwards.
+    #[test]
+    fn every_request_in_every_state_under_each_rule() {
+        use Request::{Create, Delete, Info, Pause, Reboot, Resume, Shutdown, Start, Stop};
+        use State::{Created, Deleted, Empty, Paused, Running, Stopped};
+
+        // What both rules agree on.
+        let both = [
+            (Empty, Info, Ok(Empty)),
+            (Empty, Create, Ok(Created)),
+            (Empty, Start, NO_VM),
+            (Empty, Pause, NO_VM),
+            (Empty, Resume, NO_VM),
+            (Empty, Stop, NO_VM),
+            (Empty, Shutdown, Ok(Stopped)),
+            (Created, Info, Ok(Created)),
+            (Created, Create, ALREADY),
+            (Created, Start, Ok(Running)),
+            (Created, Pause, NOT_STARTED),
+            (Created, Resume, NOT_STARTED),
+            (Created, Stop, NOT_STARTED),
+            (Created, Shutdown, Ok(Stopped)),
             (Running, Info, Ok(Running)),
+            (Running, Create, ALREADY),
+            (Running, Start, Err("the VM is already running")),
             (Running, Pause, Ok(Paused)),
             (Running, Resume, Err("the VM is not paused")),
             (Running, Stop, Ok(Stopped)),
             (Running, Shutdown, Ok(Stopped)),
             (Paused, Info, Ok(Paused)),
+            (Paused, Create, ALREADY),
+            (Paused, Start, Err("the VM is already running")),
             (Paused, Pause, Err("the VM is already paused")),
             (Paused, Resume, Ok(Running)),
             (Paused, Stop, Ok(Stopped)),
             (Paused, Shutdown, Ok(Stopped)),
             (Stopped, Info, Ok(Stopped)),
-            (Stopped, Pause, Err("the VM has stopped")),
-            (Stopped, Resume, Err("the VM has stopped")),
-            (Stopped, Stop, Err("the VM has stopped")),
+            (
+                Stopped,
+                Create,
+                Err("there is a stopped VM: delete it before creating another"),
+            ),
+            (Stopped, Start, AGAIN),
+            (Stopped, Pause, HAS_STOPPED),
+            (Stopped, Resume, HAS_STOPPED),
+            (Stopped, Stop, HAS_STOPPED),
             (Stopped, Shutdown, Ok(Stopped)),
         ];
-        for (state, request, after) in table {
-            assert_eq!(state.after(request), after, "{request:?} when {state:?}");
+        // The two requests that only a reusable VMM takes.
+        let reusable = [
+            (Empty, Reboot, NO_VM),
+            (Empty, Delete, NO_VM),
+            (Created, Reboot, NOT_STARTED),
+            (Created, Delete, Ok(Deleted)),
+            (Running, Reboot, Ok(Running)),
+            (Running, Delete, Err("stop the VM before deleting it")),
+            (Paused, Reboot, Ok(Running)),
+            (Paused, Delete, Err("stop the VM before deleting it")),
+            (Stopped, Reboot, AGAIN),
+            (Stopped, Delete, Ok(Deleted)),
+        ];
+
+        for (state, request, after) in both {
+            for rule in [Rule::OneShot, Rule::Reusable] {
+                let got = state.after(request, rule);
+                assert_eq!(got, after, "{request:?} when {state:?}, {rule:?}");
+            }
         }
-        // Nothing was left out of the table.
-        let states = [Running, Paused, Stopped];
-        assert_eq!(table.len(), states.len() * Request::value_variants().len());
+        for (state, request, after) in reusable {
+            let got = state.after(request, Rule::Reusable);
+            assert_eq!(got, after, "{request:?} when {state:?}, reusable");
+            // One-shot refuses both in every state, and for that reason.
+            let got = state.after(request, Rule::OneShot);
+            assert_eq!(got, ONE_SHOT, "{request:?} when {state:?}, one-shot");
+        }
+
+        // Nothing was left out of the tables.
+        let states = [Empty, Created, Running, Paused, Stopped];
+        let listed: Vec<(State, Request)> = both
+            .iter()
+            .chain(&reusable)
+            .map(|row| (row.0, row.1))
+            .collect();
+        assert_eq!(listed.len(), states.len() * Request::value_variants().len());
         for state in states {
             for request in Request::value_variants() {
-                let listed = table
+                let times = listed
                     .iter()
-                    .filter(|row| (row.0, row.1) == (state, *request));
-                assert_eq!(listed.count(), 1, "{request:?} when {state:?}");
+                    .filter(|row| **row == (state, *request))
+                    .count();
+                assert_eq!(times, 1, "{request:?} when {state:?}");
             }
         }
     }
 
+    // What the tables leave out: with no VM it makes no difference whether
+    // there ever was one, and a VM that is changing state takes nothing but
+    // `info` and `shutdown`.
     #[test]
-    fn a_request_is_one_json_object_with_one_field() {
+    fn deleted_is_empty_and_a_vm_changing_state_is_busy() {
+        use Request::{Create, Delete, Info, Pause, Reboot, Resume, Shutdown, Start, Stop};
+        use State::{Creating, Deleted, Deleting, Empty, Starting, Stopped, Stopping};
+
+        for rule in [Rule::OneShot, Rule::Reusable] {
+            for request in [Info, Create, Start, Pause, Resume, Stop, Shutdown] {
+                let got = Deleted.after(request, rule);
+                let same = Empty.after(request, rule);
+                let expected = if request == Info { Ok(Deleted) } else { same };
+                assert_eq!(got, expected, "{request:?} when deleted, {rule:?}");
+            }
+            for state in [Creating, Starting, Stopping, Deleting] {
+                for request in Request::value_variants() {
+                    let expected = match request {
+                        Info => Ok(state),
+                        Shutdown => Ok(Stopped),
+                        _ => BUSY,
+                    };
+                    let got = state.after(*request, rule);
+                    assert_eq!(got, expected, "{request:?} when {state:?}, {rule:?}");
+                }
+            }
+        }
+        assert_eq!(Deleted.after(Reboot, Rule::Reusable), NO_VM);
+        assert_eq!(Deleted.after(Delete, Rule::Reusable), NO_VM);
+        assert_eq!(Deleted.after(Delete, Rule::OneShot), ONE_SHOT);
+    }
+
+    /// A line with only a request in it.
+    fn only(request: Request) -> RequestLine {
+        RequestLine {
+            request,
+            config: None,
+        }
+    }
+
+    #[test]
+    fn a_request_is_one_json_object() {
         for (text, request) in [
             ("info", Request::Info),
             ("pause", Request::Pause),
             ("resume", Request::Resume),
             ("stop", Request::Stop),
+            ("start", Request::Start),
+            ("reboot", Request::Reboot),
+            ("delete", Request::Delete),
             ("shutdown", Request::Shutdown),
         ] {
             let json = format!(r#"{{"request": "{text}"}}"#);
-            assert_eq!(parse(json.as_bytes()), Ok(request));
+            assert_eq!(parse(json.as_bytes()), Ok(only(request)));
             // What the client sends is what the server reads, and the
             // name on the command line is the name on the wire.
-            let sent = request_line(request);
+            let sent = request_line(&only(request));
             assert_eq!(sent.last(), Some(&b'\n'));
-            assert_eq!(parse(&sent[..sent.len() - 1]), Ok(request));
+            assert_eq!(parse(&sent[..sent.len() - 1]), Ok(only(request)));
             assert_eq!(request.to_possible_value().unwrap().get_name(), text);
+            // None of them takes a definition.
+            let json = format!(r#"{{"request": "{text}", "config": {{"kernel": "/k"}}}}"#);
+            assert_eq!(
+                parse(json.as_bytes()),
+                Err("only create takes a definition".to_owned())
+            );
         }
-        assert_eq!(Request::value_variants().len(), 5);
+        assert_eq!(
+            Request::Create.to_possible_value().unwrap().get_name(),
+            "create"
+        );
+        assert_eq!(Request::value_variants().len(), 9);
+    }
+
+    #[test]
+    fn create_carries_a_definition_that_is_checked() {
+        let json = br#"{"request": "create", "config": {"kernel": "/k", "memory_mib": 64}}"#;
+        let line = parse(json).unwrap();
+        assert_eq!(line.request, Request::Create);
+        let config = line.config.as_ref().unwrap();
+        assert_eq!(config.memory_mib, 64);
+        // It reads back as it was sent.
+        let sent = request_line(&line);
+        assert_eq!(parse(&sent[..sent.len() - 1]), Ok(line));
+
+        assert_eq!(
+            parse(br#"{"request": "create"}"#),
+            Err("create needs the VM's definition, as `config`".to_owned())
+        );
+        // A definition's own rules hold here as they do in a file.
+        let unknown = parse(br#"{"request": "create", "config": {"kernel": "/k", "cpus": 2}}"#);
+        assert!(unknown.unwrap_err().starts_with("not a request: "));
+        let bad = br#"{"request": "create", "config": {"kernel": "/k",
+            "net": {"tap": "t", "address": "10.0.0.2/24", "gateway": "10.9.9.9"}}}"#;
+        let error = parse(bad).unwrap_err();
+        assert!(
+            error.starts_with("not a definition: net.gateway:"),
+            "{error}"
+        );
     }
 
     #[test]
@@ -241,7 +500,7 @@ mod tests {
             "",
             "info",
             "{}",
-            r#"{"request": "reboot"}"#,
+            r#"{"request": "restart"}"#,
             r#"{"request": "info", "now": true}"#,
             r#"{"request": 7}"#,
             r#"{"request": "info"} {"request": "info"}"#,
@@ -270,18 +529,70 @@ mod tests {
 
         let info = Response::Ok(Some(Info {
             state: State::Paused,
-            config: VmConfig::new(PathBuf::from("/k")),
+            status: Status::None,
+            error: None,
+            rule: Rule::OneShot,
+            config: Some(VmConfig::new(PathBuf::from("/k"))),
         }));
         let sent = line(&info);
         let text = std::str::from_utf8(&sent).unwrap();
         assert!(
-            text.starts_with(r#"{"ok":{"state":"paused","config":{"kernel":"/k","#),
+            text.starts_with(
+                r#"{"ok":{"state":"paused","status":"none","error":null,"rule":"one-shot","config":{"kernel":"/k","#
+            ),
             "{text}"
         );
         assert_eq!(serde_json::from_slice::<Response>(&sent).unwrap(), info);
-        // The request line reads back too.
-        let request: RequestLine = serde_json::from_slice(&request_line(Request::Stop)).unwrap();
-        assert_eq!(request.request, Request::Stop);
+
+        // With no VM there is no definition to give.
+        let empty = Response::Ok(Some(Info {
+            state: State::Empty,
+            status: Status::None,
+            error: None,
+            rule: Rule::Reusable,
+            config: None,
+        }));
+        let text = String::from_utf8(line(&empty)).unwrap();
+        assert_eq!(
+            text,
+            r#"{"ok":{"state":"empty","status":"none","error":null,"rule":"reusable","config":null}}"#
+                .to_owned()
+                + "\n"
+        );
+
+        // A VM that could not be started is a created one, and says why.
+        let failed = Info {
+            state: State::Created,
+            status: Status::Error,
+            error: Some("no kernel".to_owned()),
+            rule: Rule::Reusable,
+            config: None,
+        };
+        let text = serde_json::to_string(&failed).unwrap();
+        assert!(
+            text.starts_with(r#"{"state":"created","status":"error","error":"no kernel","#),
+            "{text}"
+        );
+        // Every state's name on the wire.
+        let names: Vec<String> = [
+            State::Empty,
+            State::Creating,
+            State::Created,
+            State::Starting,
+            State::Running,
+            State::Paused,
+            State::Stopping,
+            State::Stopped,
+            State::Deleting,
+            State::Deleted,
+        ]
+        .iter()
+        .map(|state| serde_json::to_string(state).unwrap())
+        .collect();
+        assert_eq!(
+            names.join(" "),
+            r#""empty" "creating" "created" "starting" "running" "paused" "stopping" "stopped" "deleting" "deleted""#
+        );
     }
 
     #[test]
@@ -319,7 +630,7 @@ mod tests {
         lines.push(b"\n");
         assert_eq!(
             parse(&lines.next_line().unwrap().unwrap()),
-            Ok(Request::Pause)
+            Ok(only(Request::Pause))
         );
     }
 

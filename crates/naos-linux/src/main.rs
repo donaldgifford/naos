@@ -31,7 +31,7 @@ mod virtio;
 mod vm;
 
 use config::{Cidr, ConsoleConfig, DriveConfig, NetConfig, VmConfig};
-use protocol::Request;
+use protocol::{Request, Rule};
 use virtio::block::{CacheMode, EngineKind};
 use virtio::net::Mac;
 
@@ -65,14 +65,21 @@ struct Args {
     #[arg(long, value_name = "PATH")]
     api_socket: Option<PathBuf>,
 
+    /// Keep running when the guest stops. A guest that resets is booted
+    /// again, one that halts leaves a stopped VM, and a VM can be deleted
+    /// and another created: see the ctl subcommand. Without this naos runs
+    /// one VM and ends when it does.
+    #[arg(long, requires = "api_socket")]
+    reusable: bool,
+
     /// Read the VM's definition from a JSON file. Its fields are named in
     /// DEVELOPMENT.md. A field it leaves out takes the default of its flag.
     #[arg(long, value_name = "FILE")]
     config: Option<PathBuf>,
 
-    /// Path to a vmlinux ELF file. Needed unless --config is given: a
-    /// definition file always names its kernel.
-    #[arg(long, required_unless_present = "config")]
+    /// Path to a vmlinux ELF file. With neither this nor --config naos
+    /// starts with no VM, and waits to be given one on --api-socket.
+    #[arg(long)]
     kernel: Option<PathBuf>,
 
     /// Guest RAM in MiB [default: 256].
@@ -142,12 +149,6 @@ struct Args {
     /// Hidden from --help: no guest has a driver for it.
     #[arg(long, hide = true)]
     virtio_test_device: bool,
-
-    /// When the guest resets, build the VM again from the same definition,
-    /// up to N times. Hidden from --help: it is there for the test that a
-    /// VM gives back everything it took.
-    #[arg(long, hide = true, value_name = "N", default_value_t = 0)]
-    test_rebuilds: u32,
 }
 
 /// What naos does other than run a VM.
@@ -159,6 +160,12 @@ enum Command {
     /// where it is and "resume" lets it go on. "stop" ends the VM, as
     /// pulling its plug would: it is not a request to the guest. "shutdown"
     /// ends naos.
+    ///
+    /// "create FILE" gives a naos that has no VM the definition in FILE,
+    /// and "start" starts it. A naos started with --reusable also takes
+    /// "reboot", which stops the guest and starts it again, and "delete",
+    /// which forgets a VM that is stopped, or was never started, so that
+    /// another can be created.
     Ctl {
         /// The socket that naos was started with.
         #[arg(long, value_name = "PATH")]
@@ -167,13 +174,18 @@ enum Command {
         /// What to ask for.
         #[arg(value_enum)]
         request: Request,
+
+        /// With create: the JSON file that holds the VM's definition. Its
+        /// paths are read by naos, from the directory naos was started in.
+        #[arg(value_name = "FILE")]
+        definition: Option<PathBuf>,
     },
 }
 
 impl Args {
     /// The VM's definition: the file's if there is one, with each flag that
-    /// was given laid over it.
-    fn config(&self) -> Result<VmConfig> {
+    /// was given laid over it. `None` if no VM was given at all.
+    fn config(&self) -> Result<Option<VmConfig>> {
         let file = self
             .config
             .as_deref()
@@ -184,12 +196,20 @@ impl Args {
 
     /// Lay the flags that were given over `file`, the definition read from
     /// `--config`, and check the result.
-    fn over(&self, file: Option<VmConfig>) -> Result<VmConfig> {
+    fn over(&self, file: Option<VmConfig>) -> Result<Option<VmConfig>> {
         let mut config = match (file, &self.kernel) {
             (Some(file), _) => file,
             (None, Some(kernel)) => VmConfig::new(kernel.clone()),
-            // clap asks for one or the other before this runs.
-            (None, None) => anyhow::bail!("give --kernel, or a definition with --config"),
+            // No VM. A flag that describes one is then a mistake, and not
+            // something to drop without a word.
+            (None, None) => {
+                return match self.vm_flag() {
+                    Some(flag) => {
+                        anyhow::bail!("{flag} describes a VM: give --kernel or --config with it")
+                    }
+                    None => Ok(None),
+                };
+            }
         };
 
         if let Some(kernel) = &self.kernel {
@@ -248,7 +268,27 @@ impl Args {
         }
 
         config.validate()?;
-        Ok(config)
+        Ok(Some(config))
+    }
+
+    /// The first flag given that describes a VM, other than the two that
+    /// can start a definition.
+    fn vm_flag(&self) -> Option<&'static str> {
+        [
+            ("--mem", self.mem.is_some()),
+            ("--initramfs", self.initramfs.is_some()),
+            ("--cmdline", self.cmdline.is_some()),
+            ("--drive", self.drive.is_some()),
+            ("--drive-engine", self.drive_engine.is_some()),
+            ("--drive-cache", self.drive_cache.is_some()),
+            ("--tap", self.tap.is_some()),
+            ("--mac", self.mac.is_some()),
+            ("--ip", self.ip.is_some()),
+            ("--gateway", self.gateway.is_some()),
+            ("--console", self.console.is_some()),
+        ]
+        .into_iter()
+        .find_map(|(flag, given)| given.then_some(flag))
     }
 }
 
@@ -257,17 +297,28 @@ fn main() -> Result<()> {
     if let Some(Command::Ctl {
         api_socket,
         request,
+        definition,
     }) = &args.command
     {
-        return control::ctl(api_socket, *request);
+        return control::ctl(api_socket, *request, definition.as_deref());
     }
     let config = args.config()?;
+    if config.is_none() && args.api_socket.is_none() {
+        anyhow::bail!(
+            "Nothing to do: give a VM to run (--kernel or --config), or --api-socket to be \
+             given one"
+        );
+    }
     let options = control::Options {
         api_socket: args.api_socket.as_deref(),
+        rule: if args.reusable {
+            Rule::Reusable
+        } else {
+            Rule::OneShot
+        },
         test_device: args.virtio_test_device,
-        test_rebuilds: args.test_rebuilds,
     };
-    control::run(&config, &options)
+    control::run(config, &options)
 }
 
 #[cfg(test)]
@@ -285,7 +336,7 @@ mod tests {
 
     /// The definition that `flags` after `--kernel /k` give.
     fn config(flags: &[&str]) -> anyhow::Result<VmConfig> {
-        parse(flags)?.over(None)
+        Ok(parse(flags)?.over(None)?.expect("a kernel was given"))
     }
 
     /// The definition that `flags`, with no kernel among them unless they
@@ -293,7 +344,9 @@ mod tests {
     fn over(json: &str, flags: &[&str]) -> anyhow::Result<VmConfig> {
         let start = ["naos-linux", "--config", "unused"];
         let args = Args::try_parse_from(start.into_iter().chain(flags.iter().copied()))?;
-        args.over(Some(VmConfig::from_json(json)?))
+        Ok(args
+            .over(Some(VmConfig::from_json(json)?))?
+            .expect("a file was given"))
     }
 
     #[test]
@@ -516,10 +569,80 @@ mod tests {
     }
 
     #[test]
-    fn a_kernel_or_a_definition_file_is_required() {
-        assert!(Args::try_parse_from(["naos-linux"]).is_err());
-        assert!(Args::try_parse_from(["naos-linux", "--mem", "64"]).is_err());
+    fn with_neither_a_kernel_nor_a_file_there_is_no_vm() {
+        let none = |flags: &[&str]| {
+            let args =
+                Args::try_parse_from(["naos-linux"].into_iter().chain(flags.iter().copied()));
+            args.unwrap().over(None)
+        };
+        assert_eq!(none(&[]).unwrap(), None);
+        assert_eq!(none(&["--api-socket", "/s"]).unwrap(), None);
+        assert_eq!(none(&["--api-socket", "/s", "--reusable"]).unwrap(), None);
+        assert_eq!(none(&["--virtio-test-device"]).unwrap(), None);
+
+        // A flag that describes a VM is then a mistake, and is named.
+        for flags in [
+            &["--mem", "64"][..],
+            &["--initramfs", "/i"],
+            &["--cmdline", "quiet"],
+            &["--drive", "/d"],
+            &["--drive-engine", "sync"],
+            &["--drive-cache", "direct"],
+            &["--tap", "t"],
+            &["--mac", "02:00:00:00:00:01"],
+            &["--ip", "10.0.0.2/24"],
+            &["--gateway", "10.0.0.1"],
+            &["--console", "file:/c"],
+        ] {
+            let error = none(flags).unwrap_err().to_string();
+            let expected = format!(
+                "{} describes a VM: give --kernel or --config with it",
+                flags[0]
+            );
+            assert_eq!(error, expected);
+        }
         assert!(Args::try_parse_from(["naos-linux", "--config", "/c"]).is_ok());
+    }
+
+    #[test]
+    fn reusable_needs_a_socket() {
+        assert!(!parse(&[]).unwrap().reusable);
+        assert!(parse(&["--reusable"]).is_err());
+        let args = parse(&["--reusable", "--api-socket", "/s"]).unwrap();
+        assert!(args.reusable);
+        // With no VM too.
+        assert!(Args::try_parse_from(["naos-linux", "--reusable"]).is_err());
+    }
+
+    #[test]
+    fn ctl_takes_a_request_and_for_create_a_file() {
+        use super::{Command, Request};
+
+        let ctl = |words: &[&str]| {
+            let start = ["naos-linux", "ctl", "--api-socket", "/s"];
+            Args::try_parse_from(start.into_iter().chain(words.iter().copied()))
+                .map(|args| args.command)
+        };
+        let Some(Command::Ctl {
+            request,
+            definition,
+            ..
+        }) = ctl(&["create", "/vm.json"]).unwrap()
+        else {
+            panic!("not ctl");
+        };
+        assert_eq!(request, Request::Create);
+        assert_eq!(definition, Some(PathBuf::from("/vm.json")));
+        for word in [
+            "info", "pause", "resume", "stop", "start", "reboot", "delete", "shutdown",
+        ] {
+            assert!(ctl(&[word]).is_ok(), "{word}");
+        }
+        assert!(ctl(&["restart"]).is_err());
+        assert!(ctl(&[]).is_err());
+        // The socket is not optional, and no VM flag goes with it.
+        assert!(Args::try_parse_from(["naos-linux", "ctl", "info"]).is_err());
+        assert!(ctl(&["info", "--mem", "64"]).is_err());
     }
 
     #[test]

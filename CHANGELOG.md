@@ -35,6 +35,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Give naos-net.sh a tap name and a host address
 - A control socket, and a VM that pauses, resumes and stops on request
 - Build the VM again in the same process, behind a hidden test flag
+- A reusable VMM, and create, start, reboot and delete on the socket
 
 ### Bug Fixes
 

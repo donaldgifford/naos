@@ -44,7 +44,8 @@ pub struct Initramfs {
 /// address. A typical tinyconfig vmlinux loads at 0x1000000 (16 MiB),
 /// but this is determined by the kernel's linker script, not by us.
 pub fn load(guest_mem: &GuestMemoryMmap, kernel_path: &Path) -> Result<LoadedKernel> {
-    let mut kernel_file = File::open(kernel_path).context("Failed to open kernel file")?;
+    let mut kernel_file = File::open(kernel_path)
+        .with_context(|| format!("Failed to open kernel file {}", kernel_path.display()))?;
 
     // ElfLoader::load arguments:
     //   guest_mem     — where to copy segments into
@@ -172,7 +173,10 @@ mod tests {
     #[test]
     fn load_fails_on_missing_file() {
         let err = load(&guest_mem(), &PathBuf::from("/nonexistent/naos/vmlinux")).unwrap_err();
-        assert!(err.to_string().contains("Failed to open kernel file"));
+        assert_eq!(
+            err.to_string(),
+            "Failed to open kernel file /nonexistent/naos/vmlinux"
+        );
     }
 
     #[test]
