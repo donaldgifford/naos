@@ -41,6 +41,11 @@ virtio-bindings = "0.2.7"
 virtio-queue = "0.17.0"
 vm-superio = "0.8.1"
 vmm-sys-util = "0.15.0"
+# serde and serde_json: a VM's definition is read from a JSON file
+# (`config.rs`), and the control socket speaks JSON. They are the only
+# dependencies that are not about virtualization or the command line.
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 # Planned MVP dependencies (see DESIGN-naos-linux "Crate dependencies"):
 #   kvm-ioctls, kvm-bindings  — KVM API wrappers
 #   vm-memory                 — guest memory abstraction

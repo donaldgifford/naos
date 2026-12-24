@@ -189,33 +189,33 @@ destination. No socket yet. One pull request.
 <!--docz:tasks:start-->
 #### Tasks
 
-- [ ] Add `serde` (with `derive`) and `serde_json` to `naos-linux`, with a
+- [x] Add `serde` (with `derive`) and `serde_json` to `naos-linux`, with a
   comment saying what needs them. Check that both build with the minimum
   Rust version in the root `Cargo.toml` (1.92).
-- [ ] Add `config.rs` with `VmConfig`, `DriveConfig`, `NetConfig` and
+- [x] Add `config.rs` with `VmConfig`, `DriveConfig`, `NetConfig` and
   `ConsoleConfig`. Every struct refuses unknown fields, and a field the
   file leaves out takes the default its flag has now.
-- [ ] Read and write `Mac`, `EngineKind` and `CacheMode` as the same text
+- [x] Read and write `Mac`, `EngineKind` and `CacheMode` as the same text
   the flags take.
-- [ ] Move the rules from `Args` to `VmConfig::validate`: a MAC, an address
+- [x] Move the rules from `Args` to `VmConfig::validate`: a MAC, an address
   or a gateway needs a tap; the address must be inside its own network and
   not be the gateway. Errors name the field.
-- [ ] Move `cmdline()` to `VmConfig`, and build the `ip=` parameter from
+- [x] Move `cmdline()` to `VmConfig`, and build the `ip=` parameter from
   the address, prefix length and gateway (the prefix becomes a dotted
   netmask). Defaults give exactly today's string.
-- [ ] Move device construction from `main.rs` to a function of
+- [x] Move device construction from `main.rs` to a function of
   `VmConfig`, disk first as now. The hidden `--virtio-test-device` stays a
   flag (open question 9).
-- [ ] `Vmm::new` takes `&VmConfig`.
-- [ ] Add `--config <FILE>`. Make every flag that defines a VM optional in
+- [x] `Vmm::new` takes `&VmConfig`.
+- [x] Add `--config <FILE>`. Make every flag that defines a VM optional in
   `Args`, so that "not given" can be told from "given the default", and
   lay the given flags over the file's values.
-- [ ] Add `--ip <ADDRESS/PREFIX>` and `--gateway <ADDRESS>`, both requiring
+- [x] Add `--ip <ADDRESS/PREFIX>` and `--gateway <ADDRESS>`, both requiring
   `--tap`.
-- [ ] Make the serial port's output a parameter: `Serial<_, _, Box<dyn
+- [x] Make the serial port's output a parameter: `Serial<_, _, Box<dyn
   Write + Send>>`, flushed through the device and not through
   `io::stdout()` (open question 4).
-- [ ] Add `--console <stdio|file:PATH>`. With a file: output is appended,
+- [x] Add `--console <stdio|file:PATH>`. With a file: output is appended,
   the file is made with mode `0600` if it is new, no stdin subscriber is
   added, and `RawTermGuard` is not made.
 - [ ] Give `scripts/naos-net.sh` a tap name and a host address as optional
@@ -223,7 +223,7 @@ destination. No socket yet. One pull request.
   `down` take the name too. Update the `just` recipes.
 - [ ] CI: make a second tap, `naos-tap1` at `10.0.15.5/30`, beside the
   first, in the Test and Coverage jobs.
-- [ ] Unit tests: flags and a file that say the same thing give equal
+- [x] Unit tests: flags and a file that say the same thing give equal
   `VmConfig`s; a flag overrides the file; every rule holds for a file;
   unknown fields, a missing file, bad JSON and bad values are errors that
   name the field or the line; the `ip=` parameter for prefixes 8, 24, 30

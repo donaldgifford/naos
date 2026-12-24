@@ -1,9 +1,10 @@
 // serial.rs
 //
-// 16550 UART emulation, wired to stdout.
+// 16550 UART emulation.
 //
 // The kernel writes characters to I/O port 0x3F8 (COM1 base). We intercept
-// these writes via KVM vmexit and forward the bytes to the host's stdout.
+// these writes via KVM vmexit and forward the bytes to the console's output:
+// the host's stdout, or a file (see `ConsoleConfig`).
 // The kernel also reads status registers (especially LSR at offset 5) to
 // check if the transmit buffer is ready; vm-superio handles this state.
 //
@@ -21,7 +22,7 @@
 // the data register. Two threads use the device, so it sits behind a mutex:
 // see `lock`.
 
-use std::io::{self, Stdout, Write};
+use std::io::{self, Write};
 use std::ops::Deref;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -68,8 +69,12 @@ impl EventFdTrigger {
 pub const COM1_PORT_BASE: u16 = 0x3F8;
 
 /// The serial device: a 16550 that raises its interrupt through an eventfd,
-/// reports an empty receive FIFO through another, and prints to stdout.
-pub type SerialDevice = Serial<EventFdTrigger, RxEmpty, Stdout>;
+/// reports an empty receive FIFO through another, and writes what the guest
+/// prints to whatever it was made with.
+///
+/// The output is boxed and not a type parameter: which one it is comes from
+/// the VM's definition, at run time.
+pub type SerialDevice = Serial<EventFdTrigger, RxEmpty, Box<dyn Write + Send>>;
 
 /// Tells the host when the guest has read everything in the receive FIFO.
 ///
@@ -109,17 +114,17 @@ pub fn register_irq(vm: &VmFd, serial: &SerialDevice) -> Result<()> {
         .context("Failed to register the serial irqfd")
 }
 
-/// Create a new serial device with stdout as the output sink.
+/// Create a new serial device that writes the guest's output to `out`.
 ///
 /// The `EventFd` is the interrupt trigger: when the serial device wants to
 /// raise an interrupt (for example "transmitter empty"), it writes to this
 /// fd. [`register_irq`] turns that write into a guest interrupt.
-pub fn create() -> io::Result<SerialDevice> {
+pub fn create(out: Box<dyn Write + Send>) -> io::Result<SerialDevice> {
     // EFD_NONBLOCK: reads from the eventfd return immediately with EAGAIN
     // instead of blocking. KVM consumes it, not us, but nonblocking is safer.
     let interrupt_evt = EventFdTrigger::new(libc::EFD_NONBLOCK)?;
     let rx_empty = RxEmpty(EventFd::new(libc::EFD_NONBLOCK)?);
-    Ok(Serial::with_events(interrupt_evt, rx_empty, io::stdout()))
+    Ok(Serial::with_events(interrupt_evt, rx_empty, out))
 }
 
 /// Lock the serial device.
@@ -162,14 +167,14 @@ pub fn handle_write(serial: &mut SerialDevice, port: u16, data: &[u8]) {
     let offset = u8::try_from(port - COM1_PORT_BASE).expect("serial offset is within COM1 range");
     for &byte in data {
         // serial.write() handles the UART register logic: if offset is 0
-        // (THR), it writes the byte to our stdout sink. If offset is
+        // (THR), it writes the byte to the output. If offset is
         // something else (IER, FCR, LCR, MCR), it updates internal state.
         let _ = serial.write(offset, byte);
     }
-    // Flush stdout so characters appear immediately rather than being
+    // Flush the output so characters appear immediately rather than being
     // buffered. The kernel often writes one character at a time during
     // early boot, and buffering would make output appear in chunks.
-    let _ = io::stdout().flush();
+    let _ = serial.writer_mut().flush();
 }
 
 /// Handle an I/O in (read) from the guest from a serial port.
@@ -214,7 +219,7 @@ mod tests {
 
     #[test]
     fn enqueued_bytes_are_read_by_the_guest_in_order() {
-        let mut serial = create().unwrap();
+        let mut serial = create(Box::new(std::io::stdout())).unwrap();
         assert_eq!(enqueue(&mut serial, b"ls\n"), 3);
         assert_eq!(rx_capacity(&serial), FIFO_SIZE - 3);
         let read: Vec<u8> = (0..3).map(|_| guest_reads_a_byte(&mut serial)).collect();
@@ -224,7 +229,7 @@ mod tests {
 
     #[test]
     fn input_raises_the_interrupt_only_when_the_guest_enabled_it() {
-        let mut serial = create().unwrap();
+        let mut serial = create(Box::new(std::io::stdout())).unwrap();
         enqueue(&mut serial, b"a");
         // Nonblocking and never written: the read fails.
         assert!(serial.interrupt_evt().read().is_err());
@@ -236,7 +241,7 @@ mod tests {
 
     #[test]
     fn input_beyond_the_fifo_is_dropped() {
-        let mut serial = create().unwrap();
+        let mut serial = create(Box::new(std::io::stdout())).unwrap();
         assert_eq!(enqueue(&mut serial, &[b'x'; FIFO_SIZE + 5]), FIFO_SIZE);
         assert_eq!(rx_capacity(&serial), 0);
         assert_eq!(enqueue(&mut serial, b"y"), 0);
@@ -244,7 +249,7 @@ mod tests {
 
     #[test]
     fn reading_the_last_byte_signals_that_the_fifo_is_empty() {
-        let mut serial = create().unwrap();
+        let mut serial = create(Box::new(std::io::stdout())).unwrap();
         let rx_empty = rx_empty_event(&serial).unwrap();
         enqueue(&mut serial, b"ab");
         guest_reads_a_byte(&mut serial);
@@ -289,7 +294,7 @@ mod tests {
             return;
         };
         let vm = kvm.create_vm().unwrap();
-        let serial = create().unwrap();
+        let serial = create(Box::new(std::io::stdout())).unwrap();
 
         // An irqfd needs the in-kernel IRQ chip to deliver to.
         assert!(register_irq(&vm, &serial).is_err());
@@ -299,12 +304,12 @@ mod tests {
 
     #[test]
     fn create_builds_a_serial_device() {
-        create().unwrap();
+        create(Box::new(std::io::stdout())).unwrap();
     }
 
     #[test]
     fn lsr_reports_transmitter_ready() {
-        let mut serial = create().unwrap();
+        let mut serial = create(Box::new(std::io::stdout())).unwrap();
         let mut data = [0_u8; 1];
         handle_read(&mut serial, COM1_PORT_BASE + LSR_OFFSET, &mut data);
         // Without the THR-empty bit the kernel would spin waiting to transmit.
@@ -316,7 +321,7 @@ mod tests {
         // Offset 0 is the transmit holding register — the path the kernel uses
         // to print. The byte goes to the device's stdout sink; here we just
         // exercise the register/flush logic.
-        let mut serial = create().unwrap();
+        let mut serial = create(Box::new(std::io::stdout())).unwrap();
         handle_write(&mut serial, COM1_PORT_BASE, b"X");
     }
 }

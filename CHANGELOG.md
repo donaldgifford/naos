@@ -31,6 +31,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Add a direct cache mode for the virtio disk
 - Add a virtio network card
 - Connect the network card to a tap, and SSH into the guest
+- Define a VM in one place, from flags or a JSON file
 
 ### Bug Fixes
 
@@ -121,4 +122,5 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Boot a pinned test kernel on every pull request
 - Build the docs in the lint job
 - Add an ext4 disk image to boot from
+- Copy the guest test files into new worktrees
 
