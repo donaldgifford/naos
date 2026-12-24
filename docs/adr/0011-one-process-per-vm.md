@@ -1,13 +1,13 @@
 ---
 id: ADR-0011
-title: "One process per VM"
+title: "One VM per VMM process"
 status: Proposed
 author: Donald Gifford
 created: 2026-12-24
 ---
 <!-- markdownlint-disable-file MD025 MD041 -->
 
-# 0011. One process per VM
+# 0011. One VM per VMM process
 
 <!--toc:start-->
 - [Status](#status)
@@ -37,38 +37,63 @@ work, a way to define and control VMs
 waits for, and the jailer ([[0010-guest-isolation-jailer]]) and metrics
 ([[0008-observability-and-metrics-via-rondo]]) are shaped by it too.
 
-What naos is today: `naos-linux` is a program that takes one VM's settings
-as arguments, runs that VM in the foreground with the terminal as its
-console, and exits when the guest stops. It has one vCPU thread and one
-event-loop thread. Nothing in it is shared between VMs, because there is
-never more than one.
+What naos is today: `naos-linux` takes one VM's settings as arguments, runs
+that VM in the foreground with the terminal as its console, and exits when
+the guest stops. Nothing can be asked of it while it runs. Two guests with
+network cards cannot run at once, because the tap's name and the guest's
+address are fixed.
 
-What naos is for ([[0001-naos-is-one-platform-learning-and-homelab]]): one
-operator running their own workloads on a homelab, in code that stays
-readable.
+What naos is for ([[0001-naos-is-one-platform-learning-and-homelab]]):
+microVMs on a homelab, many of them, automatable and manageable, in code
+that stays readable.
+
+What the two VMMs naos learns most from do, read from their documentation
+on 2026-12-24:
+
+- **Firecracker.** "Each Firecracker process encapsulates one and only one
+  microVM", and "each microVM exposes a host-facing API via an in-process
+  HTTP server" on a Unix socket. A JSON file can stand in for the API. The
+  process ends with its microVM. A separate `jailer` program confines it.
+  Taps are made by the host, one per microVM. Running many is left to
+  other projects (Kata Containers, firecracker-containerd).
+- **Cloud Hypervisor.** Also one VM per process: its API (`vm.create`,
+  `vm.boot`, `vm.delete`) names no VM, because there is only one. The
+  difference is that the process and the VM have separate lives. The VMM
+  can start with no VM, be given one over its socket, delete it, and be
+  given another. Arguments can only launch; everything after that goes
+  through the socket.
+
+Neither holds several VMs in one process, and neither contains the program
+that manages a fleet.
 
 ## Decision
 
-**A naos process runs exactly one VM, for that VM's whole life.** When the
-guest stops, the process exits, and its exit status says how. This is what
-naos does now; the decision is to keep it and to build on it.
+1. **One VM per VMM process.** A naos VMM process holds at most one VM at a
+   time. Many VMs are many processes, and nothing in naos limits how many
+   run at once.
 
-What follows from it:
+2. **The VMM may outlive its VM.** The VM is a thing inside the process
+   with a life of its own, as in Cloud Hypervisor: the process can exist
+   with no VM yet, and can be given another when one has stopped. Started
+   from arguments alone, as now, naos still exits when the guest stops;
+   that is the case with nobody to give it another.
 
-- **Many VMs are many processes.** Starting, stopping, restarting and
-  listing them is the job of something outside the VMM. On a homelab host
-  that something already exists: the service manager (systemd). naos does
-  not grow a supervisor of its own until a need appears that a service
-  manager cannot meet.
-- **Control is per VM.** Whatever control surface
-  [[0007-management-and-control-api]] settles on (a definition file, a
-  socket) belongs to one process and speaks about one VM.
-- **Host setup stays outside.** Anything that needs privilege or is shared
-  between VMs, such as making a tap, is done before naos starts, as
-  `scripts/naos-net.sh` does now. naos attaches to what it is given.
-- **A daemon is not ruled out, only kept out of the VMM.** If one is ever
-  wanted, it is a separate program that starts naos processes. It would not
-  move VMs into its own address space.
+3. **Each VMM has a control surface for its one VM**: a definition file to
+   start from and a socket to be asked things on. This is the next
+   milestone, designed in [[0007-management-and-control-api]]. Point 2 has
+   no meaning until it exists.
+
+4. **The manager is a separate program, and comes later.** Knowing every
+   VM, giving each its tap, address and disk, and starting and stopping VMM
+   processes is the work of a naos crate above the VMM (`ARCHITECTURE.md`
+   foresees `naos-cli` and `naos-api`). It uses the control surface of
+   point 3, so it cannot come first. It is part of naos, not left to the
+   host's service manager.
+
+5. **Host setup stays outside the VMM.** What needs privilege or is shared
+   between VMs, such as making a tap, is done before the VMM starts: by
+   `scripts/naos-net.sh` now, by the manager later. The VMM attaches to
+   what it is given.
 
 ## Consequences
 
@@ -77,59 +102,69 @@ What follows from it:
 - **A fault is one VM's fault.** A bug or a panic in the VMM takes down one
   guest. In a shared process it would take down all of them.
 - **Confinement has an obvious unit.** A jailer
-  ([[0010-guest-isolation-jailer]]) confines a process. With one VM per
-  process, each guest gets its own sandbox, its own user and its own
-  resource limits, with the kernel's ordinary tools.
-- **The host's tools already work.** `ps`, `kill`, cgroups, the journal and
-  exit statuses each describe one VM, with nothing to build.
-- **No shared state in the VMM.** There is no table of VMs to lock, no
-  lifetime longer than a guest's, and no upgrade that must keep guests
-  alive. The code stays as small as it is.
-- **Upgrades are per VM.** A new naos binary is used by the next VM that
-  starts. Running guests are untouched.
+  ([[0010-guest-isolation-jailer]]) confines a process, so each guest gets
+  its own sandbox, user and resource limits.
+- **The host's tools already work.** `ps`, `kill`, cgroups and exit
+  statuses each describe one VM.
+- **A VM can be replaced without replacing its process.** A guest's reboot
+  can become a real reboot, where today naos exits. A VM can be stopped and
+  defined again over the same socket. A VMM can wait, empty, for a VM that
+  arrives later: restored from a snapshot, or one day moved from another
+  host, which needs a process already listening.
+- **No shared state between VMs** in the VMM: no table of VMs to lock.
 
 ### Negative
 
-- **No single place knows every VM.** "What is running?" is answered by the
-  service manager or by looking at processes, not by naos.
-- **Shared resources need an outside hand.** Address allocation, taps and
-  bridges for many guests, and disk images have to be arranged by scripts
-  or a later tool. Today the guest's address is fixed and one tap carries
-  one guest.
-- **Nothing outlives the process.** A VM that should come back after a host
-  reboot needs a unit file or similar, written by the operator.
-- **A control surface per VM** means one socket or file per guest to find
-  and name.
+- **More states to get right.** "A VMM with no VM" and "a VM that has
+  stopped, in a VMM that has not" do not exist today. Everything a VM owns
+  (memory, vCPU thread, devices, file descriptors, the terminal's mode)
+  must be given back when the VM goes, not when the process does. Today
+  the process exiting does that for free.
+- **Reuse weakens confinement.** A process that has run one guest and then
+  runs another carries whatever the first did to it. Firecracker ends the
+  process with the microVM for this reason. Where guests are not trusted,
+  the manager should start a new process for each.
+- **Until the manager exists, running many VMs is manual**: one tap, one
+  address and one command per guest, by hand.
+- **A control surface per VM** means one socket per guest to name and find.
 
 ### Neutral
 
-- Memory and start-up cost per process are small beside a guest's own
-  memory, and matter only at a scale naos does not aim for.
-- The terminal-as-console behaviour suits one foreground VM. Running
-  unattended under a service manager will need the console to go somewhere
-  else, which is work for [[0007-management-and-control-api]] and not
-  decided here.
+- Snapshot and restore do not depend on point 2. Firecracker restores a
+  snapshot into a new process. Point 2 makes restoring into a running VMM
+  possible; it is not what makes snapshots possible. naos has no snapshot
+  design yet.
+- Memory and start-up cost per process are small beside a guest's memory.
+- The terminal-as-console suits one foreground VM. An unattended VMM needs
+  the console to go elsewhere, which [[0007-management-and-control-api]]
+  must settle.
 
 ## Alternatives Considered
 
 - **One daemon holding many VMs in its own process.** One program to talk
   to, and one place that knows every VM. Rejected: a fault in any device
   model stops every guest, a jailer can no longer separate guests from each
-  other, and the VMM gains shared state, locking and a lifetime to manage.
-  None of the VMMs naos learns from (Firecracker, Cloud Hypervisor, crosvm,
-  QEMU) works this way.
-- **A daemon that supervises one naos process per VM, now.** This is how
-  libvirt runs QEMU, and it is compatible with this decision. Rejected for
-  now as premature: a service manager already supervises processes, and
-  there is not yet a need it fails to meet. Building the daemon first would
-  mean designing its API before knowing what one VM's control surface is.
-- **Leave it open.** Rejected: [[0007-management-and-control-api]] cannot
-  be designed without it, and every month of work on the present shape
-  makes the first option more expensive.
+  other, and the VMM gains shared state and locking. Neither Firecracker
+  nor Cloud Hypervisor works this way.
+- **The process ends with its VM, always (Firecracker's rule).** Simpler:
+  no empty VMM, and exit cleans everything up. Rejected as the rule, kept
+  as the behaviour when naos is started from arguments. Making the VM's
+  life separable later, after a control surface and a manager had been
+  built on the other assumption, would cost more than doing it now.
+- **Leave many VMs to the host's service manager.** An earlier draft of
+  this record said so. Rejected: running many VMs manageably is a goal of
+  naos, not something to hand to another tool.
+- **Build the manager first.** Rejected: it would have nothing to talk to.
+  The per-VM control surface is what a manager is made of.
 
 ## References
 
 - `ARCHITECTURE.md` — "Open architectural questions" (process model)
+- Firecracker: `docs/design.md`, `docs/getting-started.md`,
+  `docs/network-setup.md`, `FAQ.md` in `firecracker-microvm/firecracker`
+- Cloud Hypervisor: `docs/api.md` and
+  `vmm/src/api/openapi/cloud-hypervisor.yaml` in
+  `cloud-hypervisor/cloud-hypervisor`
 - [[0001-naos-is-one-platform-learning-and-homelab]]
 - [[0002-microvm-first-incremental-milestone-ladder]]
 - [[0007-management-and-control-api]]

@@ -256,7 +256,8 @@ will eventually force. They are listed here so they are not forgotten.
   a long-running daemon that manages multiple VMs (libvirt-style)? The MVP
   sidesteps this by running exactly one VM and exiting. Stage 3 or later will
   force the decision.
-  ADR-0011 proposes the answer: one process per VM.
+  ADR-0011 proposes the answer: one VM per VMM process, which may outlive its
+  VM, with a separate manager above.
 - **API surface.** Firecracker exposes an HTTP API over a Unix socket. Cloud
   Hypervisor has its own. naos has none yet. The right answer depends on how
   naos is used, which we do not know yet.
