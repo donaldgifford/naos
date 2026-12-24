@@ -9,5 +9,5 @@ slow-timeout = { period = "20s", terminate-after = 3 }
 tap = { max-threads = 1 }
 
 [[profile.default.overrides]]
-filter = 'binary(net_e2e) | test(/virtio::net::/)'
+filter = 'binary(net_e2e) | test(/virtio::net::/) | (binary(rebuild_e2e) & test(/network_card/))'
 test-group = 'tap'

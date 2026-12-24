@@ -123,6 +123,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Observe the disk's engine, its cache mode and the device order
 - Drive a guest through the control socket
 - The guest's clock on both clock sources, writes from four writers, and a paused console
+- Twenty VMs in one process leave it no bigger
 
 ### Miscellaneous Tasks
 
