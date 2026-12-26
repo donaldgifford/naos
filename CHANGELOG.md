@@ -112,6 +112,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - The two rules, the states, and what Phase 4 found
 - What a failed VM leads to under each rule
 - Design the naos manager
+- Both a socket and a port for the manager's API, and its style
 
 ### Testing
 

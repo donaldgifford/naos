@@ -531,7 +531,8 @@ message VmSpec {
 - A refused call is a Connect error with a code a client can test
   (`FAILED_PRECONDITION` for a wrong state, `NOT_FOUND`,
   `ALREADY_EXISTS`) and the reason as its message.
-- The API is served on the Unix socket only (open question 14). Because
+- The API is served on the Unix socket, and later on a TCP port too
+  (open question 14). Because
   the server also speaks plain HTTP/1.1 with JSON, it can be called by
   hand:
 
@@ -672,8 +673,9 @@ it does. The manager is added beside it.
    has shown: `connectrpc` serving on a Unix socket through
    `serve_connection`, called by its own client and by `curl`; the VMM's
    pid from `SO_PEERCRED` on a connection to its socket; and what the
-   build needs (`protoc`, a C compiler). If the first fails, open
-   question 14 and the choice of ConnectRPC are looked at again before
+   build needs (`protoc`, a C compiler). The same service is also served
+   on a TCP port, to show that both listeners work at once. If the first
+   fails, the API's style is looked at again (open question 18) before
    anything else is written.
 1. **The shared crate, and the version in `info`.** No change in
    behaviour.
@@ -848,11 +850,22 @@ After a host reboot, or a VMM that died.
 
 ### 14. Where the API listens
 
-- **a.** A Unix socket only, with the group as the gate. Nothing to
-  encrypt or authenticate yet. The API service, when it comes, is what
-  faces a network.
-- **b.** A TCP port as well, with TLS and tokens, so that a browser or
-  another host can call the manager directly.
+A Unix socket is gated by its file's group, with no code. A TCP port is
+open to every process that can reach it, a page in a local browser among
+them, until something is built in front of it. The single-host daemons
+(Docker, containerd, libvirt, Incus) have a Unix socket by default and a
+TCP port as an option. One service can be served on both.
+
+- **a.** Both, in two steps. The Unix socket is always there, with the
+  group as the gate, and is what the CLI uses on the host. A TCP listener
+  is added when something off the host needs it: off unless configured,
+  every request carrying a token, and TLS when it is not loopback. The
+  first version has the socket only, and nothing in it stands in the way
+  of the port.
+- **b.** Both in the first version.
+- **c.** A Unix socket only, for good. The API service, when it comes, is
+  the only thing that faces a network.
+- **d.** TCP only, with a token kept in a file that the group can read.
 - **other:**
 
 ### 15. What a VM is called
@@ -875,6 +888,31 @@ After a host reboot, or a VMM that died.
 - **a.** Accept [[0007-management-and-control-api]] when this design is
   accepted, with its answers brought into line with this document's.
 - **b.** Keep it Proposed until the manager runs a VM.
+- **other:**
+
+### 18. The API's style, if it is not ConnectRPC
+
+[[0007-management-and-control-api]] question 2 chose ConnectRPC "for
+now". This records what stands behind it. Looked at on 2026-12-26 as an
+example of the other style, and not as code to use: Oxide's control plane
+has no protobuf. Its APIs are Rust traits, an OpenAPI document is
+generated from them, and clients are generated from the document.
+
+Every option below can be served on a Unix socket and on TCP, so
+question 14 does not decide this.
+
+- **a.** ConnectRPC, if the spike of phase 0 shows it serving on a Unix
+  socket and streaming. The schema is a `.proto` file. Typed streaming,
+  and clients for a browser. The build needs `protoc`, the definition
+  types are mapped to and from protobuf by hand, and the crate is
+  pre-1.0.
+- **b.** HTTP and JSON with `axum`, the OpenAPI document generated from
+  the Rust types (`utoipa`), clients generated from the document. The
+  schema is the Rust types, so a `VmConfig` is used as it is and the
+  build needs nothing but cargo. Streaming is server-sent events or a
+  websocket, and is not typed. The fallback if the spike fails.
+- **c.** gRPC with `tonic`. Stable and typed. A browser needs gRPC-Web,
+  and nothing can be called by hand with `curl`.
 - **other:**
 
 <!--docz:open-questions:end-->
