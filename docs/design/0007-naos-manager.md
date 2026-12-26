@@ -1,0 +1,904 @@
+---
+id: DESIGN-0007
+title: "naos manager"
+status: Draft
+author: Donald Gifford
+created: 2026-12-26
+---
+
+<!-- markdownlint-disable-file MD025 MD041 -->
+
+# DESIGN-0007: naos manager
+
+<!--toc:start-->
+<!-- markdownlint-capture -->
+<!-- markdownlint-disable MD013 -->
+- [Overview](#overview)
+- [Goals and Non-Goals](#goals-and-non-goals)
+  - [Goals](#goals)
+  - [Non-Goals](#non-goals)
+- [Background](#background)
+  - [What exists](#what-exists)
+  - [What others do](#what-others-do)
+  - [ConnectRPC in Rust](#connectrpc-in-rust)
+- [Detailed Design](#detailed-design)
+  - [The pieces](#the-pieces)
+  - [A VM, to the manager](#a-vm-to-the-manager)
+  - [States](#states)
+  - [Starting a VMM so that it outlives the manager](#starting-a-vmm-so-that-it-outlives-the-manager)
+  - [Finding VMMs again](#finding-vmms-again)
+  - [Watching a VMM](#watching-a-vmm)
+  - [Stopping](#stopping)
+  - [Networks](#networks)
+  - [The console](#the-console)
+  - [Privilege](#privilege)
+  - [Inside the manager](#inside-the-manager)
+  - [What changes in the VMM](#what-changes-in-the-vmm)
+- [API / Interface Changes](#api--interface-changes)
+  - [The API](#the-api)
+  - [The command line](#the-command-line)
+  - [The manager's own configuration](#the-managers-own-configuration)
+- [Data Model](#data-model)
+- [Testing Strategy](#testing-strategy)
+- [Migration / Rollout Plan](#migration--rollout-plan)
+- [Open Questions](#open-questions)
+- [References](#references)
+<!-- markdownlint-restore -->
+<!--toc:end-->
+
+<!--docz:overview:start-->
+## Overview
+
+The naos manager is a daemon that runs many VMs on one Linux host. It
+starts a VMM process (`naos-linux`) for each VM, gives each its definition,
+tap, address and console file, knows what is running, and offers an API
+over ConnectRPC that a command-line client uses. It is layer 2 of
+[[0007-management-and-control-api]].
+
+The property that shapes it: a VM does not depend on the manager. The
+manager can stop, crash or be upgraded, and the VMMs and their guests keep
+running. When it starts again it finds them.
+
+<!--docz:overview:end-->
+
+## Goals and Non-Goals
+
+<!--docz:goals:start-->
+### Goals
+
+- Create, start, stop, reboot, pause, resume, delete, list and inspect VMs
+  on one host, by name, through one API.
+- A VM survives the manager. Stopping, killing or upgrading the manager
+  leaves every VMM running, and the manager adopts them when it returns.
+- The manager holds no VM: no guest memory, no KVM descriptor. A fault in
+  it cannot corrupt a guest.
+- Several VMs with network cards run at once without anyone choosing tap
+  names or addresses by hand.
+- The API is defined in one protobuf schema that generates the server and
+  the CLI's client, and later a browser's client.
+- A person can still see and repair the manager's state with `ls`, `cat`
+  and `rm`.
+
+<!--docz:goals:end-->
+
+<!--docz:non-goals:start-->
+### Non-Goals
+
+- **More than one host.** No clustering, no scheduling, no migration.
+- **An API service and a web interface.** They come later and are clients
+  of this API. Nothing here listens on the network.
+- **Managing images.** A kernel, an initramfs and a disk are paths that the
+  client gives. The manager does not build, copy, snapshot or fetch them.
+- **Making bridges, routes or NAT.** The manager makes taps and hands out
+  addresses on a network the host already has (open question 10).
+- **Confining a VMM.** That is the jailer ([[0010-guest-isolation-jailer]]).
+  The manager is what will start a VMM inside it, and this design leaves
+  the place for that.
+- **Metrics.** [[0008-observability-and-metrics-via-rondo]] is its own
+  work. The manager is where they will be shown.
+- **macOS.** The manager is for Linux and `naos-linux` first.
+- **An interactive console through the API.** A managed VM's console is a
+  file, which has no input. Getting in is SSH.
+- **Asking a guest to shut down.** naos has no ACPI, so `stop` is the
+  pulled plug, as it is on the VMM's socket.
+- **Restart policies.** What happens to a VM whose VMM died is reported,
+  not acted on (open question 12).
+
+<!--docz:non-goals:end-->
+
+<!--docz:background:start-->
+## Background
+
+### What exists
+
+DESIGN-0006 is built (IMPL-0006). One `naos-linux` process holds at most
+one VM and:
+
+- is defined by a JSON file (`--config`) or flags, with the same
+  `VmConfig` behind both;
+- takes requests on a Unix socket (`--api-socket`), one JSON object per
+  line: `info`, `create`, `start`, `stop`, `delete`, `pause`, `resume`,
+  `reboot`, `shutdown`;
+- reports a state (`created`, `starting`, `running`, `paused`, `stopping`,
+  `stopped`, `deleted`, and so on) and a status (`none` or `error` with the
+  reason), and answers `info` at once even while it is busy;
+- ends in good order on `SIGTERM`, and is killed by a second one if it
+  cannot;
+- under `--reusable` outlives its VM: a guest that resets is started again
+  in the same process, one that halts leaves a stopped VM;
+- can put the guest's console in a file (`--console file:<path>`);
+- attaches to a tap that already exists and belongs to its user. Making
+  the tap needs privilege and is done by `scripts/naos-net.sh` today, one
+  `/30` network for each tap.
+
+What it does not do, and the manager needs: `info` names no VM and carries
+no protocol version, and nothing tells a client that a guest has stopped
+except asking.
+
+[[0007-management-and-control-api]] recorded, on 2026-12-24, where the
+author stands. None of it is final, since that record is still Proposed:
+the manager is in Rust, its API is ConnectRPC, it talks to a VMM over the
+line protocol, and VMMs are started as processes that do not depend on it
+and are found again through their sockets.
+
+### What others do
+
+Read on 2026-12-26. How each keeps a VMM alive when its manager goes, and
+finds it again:
+
+| Project | How the VMM is detached | State kept | Finding it again |
+| --- | --- | --- | --- |
+| Firecracker's jailer | `--daemonize`: `setsid`, stdio to `/dev/null` | A directory for each VM id, a pid file, the API socket | Left to the caller |
+| flintlock | `setsid` and nothing else | `<state>/<vmid>/` with pid, logs, config | Pid file, `kill(pid, 0)`, then the API socket |
+| containerd shim v2, Kata, firecracker-containerd | A small shim process for each VM owns the VMM and outlives the daemon | A directory for each VM | Reconnect to the shim's socket; if that fails, clean up |
+| libvirt | The daemon's unit has `KillMode=process`; each guest is in its own systemd scope | A status file and pid file for each guest | Pid alive and `/proc/<pid>/exe` is the expected binary, then reconnect to QEMU's monitor. If the monitor cannot be had, the guest is killed |
+| Incus | Guests keep running when the daemon is signalled to stop | An SQLite database | Compares what it stored with what it finds |
+
+What that teaches:
+
+- **Nobody keeps VMs alive with anything clever.** A new session, a
+  directory for each VM, and a socket to ask.
+- **Under systemd, a daemon's children die with it by default.** A unit's
+  `KillMode` is `control-group` unless it says otherwise. containerd,
+  dockerd and libvirtd all ship `KillMode=process`.
+- **A process that is not your child has no exit status for you.**
+  `waitpid` does not work on it. Projects either put a small parent beside
+  each workload (the shim), let systemd be the parent, or accept that a VMM
+  which ended while the manager was away is only known to be gone.
+- **A stored pid can be somebody else's by the time it is read.** libvirt
+  checks the executable. flintlock checks nothing. The strongest check is
+  the socket: a VMM that answers on the path made for one VM is that VM's.
+- **State is files in a directory for each VM** wherever the daemon is the
+  only writer. The cases for a database (podman, Incus) rest on several
+  writers or on queries across objects.
+
+### ConnectRPC in Rust
+
+Checked on 2026-12-26. The official implementation is the `connectrpc`
+crate (`connectrpc/connect-rust`), version 0.10.0 of 2026-12-10.
+
+- It serves and calls, passes the Connect conformance suite, and speaks
+  Connect, gRPC and gRPC-Web from the same handlers, with protobuf and
+  JSON bodies and all four kinds of call, server-streaming among them.
+- It is pre-1.0 and says its API "may shift". In 2026 a breaking minor
+  version came out every month or two.
+- It runs on Tokio and hyper, needs Rust 1.88 (naos's minimum is 1.92),
+  and generates code with `buffa`, a newer protobuf library, not `prost`.
+  Its own RFC calls that coupling its largest adoption risk.
+- **Its built-in listeners are TCP.** Serving on a Unix socket is done
+  with one's own accept loop and `Server::serve_connection`, which the
+  documentation offers for "another transport". No example of it was
+  found.
+- **Its client can dial a Unix socket** (`Http2Connection::connect_unix`),
+  over cleartext HTTP/2. Whether the HTTP/1.1 client can was not found.
+- Generated names collide for calls named `Config`, `New` or `register`
+  (open issues). The API below avoids them.
+
+The alternatives are a community crate that calls itself not ready for
+production, and `tonic` with a proxy in front.
+
+<!--docz:background:end-->
+
+<!--docz:detailed-design:start-->
+## Detailed Design
+
+### The pieces
+
+```mermaid
+flowchart TB
+    cli["naos (CLI)"] -- "ConnectRPC<br/>Unix socket" --> mgr
+    later["API service, web UI<br/>(later)"] -. "ConnectRPC" .-> mgr
+    subgraph host["one Linux host"]
+        mgr["naosd (the manager)"]
+        store[("state directory<br/>one directory per VM")]
+        mgr --- store
+        mgr -- "JSON lines<br/>vmm.sock" --> v1["naos-linux<br/>VM web"]
+        mgr -- "JSON lines<br/>vmm.sock" --> v2["naos-linux<br/>VM db"]
+        v1 --- t1["tap"]
+        v2 --- t2["tap"]
+        t1 --- br["bridge<br/>(made by the host)"]
+        t2 --- br
+    end
+```
+
+Three programs, two of them new:
+
+- **`naosd`**, the manager. One process for the host. It owns the state
+  directory, the taps, and the API socket.
+- **`naos`**, the command-line client. It speaks only to `naosd`.
+- **`naos-linux`**, the VMM, as it is today with two small additions
+  (below). One process for each running VM. It never learns that a manager
+  exists.
+
+### A VM, to the manager
+
+A VM has a **name**, which is its identity: lower-case letters, digits and
+hyphens, forty characters at most, unique on the host (open question 15).
+The name is the directory its state lives in and what every API call
+takes.
+
+A client describes a VM with a **spec**: kernel, initramfs, command line,
+memory, a disk, and whether it has a network card. The manager turns a
+spec into the VMM's definition (`VmConfig`) by adding what a client should
+not have to choose:
+
+| In the definition | Where it comes from |
+| --- | --- |
+| kernel, initramfs, cmdline, memory, disk | The spec, with paths made absolute |
+| `net.tap` | Made by the manager for this VM |
+| `net.address`, `net.gateway` | Allocated from the host's network |
+| `net.mac` | Derived from the name, or given in the spec |
+| `console` | A file in the VM's directory |
+
+### States
+
+The manager's states are the VMM's, in the same words, with one
+difference in meaning: to the manager a VM that is `created` or `stopped`
+has **no process**. A VMM process exists from `starting` to `stopping`.
+
+```mermaid
+stateDiagram-v2
+    [*] --> creating: CreateVm
+    creating --> created
+    created --> starting: StartVm
+    stopped --> starting: StartVm
+    starting --> running
+    starting --> created: failed (status error)
+    running --> paused: PauseVm
+    paused --> running: ResumeVm
+    running --> running: RebootVm, or the guest resets
+    running --> stopping: StopVm, or the guest halts
+    paused --> stopping: StopVm
+    stopping --> stopped
+    created --> deleting: DeleteVm
+    stopped --> deleting: DeleteVm
+    deleting --> deleted
+    deleted --> [*]
+```
+
+- **Status** goes with the state, as on the VMM's socket: `none`, or
+  `error` with a message. A VM whose start failed is `created` with status
+  `error`. A VM whose VMM vanished is `stopped` with status `error`.
+- `stopped` can be started again. On the VMM's socket it cannot, but
+  there a stopped VM still has a process. Here a start is always a new
+  process, so nothing of the old run is left to get in the way.
+- `deleted` is what `DeleteVm` returns. A deleted VM is not listed.
+- A call that the state does not allow is refused with the reason and
+  changes nothing.
+
+### Starting a VMM so that it outlives the manager
+
+`StartVm` does this, in order:
+
+```mermaid
+sequenceDiagram
+    participant C as naos (CLI)
+    participant M as naosd
+    participant S as state directory
+    participant V as naos-linux
+    C->>M: StartVm(web)
+    M->>S: state = starting
+    M->>M: make the tap, attach it to the bridge
+    M->>S: write definition.json
+    M->>V: spawn in a new session
+    Note over V: naos-linux --reusable<br/>--config definition.json<br/>--api-socket vmm.sock
+    M->>V: connect to vmm.sock, info
+    V-->>M: running
+    M->>S: state = running, pid
+    M-->>C: the VM, running
+```
+
+- The VMM is started **with its definition and `--reusable`** (open
+  question 4). It boots at once, with no conversation needed. A guest
+  that resets is started again by the VMM itself, whether or not the
+  manager is there.
+- It is started in **a new session** (`setsid`), with stdin from
+  `/dev/null`, stdout and stderr appended to a file in the VM's directory,
+  and its working directory there. It holds no descriptor of the
+  manager's.
+- The manager's systemd unit says **`KillMode=process`**, so that stopping
+  or restarting the unit signals `naosd` alone (open question 5).
+- While the manager lives, the VMM is its child, so the manager reaps it
+  and has its exit status. If the manager dies, the VMM is reparented to
+  `init` and goes on.
+
+If any step fails, what was made is taken away again (the tap, a process
+that started and did not answer), and the VM is `created` or `stopped` as
+it was, with status `error`.
+
+### Finding VMMs again
+
+When `naosd` starts it reads the state directory and settles each VM:
+
+```mermaid
+flowchart TD
+    A["for each VM directory"] --> B{"vmm.sock<br/>answers info?"}
+    B -- yes --> C["adopt: take the VMM's pid from the socket,<br/>open a pidfd, take the state from info"]
+    B -- no --> D{"recorded state<br/>had a process?"}
+    D -- no --> E["created or stopped:<br/>nothing to do"]
+    D -- yes --> F["the VMM is gone:<br/>stopped, status error,<br/>remove its tap and socket"]
+    C --> G{"definition in info<br/>is the one stored?"}
+    G -- yes --> H["running, paused or stopped,<br/>as the VMM says"]
+    G -- no --> I["leave it running,<br/>status error: not the VM recorded"]
+```
+
+- **The socket's path is the identity** (open question 6). `vmm.sock` for
+  a VM is in a directory that only the manager's user can enter. Whatever
+  answers there was started for that VM. The definition in `info` is
+  compared with the one stored, as a check.
+- **The pid comes from the socket**, not from a file: `SO_PEERCRED` on the
+  connection gives the pid of the process that is listening. It cannot be
+  stale, since a connection to it has just succeeded. The manager then
+  opens a pidfd for it and uses only that to watch and to signal.
+- **The runtime directory is on a tmpfs** (`/run`). After a host reboot it
+  is empty, which says, correctly, that no VMM survived.
+- A VMM whose socket is there and does not answer, while its process
+  lives, is left alone and reported: status `error`, "the VMM is not
+  answering". `StopVm` still works on it, by signal.
+
+### Watching a VMM
+
+Two things change without the manager asking, and it has to notice both.
+
+- **The process ends.** The pidfd becomes readable. If the VMM is still
+  the manager's child, its exit status is read and recorded. If it was
+  adopted, it is only known to be gone. Either way the VM becomes
+  `stopped`, with status `error` unless the manager had asked for the
+  stop, and its tap is removed.
+- **The guest halts, or the VM fails.** The process is still there, with
+  a stopped VM in it. The VMM's socket has no way to say so unasked, so
+  the manager **asks `info` of each running VMM once a second** (open
+  question 7). `info` is answered by the VMM's API thread at once and
+  costs a few hundred bytes. On `stopped` the manager records the VMM's
+  status and reason, sends `shutdown`, and the process ends.
+
+### Stopping
+
+`StopVm` ends the process, in steps, each with a time limit:
+
+1. `shutdown` on the socket. The VMM stops the VM and exits 0.
+2. `SIGTERM` through the pidfd, if the socket did not answer.
+3. A second `SIGTERM`, which naos-linux takes as "die where you stand".
+4. `SIGKILL`.
+
+Then the tap is removed and the runtime files are cleared.
+
+**Stopping the manager stops no VM.** `SIGTERM` and `SIGINT` to `naosd`
+close its API socket and end it, leaving every VMM as it is. Stopping
+everything is a thing to ask for: `naos stop --all`. At host shutdown
+systemd signals what is left in the unit's control group, and each VMM
+ends in good order on its `SIGTERM`.
+
+### Networks
+
+The first version has one network, which the host makes and the manager
+is told about (open question 10):
+
+```toml
+[network]
+bridge = "naos0"
+subnet = "10.0.16.0/24"
+gateway = "10.0.16.1"
+```
+
+- The manager makes a tap for each VM that wants a card, owned by the
+  manager's user, and attaches it to the bridge. Tap names are short and
+  not derived from the VM's name (an interface name holds fifteen bytes):
+  `naos-` and a number, recorded with the VM.
+- It gives the VM the lowest free address of the subnet, and keeps it for
+  the VM's life: across stops and starts, until the VM is deleted.
+- The guest learns its address as it does today, from the kernel's `ip=`
+  parameter, which the VMM puts on the command line.
+- The bridge, its address, forwarding and NAT are the host's:
+  `scripts/naos-net.sh` grows a `bridge` command, and a NixOS host
+  declares them. The manager touches none of it, and checks at startup
+  that the bridge exists.
+
+Making a tap and attaching it are two ioctls on `/dev/net/tun` and a
+socket. They need `CAP_NET_ADMIN`, and nothing else in the manager does.
+
+### The console
+
+A managed VM's console is a file, `console.log`, in the VM's directory
+(open question 13). `naos-linux` appends to it, so it holds every run. The
+API can return it and follow it. It has no input: the way into a guest is
+SSH.
+
+The file grows without limit. That is a known gap, and Firecracker's
+production notes warn about the same thing. Rotation is left until it
+hurts.
+
+### Privilege
+
+`naosd` runs as its own user, `naos`, not as root (open question 9):
+
+- `CAP_NET_ADMIN`, given by its unit, for taps;
+- membership of the group that owns `/dev/kvm`;
+- its state under `/var/lib/naos` and `/run/naos`.
+
+VMMs run as the same user. A VMM therefore reads kernels and disks as
+`naos`, and a client cannot use the manager to read a file that `naos`
+cannot.
+
+The API socket is `/run/naos/naosd.sock`, mode `0660`, group `naos`. Who
+may use the manager is who is in that group, and that is close to being
+`naos` on this host: say so plainly in the guide. The peer's uid is read
+with `SO_PEERCRED` and logged with each call that changes something.
+
+For development the same binary runs as an ordinary user, with its state
+under `$XDG_STATE_HOME/naos` and `$XDG_RUNTIME_DIR/naos`. Without
+`CAP_NET_ADMIN` it cannot make taps, and refuses a spec that asks for a
+network card.
+
+### Inside the manager
+
+- **Tokio**, because `connectrpc` needs it. The manager is I/O and
+  waiting, which is what an async runtime is for. The VMM stays
+  synchronous.
+- **One task for each VM** owns that VM's record, its pidfd and its
+  connection to the VMM. API calls for a VM are messages to its task and
+  are done one at a time, so two clients cannot start the same VM twice.
+- **The store** is the only code that writes the state directory. Every
+  write is: a temporary file beside the target, `fsync`, `rename`,
+  `fsync` of the directory.
+- **The network** is one allocator, for tap numbers and addresses, built
+  at startup from the VM records.
+- **The VMM client** is the line protocol over a `UnixStream`, with a
+  time limit on every request.
+
+### What changes in the VMM
+
+Two things, both small (open questions 3 and 16):
+
+1. **`config.rs` and `protocol.rs` move to a library crate** that
+   `naos-linux` and the manager both use, so that a definition and the
+   line protocol are written once. `naos-linux` is a binary crate today.
+2. **`info` reports a protocol version**, an integer. A manager that has
+   been upgraded talks to VMMs started by the old one, so it has to know
+   what they speak.
+
+<!--docz:detailed-design:end-->
+
+<!--docz:api-changes:start-->
+## API / Interface Changes
+
+### The API
+
+One service, `naos.v1.VmService`. Every call is unary but the two that
+follow something.
+
+| Call | Does | Allowed when |
+| --- | --- | --- |
+| `CreateVm(name, spec)` | Records a VM | No VM has the name |
+| `GetVm(name)` | The VM: spec, state, status, addresses | always |
+| `ListVms()` | Every VM | always |
+| `StartVm(name)` | Starts a VMM for it | created, stopped |
+| `StopVm(name)` | Ends its VMM | running, paused |
+| `RebootVm(name)` | Stops the guest and starts it again, in the same VMM | running, paused |
+| `PauseVm(name)` | Stops the guest where it is | running |
+| `ResumeVm(name)` | Lets it go on | paused |
+| `DeleteVm(name)` | Forgets it, and frees its address | created, stopped |
+| `WatchVms()` | Streams each change of state or status | always |
+| `ReadConsole(name, follow)` | Streams the console file | always |
+
+```protobuf
+message Vm {
+  string name = 1;
+  VmSpec spec = 2;
+  VmState state = 3;        // CREATING, CREATED, STARTING, RUNNING, PAUSED,
+                            // STOPPING, STOPPED, DELETING, DELETED
+  VmStatus status = 4;      // NONE, ERROR
+  string status_message = 5;
+  string address = 6;       // "10.0.16.2/24", if it has a card
+  string mac = 7;
+  google.protobuf.Timestamp created = 8;
+  google.protobuf.Timestamp state_changed = 9;
+}
+
+message VmSpec {
+  string kernel = 1;
+  string initramfs = 2;
+  string cmdline = 3;
+  uint64 memory_mib = 4;
+  Drive drive = 5;          // path, engine, cache
+  Network network = 6;      // present: one card on the host's network
+}
+```
+
+- Calls are **synchronous**: `StartVm` returns when the guest is running
+  or the start has failed (open question 11). Another client sees
+  `starting` meanwhile.
+- A refused call is a Connect error with a code a client can test
+  (`FAILED_PRECONDITION` for a wrong state, `NOT_FOUND`,
+  `ALREADY_EXISTS`) and the reason as its message.
+- The API is served on the Unix socket only (open question 14). Because
+  the server also speaks plain HTTP/1.1 with JSON, it can be called by
+  hand:
+
+  ```bash
+  curl --unix-socket /run/naos/naosd.sock \
+    -H 'Content-Type: application/json' -d '{}' \
+    http://localhost/naos.v1.VmService/ListVms
+  ```
+
+### The command line
+
+```text
+naos create <NAME> --kernel <PATH> [--initramfs <PATH>] [--cmdline <TEXT>]
+                   [--mem <MIB>] [--drive <PATH>] [--net]
+naos start|stop|reboot|pause|resume|rm <NAME>
+naos ls
+naos info <NAME>
+naos logs [-f] <NAME>
+naos stop --all
+```
+
+`naos create` takes the same flags as `naos-linux` where they mean the
+same thing. `--tap`, `--ip` and `--gateway` are gone: `--net` asks for a
+card and the manager does the rest.
+
+### The manager's own configuration
+
+One TOML file, `/etc/naos/naosd.toml`, read at startup. Everything in it
+has a default but the network, and with no network the manager runs VMs
+that have no cards.
+
+```toml
+vmm = "/usr/bin/naos-linux"
+
+[network]
+bridge = "naos0"
+subnet = "10.0.16.0/24"
+gateway = "10.0.16.1"
+```
+
+<!--docz:api-changes:end-->
+
+<!--docz:data-model:start-->
+## Data Model
+
+Files, in a directory for each VM (open question 8). What must survive a
+host reboot is under `/var/lib`, and what must not is under `/run`.
+
+```text
+/var/lib/naos/
+  vms/
+    web/
+      vm.json            the record: spec, state, status, tap, address, mac
+      definition.json    the VmConfig the VMM was last started with
+      console.log        the guest's console, every run
+      vmm.log            the VMM's own stdout and stderr
+/run/naos/
+  naosd.sock             the API
+  naosd.lock             held by the one naosd that may run
+  vms/
+    web/
+      vmm.sock           the VMM's control socket
+```
+
+```json
+{
+  "version": 1,
+  "name": "web",
+  "spec": { "kernel": "/srv/vmlinux", "memory_mib": 256, "network": {} },
+  "state": "running",
+  "status": "none",
+  "status_message": "",
+  "network": { "tap": "naos-3", "address": "10.0.16.4/24", "mac": "02:..." },
+  "created": "2026-12-26T12:00:00Z",
+  "state_changed": "2026-12-26T12:00:02Z"
+}
+```
+
+- `vm.json` is the truth about what the manager intends and last knew.
+  What a VMM is doing now is asked of the VMM.
+- The state is written **before** the step it names is taken: `starting`
+  is on disk before a process is spawned. A manager that dies in the
+  middle finds, on return, a record that says a process may exist, and
+  looks.
+- There is no pid in the record. The pid is read from the socket each
+  time the manager starts.
+- A VM's allocation is in its own record, and the allocator is rebuilt
+  from the records. There is no separate table to disagree with them.
+- Deleting a VM removes its directory. A directory with no `vm.json`, or
+  one that does not parse, is reported at startup and left alone.
+- `version` is there so that a later manager can read an earlier one's
+  records.
+
+<!--docz:data-model:end-->
+
+<!--docz:testing:start-->
+## Testing Strategy
+
+- **Unit tests, no VMM.** The state table (every call in every state).
+  The allocator: lowest free address, exhaustion, rebuilt from records,
+  nothing given twice. The store: a write is whole or absent, a leftover
+  temporary file is ignored, a record that does not parse is reported.
+  The spec-to-definition mapping.
+- **A stand-in VMM.** A test helper that listens on a socket and answers
+  the line protocol from a script: slow to answer, never answers, says
+  `stopped`, closes. The manager's VMM client, its one-second watch, the
+  stop ladder and adoption are tested against it without KVM.
+- **End to end, with real guests.** `naosd`, `naos` and `naos-linux`
+  built and run, in the manner of the existing e2e tests:
+  - create, start, list, pause, resume, reboot, stop, delete;
+  - **the manager is killed with `SIGKILL` while a guest prints a
+    counter.** The counter keeps going. The manager is started again,
+    lists the VM as running, and stops it;
+  - the same with the manager stopped in good order, and with two VMs;
+  - a VMM is killed behind the manager's back: the VM becomes `stopped`
+    with status `error`, and its tap is gone;
+  - the runtime directory is emptied, as a reboot would, with the manager
+    down: every VM that was running is `stopped`;
+  - a guest halts by itself: the VM becomes `stopped` and the process
+    ends;
+  - two VMs with cards reach each other and the host.
+- **Taps in tests.** A user namespace has `CAP_NET_ADMIN` over its own
+  network namespace, so the network tests run under `unshare -Urn` with a
+  bridge made there, with no `sudo`. CI does the same.
+- **Deliberate breakages and repeated runs**, as IMPL-0006 used: break the
+  adoption check, the stop ladder, the write order of the store, and see
+  each caught. Run the kill-and-adopt tests many times over.
+
+<!--docz:testing:end-->
+
+<!--docz:rollout:start-->
+## Migration / Rollout Plan
+
+Nothing is replaced: `naos-linux` by hand, with `ctl`, goes on working as
+it does. The manager is added beside it.
+
+0. **A spike, thrown away.** Three things this design assumes and nobody
+   has shown: `connectrpc` serving on a Unix socket through
+   `serve_connection`, called by its own client and by `curl`; the VMM's
+   pid from `SO_PEERCRED` on a connection to its socket; and what the
+   build needs (`protoc`, a C compiler). If the first fails, open
+   question 14 and the choice of ConnectRPC are looked at again before
+   anything else is written.
+1. **The shared crate, and the version in `info`.** No change in
+   behaviour.
+2. **The manager without networks.** The store, the state machine, start
+   and stop, the API, the CLI. VMs with no cards.
+3. **Surviving.** Adoption, the watch, the stop ladder, and the
+   kill-and-adopt tests. A systemd unit.
+4. **Networks.** Taps, the allocator, `naos-net.sh bridge`.
+5. **The console and the watch stream**, the guide, and
+   [[0007-management-and-control-api]] accepted if it is to be (open
+   question 17).
+
+Each is a pull request or a few, and an implementation plan sets them out
+once this design is settled.
+
+<!--docz:rollout:end-->
+
+<!--docz:open-questions:start-->
+## Open Questions
+
+Each question has lettered options. **a** is the recommendation, the
+others are alternatives, and **other** is for an answer not listed.
+
+### 1. Names
+
+- **a.** The crate is `naos-manager`, the daemon is `naosd`, and the
+  client is `naos`. Short to type, and the pair reads as what it is.
+- **b.** `naos-manager` for the daemon's binary too, and `naosctl` for
+  the client.
+- **other:**
+
+### 2. How many crates
+
+- **a.** One new crate, `naos-manager`, with two binaries and the
+  generated API code inside it. Split out an API crate when a second
+  program (the API service) needs the schema.
+- **b.** Three now: `naos-api` (schema and generated code),
+  `naos-manager`, `naos-cli`.
+- **other:**
+
+### 3. How the manager shares the VMM's types
+
+- **a.** A new library crate holding `config.rs` and `protocol.rs`, used
+  by `naos-linux` and the manager. Suggested name: `naos-control`. One
+  definition of a VM and of the line protocol.
+- **b.** The manager has its own copies of the structs. No change to
+  `naos-linux`, and two things to keep in step.
+- **c.** The manager runs `naos-linux ctl` for every request. No shared
+  code at all, a process for each request, and answers parsed from text.
+- **other:**
+
+### 4. Which rule the manager starts a VMM with
+
+- **a.** `--reusable`, with its definition, one process from `start` to
+  `stop`. A guest's reboot is handled by the VMM with no manager needed.
+  A guest's halt leaves an idle process until the manager notices.
+- **b.** One-shot. The process ending is the only event, and no polling
+  is needed. A guest's reboot ends the process, so the manager has to
+  start it again, and cannot while it is down.
+- **c.** `--reusable`, started empty and kept for the VM's whole life:
+  `create`, `start`, `stop`, `delete` on its socket mirror the API's. A
+  stopped VM keeps a process, and nothing is gained yet for it.
+- **other:**
+
+### 5. How a VMM is cut loose from the manager
+
+[[0007-management-and-control-api]] question 5 was answered "its own
+session, and under systemd its own scope". This asks whether the scope is
+in the first version.
+
+- **a.** A new session, and `KillMode=process` in the manager's unit.
+  Works with or without systemd, rootless, with no new dependency. VMMs
+  share the manager's control group, so there are no limits for each VM
+  yet. A scope for each VMM comes with the jailer or with resource
+  limits, whichever asks first.
+- **b.** A systemd scope for each VMM from the start, by running it under
+  `systemd-run --scope`. Its own control group at once. systemd becomes
+  required, and an unprivileged caller needs the user manager and
+  lingering.
+- **c.** A transient systemd service for each VMM. systemd is the parent,
+  so an exit status exists even after the manager was away. The manager
+  no longer starts processes itself, and everything goes through D-Bus.
+- **other:**
+
+### 6. How the manager knows a VMM is the one it started
+
+- **a.** The socket's path is the identity, the pid is read from the
+  socket with `SO_PEERCRED`, and a pidfd is held from then on. No pid
+  file and no change to the VMM. The spike of phase 0 checks the
+  `SO_PEERCRED` part.
+- **b.** The VMM takes `--id` and reports it in `info`, and the manager
+  writes a pid file with the process's start time. More to check against,
+  and a change to the VMM.
+- **other:**
+
+### 7. How the manager learns that a guest stopped
+
+- **a.** It asks `info` of each running VMM once a second. No change to
+  the VMM. A halt is noticed up to a second late.
+- **b.** The VMM's protocol gains a request that holds the connection
+  open and sends each change of state. Immediate, and a real addition to
+  DESIGN-0006's protocol and to the API thread.
+- **c.** Start VMMs one-shot (question 4, b), so that the process ending
+  is the event.
+- **other:**
+
+### 8. Where state is kept
+
+- **a.** Files: a directory for each VM, JSON, written by rename. Seen
+  and repaired by hand, one VM's damage cannot touch another's, and no
+  dependency. Right while the manager is the only writer and there is
+  nothing to join.
+- **b.** SQLite. Transactions across VMs and networks, and queries. A C
+  dependency and migrations.
+- **other:**
+
+### 9. Who the manager runs as
+
+- **a.** Its own user, `naos`, with `CAP_NET_ADMIN` from its unit and
+  membership of the `kvm` group. VMMs run as the same user.
+- **b.** Root. Nothing to set up, and a much larger thing to trust.
+- **c.** Whoever starts it, with no capability: it makes no taps, and a
+  VM's card uses a tap the user made beforehand. Works today with
+  `naos-net.sh`, and the user is back to naming taps.
+- **other:**
+
+### 10. The first network
+
+- **a.** One bridge that the host makes, named in the manager's
+  configuration with its subnet. The manager makes a tap for each VM,
+  attaches it, and allocates the address. Guests reach each other. NAT
+  and forwarding stay the host's business.
+- **b.** A `/30` and a routed tap for each VM, as `naos-net.sh` does
+  today. No bridge, guests reach each other only through the host, and
+  the manager has to add an address and a route for each tap.
+- **c.** The manager makes the bridge and the NAT rule too. One command
+  to a working network, and the manager then owns firewall rules on a
+  host that has other uses for them.
+- **other:**
+
+### 11. Whether calls wait
+
+- **a.** They wait: `StartVm` returns when the guest runs or the start
+  failed. The states under way are seen by other clients and by
+  `WatchVms`. Simple to use and to script.
+- **b.** They return at once with the state under way, and the client
+  watches or asks again. Nothing blocks, and every client needs a loop.
+- **other:**
+
+### 12. A VM whose VMM is gone
+
+After a host reboot, or a VMM that died.
+
+- **a.** Report it: `stopped`, status `error`, the reason. Nothing is
+  started that nobody asked for. An `autostart` setting for a VM is a
+  later addition.
+- **b.** The record keeps a wanted state, and the manager starts again
+  whatever should be running, at startup and when a VMM dies.
+- **other:**
+
+### 13. The console
+
+- **a.** A file the VMM appends to, read and followed through the API.
+  No input. It survives the manager because the manager is not in its
+  path.
+- **b.** A pty for each VM, held by the manager, for an interactive
+  console. The manager is then in a VM's path, and a console's far end
+  goes with it when it stops.
+- **c.** A small log process beside each VMM, as libvirt's `virtlogd`,
+  that rotates and can be attached to.
+- **other:**
+
+### 14. Where the API listens
+
+- **a.** A Unix socket only, with the group as the gate. Nothing to
+  encrypt or authenticate yet. The API service, when it comes, is what
+  faces a network.
+- **b.** A TCP port as well, with TLS and tokens, so that a browser or
+  another host can call the manager directly.
+- **other:**
+
+### 15. What a VM is called
+
+- **a.** The name is the identity: unique, chosen by the client, fixed
+  for the VM's life.
+- **b.** The manager gives each VM an id, and the name is a label that
+  can change. What every other tool does, and ids to copy around.
+- **other:**
+
+### 16. A protocol version in the VMM's `info`
+
+- **a.** Add it now, before any manager has started a VMM it will later
+  have to talk to after an upgrade.
+- **b.** Leave it until the protocol first changes.
+- **other:**
+
+### 17. ADR-0007
+
+- **a.** Accept [[0007-management-and-control-api]] when this design is
+  accepted, with its answers brought into line with this document's.
+- **b.** Keep it Proposed until the manager runs a VM.
+- **other:**
+
+<!--docz:open-questions:end-->
+
+<!--docz:references:start-->
+## References
+
+- [[0007-management-and-control-api]]: the two layers, and the manager's
+  three properties
+- [[0011-one-process-per-vm]]: one VM for each VMM process
+- [[0010-guest-isolation-jailer]], [[0008-observability-and-metrics-via-rondo]]:
+  what the manager leaves room for
+- DESIGN-0006 and IMPL-0006, `0006-vm-definition-and-control-socket.md`:
+  the VMM's definition and socket
+- `connectrpc/connect-rust`, and the `connectrpc` crate's documentation
+  for `Server::serve_connection` and `Http2Connection::connect_unix`
+- Connect RFC 007, the Rust implementation
+- libvirt: `virpidfile.c` (checking a pid against its executable),
+  `qemu_process.c` (reconnecting to running guests), `libvirtd.service`
+- containerd's `runtime-v2` document, and `containerd.service`
+- flintlock: `infrastructure/microvm/firecracker/` and `pkg/process`
+- Firecracker: `docs/jailer.md` and `docs/prod-host-setup.md`
+- Incus: "Daemon behavior" and "Database" in its documentation
+- systemd: `systemd.kill(5)`, `systemd.scope(5)`, `systemd-run(1)`
+- `pidfd_open(2)`, `proc_pid_stat(5)`
+
+<!--docz:references:end-->

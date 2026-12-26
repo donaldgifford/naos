@@ -111,6 +111,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - What a VM owns and what gives it back
 - The two rules, the states, and what Phase 4 found
 - What a failed VM leads to under each rule
+- Design the naos manager
 
 ### Testing
 

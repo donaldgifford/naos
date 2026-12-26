@@ -14,6 +14,8 @@ created: 2026-07-05
 **Date:** 2026-07-05
 
 <!--toc:start-->
+<!-- markdownlint-capture -->
+<!-- markdownlint-disable MD013 -->
 - [Overview](#overview)
 - [Goals and Non-Goals](#goals-and-non-goals)
   - [Goals](#goals)
@@ -36,6 +38,7 @@ created: 2026-07-05
   - [3. Write durability policy](#3-write-durability-policy)
   - [4. Host I/O engine for network-backed storage](#4-host-io-engine-for-network-backed-storage)
 - [References](#references)
+<!-- markdownlint-restore -->
 <!--toc:end-->
 
 ## Overview
