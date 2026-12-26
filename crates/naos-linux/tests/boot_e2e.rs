@@ -890,6 +890,113 @@ fn keys_typed_at_a_paused_guest_wait_for_resume() {
     assert!(!socket.exists());
 }
 
+// A reusable VMM on a terminal has the terminal in raw mode for as long as
+// a guest runs and no longer: between two VMs, and at the end, the
+// terminal is as naos found it.
+#[test]
+fn a_reusable_naos_leaves_the_terminal_as_it_found_it_between_vms() {
+    let kernel = kernel_path();
+    let initramfs = busybox_initramfs_path();
+    if !kvm_accessible() || !kernel.exists() || !initramfs.exists() {
+        eprintln!(
+            "skipping boot_e2e: needs /dev/kvm access, a kernel at {}, and an initramfs at {}",
+            kernel.display(),
+            initramfs.display()
+        );
+        return;
+    }
+    let socket = std::env::temp_dir().join(format!("naos-{}-reusable.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+    let flags = [
+        "--initramfs",
+        initramfs.to_str().unwrap(),
+        "--api-socket",
+        socket.to_str().unwrap(),
+        "--reusable",
+    ];
+    let mut console = Console::boot(&kernel, &flags);
+    let cooked = console.at_start;
+    let ctl = |words: &[&str]| {
+        let ctl = Command::new(env!("CARGO_BIN_EXE_naos-linux"))
+            .args(["ctl", "--api-socket", socket.to_str().unwrap()])
+            .args(words)
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(ctl.status.success(), "{words:?}: {ctl:?}");
+        String::from_utf8_lossy(&ctl.stdout).into_owned()
+    };
+    let wait_for_state = |console: &mut Console, state: &str| {
+        let wanted = format!("\"state\": \"{state}\"");
+        while !ctl(&["info"]).contains(&wanted) {
+            if Instant::now() > console.deadline {
+                console.fail(&format!("the VM never became {state}"));
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+    };
+
+    console.wait_for("built-in shell");
+    console.wait_for("# ");
+    assert_ne!(terminal_settings(&console.terminal), cooked);
+
+    // The guest turns itself off. naos stays, and gives the terminal back.
+    console.type_keys(b"poweroff -f\r");
+    wait_for_state(&mut console, "stopped");
+    assert!(console.naos.try_wait().unwrap().is_none());
+    assert_eq!(terminal_settings(&console.terminal), cooked);
+
+    // A second VM on the same terminal takes it again.
+    let definition = std::path::PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("reusable.json");
+    let json = serde_json::json!({ "kernel": kernel, "initramfs": initramfs });
+    std::fs::write(&definition, json.to_string()).unwrap();
+    ctl(&["delete"]);
+    assert_eq!(terminal_settings(&console.terminal), cooked);
+    ctl(&["create", definition.to_str().unwrap()]);
+    assert_eq!(terminal_settings(&console.terminal), cooked);
+    ctl(&["start"]);
+    console.wait_for("built-in shell");
+    console.wait_for("# ");
+    assert_ne!(terminal_settings(&console.terminal), cooked);
+    console.type_keys(b"echo second-$(uname -r)\r");
+    console.wait_for("second-6.");
+
+    // Across a `reboot`, and across the guest's own reset, the terminal is
+    // the guest's again once it is up, and each new guest can be typed at.
+    ctl(&["reboot"]);
+    console.wait_for("built-in shell");
+    console.wait_for("# ");
+    assert_ne!(terminal_settings(&console.terminal), cooked);
+    console.type_keys(b"echo third-$(uname -r); reboot -f\r");
+    console.wait_for("third-6.");
+    console.wait_for("built-in shell");
+    console.wait_for("# ");
+    wait_for_state(&mut console, "running");
+    assert_ne!(terminal_settings(&console.terminal), cooked);
+    console.type_keys(b"echo fourth-$(uname -r)\r");
+    console.wait_for("fourth-6.");
+
+    // `stop` gives it back too, with naos still there.
+    ctl(&["stop"]);
+    assert_eq!(terminal_settings(&console.terminal), cooked);
+    assert!(console.naos.try_wait().unwrap().is_none());
+
+    // Ctrl-a x ends naos, as it always has, and not only the guest: it is
+    // the way out for whoever is at the terminal.
+    ctl(&["delete"]);
+    ctl(&["create", definition.to_str().unwrap()]);
+    ctl(&["start"]);
+    console.wait_for("built-in shell");
+    console.wait_for("# ");
+    console.type_keys(&[0x01, b'x']);
+    let status = console.wait();
+    if !status.success() {
+        console.fail(&format!("expected a clean exit, got {status:?}"));
+    }
+    assert_eq!(terminal_settings(&console.terminal), cooked);
+    assert!(!socket.exists());
+}
+
 // Without `--tap` the guest has no network card at all.
 #[test]
 fn a_guest_without_a_tap_has_no_network_card() {

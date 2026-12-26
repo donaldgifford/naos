@@ -59,6 +59,30 @@ Since this record was first written:
 So the need this record tracks has split into two layers, and only the
 first is designed.
 
+> **Layer 1 is built** (IMPL-0006, completed 2026-12-24). What that
+> answers for this record:
+>
+> - **There is a control surface to design the manager against.** A VMM
+>   takes `info`, `pause`, `resume`, `stop`, `create`, `boot`, `reboot`,
+>   `delete` and `shutdown` on a Unix socket, one JSON object per line, and
+>   `naos-linux ctl` is its client. `DEVELOPMENT.md` describes it.
+> - **A VMM can be started before its VM.** Started with a socket and no
+>   definition it waits to be given one, so a manager can start the process,
+>   then describe the VM to it.
+> - **Both lifetimes exist.** One-shot, the default: one VM, and the process
+>   ends with it, so the process's end is the VM's end. Reusable
+>   (`--reusable`): the process outlives its VMs. Which of the two a manager
+>   starts is the manager's design to decide, and nothing here decides it.
+> - **A VMM does not need the manager to keep running.** It has no parent
+>   it talks to: it serves whoever connects to its socket, and ends on a
+>   request, a signal, or (one-shot) its guest's end.
+>
+> Still open, and the manager's design to answer: how a manager finds the
+> VMMs that were running before it started (the socket has no fixed place
+> and `info` carries no name), whether the line protocol is kept or
+> replaced between manager and VMM (question 3), and everything about the
+> manager's own API. The line protocol is not stable and has no version.
+
 ```mermaid
 flowchart TB
     cli["CLI client"] --> mgr

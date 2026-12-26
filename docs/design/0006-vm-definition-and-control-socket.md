@@ -1,7 +1,7 @@
 ---
 id: DESIGN-0006
 title: "VM definition and control socket"
-status: Draft
+status: Implemented
 author: Donald Gifford
 created: 2026-12-24
 ---
@@ -202,7 +202,7 @@ sequenceDiagram
     T->>V: set pause flag, kick
     V-->>T: parked
     T-->>C: {"ok": null}
-    C->>T: {"request": "boot"}
+    C->>T: {"request": "start"}
     T-->>C: {"error": "the VM is already running"}
 ```
 
@@ -213,17 +213,48 @@ stateDiagram-v2
     [*] --> Empty: started with only a socket
     [*] --> Running: started with a definition
     Empty --> Created: create
-    Created --> Running: boot
+    Deleted --> Created: create
+    Created --> Running: start
     Running --> Paused: pause
     Paused --> Running: resume
     Running --> Stopped: stop, or the guest stops
     Paused --> Stopped: stop
     Running --> Running: reboot (reusable)
-    Stopped --> Empty: delete (reusable)
+    Created --> Deleted: delete (reusable)
+    Stopped --> Deleted: delete (reusable)
     Stopped --> [*]: one-shot exits
     Empty --> [*]: shutdown
     Stopped --> [*]: shutdown
 ```
+
+> **Changed on 2026-12-24, while Phase 4 was built**, at the author's
+> direction. The four requests that act on a VM are named for what they
+> do, and each has a state for while it is under way and a state for when
+> it is done:
+>
+> | Request | Under way | Done |
+> | --- | --- | --- |
+> | `create` | `creating` | `created` |
+> | `start` (was `boot`) | `starting` | `running` |
+> | `stop` | `stopping` | `stopped` |
+> | `delete` | `deleting` | `deleted` |
+>
+> - `delete` is allowed on a created VM as well as a stopped one. Without
+>   that, a reusable VMM given a definition that could not be started had
+>   no way on but to end.
+> - `deleted` is a state: no VM, and there was one. `empty` is kept for a
+>   VMM that has never had one. Both take `create`.
+> - `info` gains a `status`, `none` or `error`, and the error's text. A VM
+>   that could not be started is `created` with status `error`. The status
+>   returns to `none` when something asked of the VM succeeds.
+> - `info` is answered by the API thread from what the control thread last
+>   reported, and not by the control thread. The control thread does one
+>   thing at a time, so that is the only way the states under way can be
+>   seen. Every other request still waits its turn. The API thread does
+>   not wait for the control thread's answers, or it could not answer
+>   `info` during the requests that have a state under way.
+> - `pause` and `resume` have no state of their own under way, and
+>   `reboot` shows as `stopping` and then `starting`.
 
 | Request | Does | Allowed when |
 | --- | --- | --- |
@@ -231,10 +262,10 @@ stateDiagram-v2
 | `pause` | Stop the vCPU where it is | running |
 | `resume` | Let it go on | paused |
 | `stop` | End the VM, as Ctrl-a x does | running, paused |
-| `create` | Give the VMM a definition | empty |
-| `boot` | Start the created VM | created |
+| `create` | Give the VMM a definition | empty, deleted |
+| `start` | Start the created VM | created |
 | `reboot` | Stop the guest and start it from its definition | reusable; running, paused |
-| `delete` | Forget the stopped VM | reusable; stopped |
+| `delete` | Forget the VM | reusable; created, stopped |
 | `shutdown` | End the process, stopping the VM first | always |
 
 A request made in the wrong state is an error and changes nothing.
@@ -328,7 +359,7 @@ Starting with neither a definition nor a socket is an error.
 A client, so that nobody has to write JSON to a socket by hand:
 
 ```text
-naos-linux ctl --api-socket <PATH> info|pause|resume|stop|boot|reboot|delete|shutdown
+naos-linux ctl --api-socket <PATH> info|pause|resume|stop|start|reboot|delete|shutdown
 naos-linux ctl --api-socket <PATH> create <FILE>
 ```
 
@@ -363,7 +394,13 @@ struct NetConfig {
 
 enum ConsoleConfig { Stdio, File(PathBuf) }
 
-enum VmState { Empty, Created, Running, Paused, Stopped }
+enum VmState {
+    Empty,
+    Creating, Created,
+    Starting, Running, Paused,
+    Stopping, Stopped,
+    Deleting, Deleted,
+}
 ```
 
 The same definition as a file:
@@ -432,7 +469,7 @@ existing flag working.
    `resume`, `stop`, `shutdown`, and the `ctl` client.
 3. **Teardown.** `Vm` can be dropped and built again in one process. The
    leak test. Nothing a user can see changes.
-4. **Reusable.** `--reusable`, `create`, `boot`, `reboot`, `delete`,
+4. **Reusable.** `--reusable`, `create`, `start`, `reboot`, `delete`,
    starting empty, and a guest's reset that boots it again.
 
 Phase 3 is the one whose size is least known. If it turns out that some

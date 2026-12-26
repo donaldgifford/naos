@@ -39,6 +39,6 @@ docz create design "Your Design Title"
 | DESIGN-0003 | virtio-mmio device model | Implemented | 2026-07-05 | Donald Gifford | [0003-virtio-mmio-device-model.md](0003-virtio-mmio-device-model.md) |
 | DESIGN-0004 | Block storage via virtio-blk | Implemented | 2026-07-05 | Donald Gifford | [0004-block-storage-via-virtio-blk.md](0004-block-storage-via-virtio-blk.md) |
 | DESIGN-0005 | Guest networking and SSH | Implemented | 2026-07-05 | Donald Gifford | [0005-guest-networking-and-ssh.md](0005-guest-networking-and-ssh.md) |
-| DESIGN-0006 | VM definition and control socket | Draft | 2026-12-24 | Donald Gifford | [0006-vm-definition-and-control-socket.md](0006-vm-definition-and-control-socket.md) |
+| DESIGN-0006 | VM definition and control socket | Implemented | 2026-12-24 | Donald Gifford | [0006-vm-definition-and-control-socket.md](0006-vm-definition-and-control-socket.md) |
 <!-- markdownlint-restore -->
 <!-- END DOCZ AUTO-GENERATED -->

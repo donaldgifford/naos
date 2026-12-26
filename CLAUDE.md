@@ -22,9 +22,11 @@ lints; crates live under `crates/`.
   requires, and `RunningVm` is its threads, with `pause`, `resume` and `join`.
   `boot.rs` writes the boot structures and registers, `vcpu.rs` runs the exit
   loop on the vCPU thread, and `event_loop.rs` runs the epoll loop that serves
-  the devices on its own thread. `control.rs` is the main thread: it starts
-  the VM, waits on an epoll set for the guest to stop, a signal or a request,
-  and decides what the process does. `api.rs` is the thread that serves the
+  the devices on its own thread. `control.rs` is the main thread: it holds
+  the VM the process has, if it has one, waits on an epoll set for the guest
+  to stop, a signal or a request, and decides what the process does under its
+  rule: one-shot, one VM and the process ends with it, or `--reusable`, the
+  process outlives its VMs. `api.rs` is the thread that serves the
   control socket (`--api-socket`), `protocol.rs` is what is said on it and
   which requests are allowed in which state, `signals.rs` turns `SIGTERM` and
   `SIGINT` into an orderly end, and the `ctl` subcommand is the client.

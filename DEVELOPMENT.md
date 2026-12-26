@@ -476,13 +476,17 @@ $naos ctl --api-socket /tmp/naos.sock resume
 $naos ctl --api-socket /tmp/naos.sock stop
 ```
 
-| Request    | What it does                                                    |
-| ---------- | --------------------------------------------------------------- |
-| `info`     | Prints the VM's state (`running` or `paused`) and its definition |
-| `pause`    | Stops the guest where it is                                     |
-| `resume`   | Lets a paused guest go on                                       |
-| `stop`     | Ends the VM, as pulling its plug would                          |
-| `shutdown` | Ends naos, stopping the VM first                                |
+| Request         | What it does                                                    |
+| --------------- | --------------------------------------------------------------- |
+| `info`          | Prints the VM's state and status, naos's rule, the definition   |
+| `pause`         | Stops the guest where it is                                     |
+| `resume`        | Lets a paused guest go on                                       |
+| `stop`          | Ends the VM, as pulling its plug would                          |
+| `create <FILE>` | Gives a naos that has no VM the definition in `FILE`            |
+| `start`         | Starts the VM that was created                                  |
+| `reboot`        | Stops the guest and starts it again (`--reusable` only)         |
+| `delete`        | Forgets a VM that is not running (`--reusable` only)            |
+| `shutdown`      | Ends naos, stopping the VM first                                |
 
 `ctl` exits with status 0 when the request was done, and with 1 and the reason
 on standard error when it was refused (`resume` of a guest that is not paused,
@@ -495,8 +499,8 @@ arrives for its network card waits in the tap, and what is typed at its console
 waits too. That includes Ctrl-a x: a paused guest is resumed or stopped with
 `ctl`, or naos is ended with a signal. `stop` is not a request to the
 guest: nothing in the guest is told, and what it had not written to its disk
-is lost, as with a power cut. naos runs one VM, so `stop` ends naos too, and
-today differs from `shutdown` in name only.
+is lost, as with a power cut. `reboot` is the same and then a start: the guest
+is not asked, it is stopped and started again from its definition.
 
 The socket's file can be opened by you alone, and whoever can open it controls
 the VM. naos removes it when it ends, whichever way that is: a request, the
@@ -516,6 +520,128 @@ $ printf '{"request": "pause"}\n{"request": "pause"}\n' | nc -U /tmp/naos.sock
 {"ok":null}
 {"error":"the VM is already paused"}
 ```
+
+### One VM, or one after another
+
+What naos does when its VM ends is a rule it is started with, and `info`
+reports it.
+
+**One-shot** is the default, and is what naos has always done: the process
+runs one VM and ends when the VM does, whether the guest reset, halted, or was
+stopped with `stop`. It takes one VM in its life. `reboot` and `delete` are
+refused, and so is a second `create`. Use it when something else decides what
+runs next: a shell, a test, a supervisor that starts a new process for each
+VM. A process that ends with its guest is also the one whose exit status says
+how the guest did.
+
+**Reusable** is `--reusable`, and needs `--api-socket`, since such a naos
+ends only when it is told to:
+
+```bash
+just run --config vm.json --console file:/tmp/guest.log \
+  --api-socket /tmp/naos.sock --reusable &
+```
+
+- A guest that resets (`reboot` in the guest, or a panic with `panic=1`) is
+  booted again from the same definition, in the same process. So is one that
+  is sent `ctl reboot`. Each boot is a new VM: new memory, the devices made
+  again, the same disk image and tap.
+- A guest that halts (`poweroff`) leaves a stopped VM. So does `ctl stop`.
+  naos is still there, and `info` still shows the definition.
+- A stopped VM is not started again. `delete` forgets it, and then `create`
+  gives naos another definition, which need not be the same, and `start`
+  starts it.
+- naos ends on `shutdown`, on `SIGTERM` or `SIGINT`, and on Ctrl-a x when the
+  guest's console is the terminal. Ctrl-a x is the way out for whoever is at
+  the terminal, so it ends naos and not only the guest.
+- naos also ends, with an error, if a VM fails: one of its threads hit
+  something naos does not handle. That is a fault in naos or the host and
+  not a guest stopping, and it is not hidden behind a stopped VM.
+
+Use it when the process is worth keeping: its socket path and its process id
+stay the same across the guest's reboots, and whatever started it does not
+have to notice a reboot and start it again.
+
+Under either rule naos can be started with no VM: give it `--api-socket` and
+neither `--kernel` nor `--config`, and it waits.
+
+```bash
+just run --api-socket /tmp/naos.sock --reusable &
+
+naos=target/debug/naos-linux
+$naos ctl --api-socket /tmp/naos.sock info            # "state": "empty"
+$naos ctl --api-socket /tmp/naos.sock create vm.json  # "created"
+$naos ctl --api-socket /tmp/naos.sock start           # "running"
+$naos ctl --api-socket /tmp/naos.sock stop            # "stopped"
+$naos ctl --api-socket /tmp/naos.sock delete          # "deleted"
+```
+
+`ctl create` reads the file and sends the definition, and naos checks it; the
+paths in it are opened by naos at `start`, from the directory naos was started
+in, so absolute paths are the safe ones. A definition whose console is the
+terminal means the terminal naos was started on. That terminal is in raw mode
+only while a guest runs: between two VMs it is as naos found it.
+
+The requests that act on a VM are `create`, `start`, `stop` and `delete`, and
+each has a state it leads to and a state for while it is under way:
+
+| Request  | While it is under way | When it is done |
+| -------- | --------------------- | --------------- |
+| `create` | `creating`            | `created`       |
+| `start`  | `starting`            | `running`       |
+| `stop`   | `stopping`            | `stopped`       |
+| `delete` | `deleting`            | `deleted`       |
+
+```mermaid
+stateDiagram-v2
+    [*] --> empty: started with no VM
+    [*] --> running: started with a VM
+    empty --> created: create
+    deleted --> created: create
+    created --> running: start
+    running --> paused: pause
+    paused --> running: resume
+    running --> stopped: stop, or the guest halts
+    paused --> stopped: stop
+    running --> running: reboot, or the guest resets (reusable)
+    paused --> running: reboot (reusable)
+    created --> deleted: delete (reusable)
+    stopped --> deleted: delete (reusable)
+```
+
+`empty` and `deleted` both mean that there is no VM, and both take `create`:
+`deleted` says that there was one. A one-shot naos ends where the diagram says
+`stopped`. A request the diagram has no arrow for is refused with the reason,
+and changes nothing.
+
+`info` is answered at once, even while naos is busy with another request, so
+it is how to see one of the states in the middle column: `starting` while a
+kernel is read into a new guest's memory, `stopping` while a VM's threads
+finish. `creating` and `deleting` are over as soon as they begin. Any other
+request waits its turn behind the one under way.
+
+Beside the state, `info` gives a `status`: `none`, or `error` with the reason
+in `error`, when the last thing asked of the VM was tried and failed. The
+state is then the one the failure left:
+
+```console
+$ naos-linux ctl --api-socket /tmp/naos.sock start
+Error: Failed to open kernel file /srv/vmlinux
+$ naos-linux ctl --api-socket /tmp/naos.sock info
+{
+  "state": "created",
+  "status": "error",
+  "error": "Failed to open kernel file /srv/vmlinux",
+  ...
+```
+
+- A `start` that fails leaves the VM `created`. Put right what it complained
+  of and `start` again, or `delete` it and `create` another.
+- A `reboot` whose start fails has already stopped the VM, which is then
+  `stopped`, and its error says so. So is a guest that reset and could not be
+  started again.
+- The status goes back to `none` when something asked of the VM succeeds. A
+  request that was refused for the state the VM is in does not change it.
 
 ## When it doesn't work
 

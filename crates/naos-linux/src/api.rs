@@ -2,13 +2,23 @@
 //!
 //! The thread owns the listening socket and every connection. It reads
 //! what clients send, cuts it into lines, and hands each request to the
-//! control thread: down a channel, together with a channel for the answer,
-//! and then a write to an eventfd that the control loop waits on. It waits
-//! for the answer and writes it back.
+//! control thread: down a channel, together with where the answer goes
+//! ([`Reply`]), and then a write to an eventfd that the control loop waits
+//! on. When the answer comes back it writes it to the client that asked.
 //!
 //! So the control thread never touches a socket, and a client that is slow,
 //! silent or gone cannot hold it up. The control thread handles one request
 //! at a time, in the order they arrive.
+//!
+//! This thread does not wait for the control thread either. A client whose
+//! request is with the control thread is left alone until the answer
+//! comes, so that one client's requests are answered in the order it made
+//! them, and the others are served meanwhile.
+//!
+//! One request does not go to the control thread: `info`. The thread
+//! answers it from what the control thread last reported ([`Report`]), so
+//! that a client can ask what a VM is doing while the control thread is
+//! busy doing it: starting it, say.
 //!
 //! Who may connect is who may open the socket's file, which is made with
 //! mode `0600`.
@@ -21,6 +31,7 @@ use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt}
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -28,7 +39,34 @@ use anyhow::{Context, Result, bail};
 use vmm_sys_util::epoll::{ControlOperation, Epoll, EpollEvent, EventSet};
 use vmm_sys_util::eventfd::EventFd;
 
-use crate::protocol::{self, Lines, Request, Response};
+use crate::protocol::{self, Info, Lines, Request, RequestLine, Response};
+
+/// What the control thread last said about its VM. The control thread
+/// writes it at every change, and the API thread reads it to answer `info`.
+#[derive(Debug, Clone)]
+pub struct Report(Arc<Mutex<Info>>);
+
+impl Report {
+    /// A report that starts as `info`.
+    pub fn new(info: Info) -> Self {
+        Self(Arc::new(Mutex::new(info)))
+    }
+
+    /// Replace what is reported.
+    pub fn set(&self, info: Info) {
+        // Nothing panics with the lock held, and what is in it is whole
+        // either way.
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = info;
+    }
+
+    /// What was last reported.
+    pub fn get(&self) -> Info {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+}
 
 /// The most clients served at once. One more is turned away.
 const MAX_CLIENTS: usize = 32;
@@ -43,17 +81,38 @@ const ACCEPT_RETRY: Duration = Duration::from_millis(10);
 /// What the thread's epoll set says woke it.
 const LISTENER: u64 = 0;
 const STOP: u64 = 1;
+const ANSWER: u64 = 2;
 /// A connection's number is this or more.
-const FIRST_CLIENT: u64 = 2;
+const FIRST_CLIENT: u64 = 3;
 
 /// A request on its way to the control thread, with where to send the
 /// answer.
 pub struct Call {
     /// What a client asked for.
-    pub request: Request,
-    /// Where the answer goes. Dropping it without an answer tells the API
-    /// thread that the process is ending.
-    pub reply: Sender<Response>,
+    pub request: RequestLine,
+    /// Where the answer goes.
+    pub reply: Reply,
+}
+
+/// Where the answer to one request goes: back to the API thread, for the
+/// client that asked.
+pub struct Reply {
+    client: u64,
+    answers: Sender<(u64, Response)>,
+    /// Wakes the API thread.
+    answered: EventFd,
+}
+
+impl Reply {
+    /// Give the answer. If the API thread has gone there is nobody to
+    /// give it to, which changes nothing for whoever answers.
+    pub fn send(self, response: Response) {
+        if self.answers.send((self.client, response)).is_ok() {
+            // The write fails only when the counter is at its maximum,
+            // and then the thread is being woken anyway.
+            let _ = self.answered.write(1);
+        }
+    }
 }
 
 /// The control socket, and the thread that serves it.
@@ -73,8 +132,9 @@ pub struct Api {
 }
 
 impl Api {
-    /// Make the socket at `path` and start serving it.
-    pub fn start(path: &Path) -> Result<Self> {
+    /// Make the socket at `path` and start serving it. `info` is answered
+    /// from `report`.
+    pub fn start(path: &Path, report: Report) -> Result<Self> {
         let (listener, file) = bind(path)?;
         listener
             .set_nonblocking(true)
@@ -88,6 +148,7 @@ impl Api {
             stop.try_clone().context("Failed to clone an eventfd")?,
             sender,
             pending.try_clone().context("Failed to clone an eventfd")?,
+            report,
         )?;
         let thread = thread::Builder::new()
             .name("api".to_owned())
@@ -221,6 +282,9 @@ fn bind(path: &Path) -> Result<(UnixListener, SocketFile)> {
 struct Client {
     stream: UnixStream,
     lines: Lines,
+    /// One of its requests is with the control thread. Nothing more is
+    /// read from it until the answer comes.
+    waiting: bool,
 }
 
 /// Whether to go on serving a client, or the whole socket.
@@ -240,6 +304,11 @@ struct Server {
     stop: EventFd,
     calls: Sender<Call>,
     pending: EventFd,
+    /// Answers from the control thread, and what it writes after each.
+    answers: Receiver<(u64, Response)>,
+    answer_sender: Sender<(u64, Response)>,
+    answered: EventFd,
+    report: Report,
     clients: HashMap<u64, Client>,
     next_client: u64,
 }
@@ -250,9 +319,16 @@ impl Server {
         stop: EventFd,
         calls: Sender<Call>,
         pending: EventFd,
+        report: Report,
     ) -> Result<Self> {
         let epoll = Epoll::new().context("Failed to create the API thread's epoll")?;
-        for (fd, token) in [(listener.as_raw_fd(), LISTENER), (stop.as_raw_fd(), STOP)] {
+        let answered = EventFd::new(libc::EFD_NONBLOCK).context("Failed to create an eventfd")?;
+        let (answer_sender, answers) = mpsc::channel();
+        for (fd, token) in [
+            (listener.as_raw_fd(), LISTENER),
+            (stop.as_raw_fd(), STOP),
+            (answered.as_raw_fd(), ANSWER),
+        ] {
             epoll
                 .ctl(
                     ControlOperation::Add,
@@ -267,6 +343,10 @@ impl Server {
             stop,
             calls,
             pending,
+            answers,
+            answer_sender,
+            answered,
+            report,
             clients: HashMap::new(),
             next_client: FIRST_CLIENT,
         })
@@ -289,6 +369,11 @@ impl Server {
                         return;
                     }
                     LISTENER => self.accept(),
+                    ANSWER => {
+                        if self.deliver() == Next::Stop {
+                            return;
+                        }
+                    }
                     client => {
                         if self.serve(client) == Next::Stop {
                             return;
@@ -327,76 +412,154 @@ impl Server {
                 .ctl(ControlOperation::Add, stream.as_raw_fd(), watch)
                 .is_ok()
             {
-                let lines = Lines::default();
-                self.clients.insert(token, Client { stream, lines });
+                let client = Client {
+                    stream,
+                    lines: Lines::default(),
+                    waiting: false,
+                };
+                self.clients.insert(token, client);
             }
         }
     }
 
-    /// Read what a client has sent and answer every whole line of it.
+    /// Read what a client has sent and answer what can be answered.
     fn serve(&mut self, token: u64) -> Next {
-        let Some(client) = self.clients.get_mut(&token) else {
+        match self.clients.get(&token) {
             // Closed earlier in this batch of events.
-            return Next::Continue;
-        };
+            None => return Next::Continue,
+            // Nothing is read from a client that is waiting, so this is
+            // its connection ending. Its answer, when it comes, is dropped.
+            Some(client) if client.waiting => {
+                self.clients.remove(&token);
+                return Next::Continue;
+            }
+            Some(_) => {}
+        }
         let mut next = Next::Continue;
         let mut buffer = [0_u8; 4096];
         while next == Next::Continue {
+            let Some(client) = self.clients.get_mut(&token) else {
+                break;
+            };
+            if client.waiting {
+                break;
+            }
             match client.stream.read(&mut buffer) {
                 // The client has gone. Half a line, if it left one, goes
                 // with it.
                 Ok(0) => next = Next::Close,
                 Ok(read) => {
                     client.lines.push(&buffer[..read]);
-                    next = answer_lines(client, &self.calls, &self.pending);
+                    next = self.answer_lines(token);
                 }
                 Err(error) if error.kind() == ErrorKind::WouldBlock => break,
                 Err(error) if error.kind() == ErrorKind::Interrupted => {}
                 Err(_) => next = Next::Close,
             }
         }
+        self.settle(token, next)
+    }
+
+    /// Write the control thread's answers to the clients that asked, and
+    /// go on with what each of them sent after.
+    fn deliver(&mut self) -> Next {
+        let _ = self.answered.read();
+        while let Ok((token, response)) = self.answers.try_recv() {
+            let Some(client) = self.clients.get_mut(&token) else {
+                // It left before its answer came.
+                continue;
+            };
+            client.waiting = false;
+            let next = if send(&mut client.stream, &response).is_err() {
+                Next::Close
+            } else {
+                self.answer_lines(token)
+            };
+            if self.settle(token, next) == Next::Stop {
+                return Next::Stop;
+            }
+        }
+        Next::Continue
+    }
+
+    /// After a client has been served: forget it if it is to be closed,
+    /// and otherwise listen to it only if it is not waiting for an answer.
+    fn settle(&mut self, token: u64, next: Next) -> Next {
         if next == Next::Close {
             // Closing the stream takes it out of the epoll set.
             self.clients.remove(&token);
             return Next::Continue;
         }
+        if let Some(client) = self.clients.get(&token) {
+            let listen = if client.waiting {
+                EventSet::empty()
+            } else {
+                EventSet::IN
+            };
+            let watch = EpollEvent::new(listen, token);
+            if self
+                .epoll
+                .ctl(ControlOperation::Modify, client.stream.as_raw_fd(), watch)
+                .is_err()
+            {
+                self.clients.remove(&token);
+            }
+        }
         next
     }
-}
 
-/// Answer every whole line a client has sent so far.
-fn answer_lines(client: &mut Client, calls: &Sender<Call>, pending: &EventFd) -> Next {
-    loop {
-        let response = match client.lines.next_line() {
-            Ok(None) => return Next::Continue,
-            Ok(Some(line)) => match protocol::parse(&line) {
-                Ok(request) => match call(request, calls, pending) {
-                    Some(response) => response,
-                    None => return Next::Stop,
+    /// Answer every whole line a client has sent so far, up to the first
+    /// that has to go to the control thread.
+    fn answer_lines(&mut self, token: u64) -> Next {
+        let Some(client) = self.clients.get_mut(&token) else {
+            return Next::Continue;
+        };
+        loop {
+            let response = match client.lines.next_line() {
+                Ok(None) => return Next::Continue,
+                Ok(Some(line)) => match protocol::parse(&line) {
+                    // Answered here. The control thread has reported every
+                    // change it made before it answered the request that
+                    // asked for it, so this is never behind an answer
+                    // already given.
+                    Ok(RequestLine {
+                        request: Request::Info,
+                        ..
+                    }) => Response::Ok(Some(self.report.get())),
+                    Ok(request) => {
+                        let Ok(answered) = self.answered.try_clone() else {
+                            return Next::Close;
+                        };
+                        let reply = Reply {
+                            client: token,
+                            answers: self.answer_sender.clone(),
+                            answered,
+                        };
+                        // The control thread has gone only when the
+                        // process is ending.
+                        if self.calls.send(Call { request, reply }).is_err() {
+                            return Next::Stop;
+                        }
+                        // The write fails only when the counter is at its
+                        // maximum, and then the control loop is being
+                        // woken anyway.
+                        let _ = self.pending.write(1);
+                        client.waiting = true;
+                        return Next::Continue;
+                    }
+                    Err(why) => Response::Error(why),
                 },
-                Err(why) => Response::Error(why),
-            },
-            Err(protocol::TooLong) => {
-                let why = format!("a line is longer than {} bytes", protocol::MAX_LINE);
-                let _ = send(&mut client.stream, &Response::Error(why));
+                Err(protocol::TooLong) => {
+                    let why = format!("a line is longer than {} bytes", protocol::MAX_LINE);
+                    let _ = send(&mut client.stream, &Response::Error(why));
+                    return Next::Close;
+                }
+            };
+            if send(&mut client.stream, &response).is_err() {
                 return Next::Close;
             }
-        };
-        if send(&mut client.stream, &response).is_err() {
-            return Next::Close;
         }
     }
-}
-
-/// Hand a request to the control thread and wait for its answer. `None`
-/// when the control thread is gone, which means the process is ending.
-fn call(request: Request, calls: &Sender<Call>, pending: &EventFd) -> Option<Response> {
-    let (reply, answer) = mpsc::channel();
-    calls.send(Call { request, reply }).ok()?;
-    // The write fails only when the counter is at its maximum, and then
-    // the control loop is being woken anyway.
-    let _ = pending.write(1);
-    answer.recv().ok()
 }
 
 /// Write one response. A client that is not reading its answers, so that
@@ -408,6 +571,8 @@ fn send(stream: &mut UnixStream, response: &Response) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use super::{Info, Report};
+    use crate::protocol::{Rule, State, Status};
     use std::io::{BufRead, BufReader, Read, Write};
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::{UnixListener, UnixStream};
@@ -438,7 +603,7 @@ mod tests {
 
     impl Answering {
         fn start(path: &std::path::Path) -> Self {
-            let api = Api::start(path).unwrap();
+            let api = Api::start(path, report()).unwrap();
             let answered = Arc::new(AtomicUsize::new(0));
             let stop = Arc::new(AtomicBool::new(false));
             let thread = {
@@ -448,8 +613,8 @@ mod tests {
                         let _ = api.event().read();
                         while let Some(call) = api.next_call() {
                             answered.fetch_add(1, Ordering::SeqCst);
-                            let answer = Response::Error(format!("{:?}", call.request));
-                            let _ = call.reply.send(answer);
+                            let answer = Response::Error(format!("{:?}", call.request.request));
+                            call.reply.send(answer);
                         }
                         thread::sleep(Duration::from_millis(1));
                     }
@@ -508,6 +673,134 @@ mod tests {
             self.send(format!("{{\"request\": \"{request}\"}}\n").as_bytes());
             self.answer().expect("the connection was closed")
         }
+    }
+
+    /// A report of no VM.
+    fn report() -> Report {
+        Report::new(Info {
+            state: State::Empty,
+            status: Status::None,
+            error: None,
+            rule: Rule::Reusable,
+            config: None,
+        })
+    }
+
+    // `info` is the API thread's own to answer: it is answered while the
+    // control thread is doing something else, here by a control thread
+    // that never takes a request, and it says what was last reported.
+    #[test]
+    fn info_is_answered_without_the_control_thread() {
+        let path = socket_path("info");
+        let report = report();
+        let api = Api::start(&path, report.clone()).unwrap();
+        let mut client = Client::connect(&path);
+        let Response::Ok(Some(info)) = client.ask("info") else {
+            panic!("no info");
+        };
+        assert_eq!(info, report.get());
+        assert_eq!(info.state, State::Empty);
+
+        // A request that does go to the control thread, and that the
+        // control thread is in the middle of: it has taken it and has not
+        // answered. The same client asks for `info` after it.
+        let mut busy = Client::connect(&path);
+        busy.send(b"{\"request\": \"start\"}\n{\"request\": \"info\"}\n");
+        let end = Instant::now() + Duration::from_secs(10);
+        let call = loop {
+            if let Some(call) = api.next_call() {
+                break call;
+            }
+            assert!(Instant::now() < end, "the request never came");
+            thread::sleep(Duration::from_millis(1));
+        };
+        assert_eq!(call.request.request, Request::Start);
+        report.set(Info {
+            state: State::Starting,
+            ..report.get()
+        });
+
+        // Another client is told what is going on, as often as it asks,
+        // and a third that connects meanwhile is too.
+        for _ in 0..3 {
+            let Response::Ok(Some(info)) = client.ask("info") else {
+                panic!("no info");
+            };
+            assert_eq!(info.state, State::Starting);
+        }
+        let Response::Ok(Some(info)) = Client::connect(&path).ask("info") else {
+            panic!("no info");
+        };
+        assert_eq!(info.state, State::Starting);
+
+        // The client whose request is under way gets its answers in the
+        // order it asked: the `info` it sent second waits for the first,
+        // and says what was so after it.
+        report.set(Info {
+            state: State::Running,
+            ..report.get()
+        });
+        call.reply.send(Response::Ok(None));
+        assert_eq!(busy.answer(), Some(Response::Ok(None)));
+        let Some(Response::Ok(Some(info))) = busy.answer() else {
+            panic!("no info");
+        };
+        assert_eq!(info.state, State::Running);
+
+        // That was the only request the control thread was sent.
+        assert!(api.next_call().is_none());
+        drop(api);
+        assert!(!path.exists());
+    }
+
+    // A client with a request under way that sends more, and then leaves,
+    // costs nothing: what it sent is not read until its answer comes, and
+    // its answer is dropped.
+    #[test]
+    fn a_client_waiting_for_an_answer_is_not_read_and_may_leave() {
+        let path = socket_path("waiting");
+        let api = Api::start(&path, report()).unwrap();
+        let mut busy = Client::connect(&path);
+        busy.send(b"{\"request\": \"pause\"}\n");
+        let end = Instant::now() + Duration::from_secs(10);
+        let call = loop {
+            if let Some(call) = api.next_call() {
+                break call;
+            }
+            assert!(Instant::now() < end, "the request never came");
+            thread::sleep(Duration::from_millis(1));
+        };
+        // Three more while it waits: none reaches the control thread yet.
+        busy.send(b"{\"request\": \"resume\"}\n{\"request\": \"stop\"}\n");
+        thread::sleep(Duration::from_millis(50));
+        assert!(api.next_call().is_none());
+
+        // The first is answered, and the next goes on.
+        call.reply.send(error("first"));
+        assert_eq!(busy.answer(), Some(error("first")));
+        let end = Instant::now() + Duration::from_secs(10);
+        let call = loop {
+            if let Some(call) = api.next_call() {
+                break call;
+            }
+            assert!(Instant::now() < end, "the second request never came");
+            thread::sleep(Duration::from_millis(1));
+        };
+        assert_eq!(call.request.request, Request::Resume);
+
+        // It leaves with that one unanswered. The answer goes nowhere, the
+        // third request is never sent, and others are served as before.
+        drop(busy);
+        thread::sleep(Duration::from_millis(50));
+        call.reply.send(error("second"));
+        thread::sleep(Duration::from_millis(50));
+        assert!(api.next_call().is_none());
+        assert!(matches!(
+            Client::connect(&path).ask("info"),
+            Response::Ok(Some(_))
+        ));
+        drop(api);
+        assert!(!path.exists());
     }
 
     fn error(text: &str) -> Response {
@@ -626,9 +919,9 @@ mod tests {
 
         // Three in one write.
         client.send(
-            b"{\"request\": \"info\"}\n{\"request\": \"stop\"}\n{\"request\": \"shutdown\"}\n",
+            b"{\"request\": \"resume\"}\n{\"request\": \"stop\"}\n{\"request\": \"shutdown\"}\n",
         );
-        for expected in ["Info", "Stop", "Shutdown"] {
+        for expected in ["Resume", "Stop", "Shutdown"] {
             assert_eq!(client.answer(), Some(error(expected)));
         }
         // One in three writes.
@@ -653,7 +946,7 @@ mod tests {
         assert!(why.starts_with("not a request: "), "{why}");
         // It never reached the control thread, and the next one does.
         assert_eq!(control.answered(), 0);
-        assert_eq!(client.ask("info"), error("Info"));
+        assert_eq!(client.ask("resume"), error("Resume"));
         assert_eq!(control.answered(), 1);
         control.finish();
     }
@@ -687,7 +980,7 @@ mod tests {
         }
         // What followed the long line was not taken for a request, and
         // other clients are served.
-        assert_eq!(Client::connect(&path).ask("info"), error("Info"));
+        assert_eq!(Client::connect(&path).ask("resume"), error("Resume"));
         assert_eq!(control.answered(), 1);
         control.finish();
     }
@@ -705,7 +998,7 @@ mod tests {
         drop(hasty);
 
         let mut client = Client::connect(&path);
-        assert_eq!(client.ask("info"), error("Info"));
+        assert_eq!(client.ask("resume"), error("Resume"));
         // The half request was never one. The hasty one may have been
         // answered to nobody.
         assert!(
@@ -727,7 +1020,7 @@ mod tests {
         half.send(b"{\"request\": ");
         // Others are served meanwhile, and the socket closes promptly with
         // all of them still connected: `finish` checks how long that takes.
-        assert_eq!(Client::connect(&path).ask("info"), error("Info"));
+        assert_eq!(Client::connect(&path).ask("resume"), error("Resume"));
         control.finish();
         assert!(!path.exists());
         // They see the connection close.
@@ -740,7 +1033,7 @@ mod tests {
         let control = Answering::start(&path);
         let mut clients: Vec<Client> = (0..MAX_CLIENTS).map(|_| Client::connect(&path)).collect();
         for client in &mut clients {
-            assert_eq!(client.ask("info"), error("Info"));
+            assert_eq!(client.ask("resume"), error("Resume"));
         }
         // One more connects, as the kernel accepts for the listener, and is
         // closed without an answer.
@@ -770,7 +1063,7 @@ mod tests {
     #[test]
     fn dropping_the_socket_with_requests_unanswered_closes_them() {
         let path = socket_path("unanswered");
-        let api = Api::start(&path).unwrap();
+        let api = Api::start(&path, report()).unwrap();
         let mut client = Client::connect(&path);
         client.send(b"{\"request\": \"pause\"}\n{\"request\": \"resume\"}\n");
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -781,7 +1074,7 @@ mod tests {
             assert!(Instant::now() < deadline, "no request arrived");
             thread::sleep(Duration::from_millis(1));
         };
-        assert_eq!(taken.request, Request::Pause);
+        assert_eq!(taken.request.request, Request::Pause);
 
         let dropper = thread::spawn(move || drop(api));
         thread::sleep(Duration::from_millis(50));
