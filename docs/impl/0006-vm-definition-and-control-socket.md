@@ -398,38 +398,93 @@ least known. One pull request.
 <!--docz:tasks:start-->
 #### Tasks
 
-- [ ] Write down, as a table in this plan's notes, everything a VM owns
+- [x] Write down, as a table in this plan's notes, everything a VM owns
   and what gives it back: guest memory and each holder of a reference to
   it, the KVM VM and vCPU descriptors, the eventfds registered with KVM,
   the tap, the disk image, the `io_uring` and its buffers, the direct-I/O
   buffers, the serial port's eventfds, the halt-check timer, both threads,
   the event loop's epoll descriptor, and the console file.
-- [ ] Make `Vm` the owner of all of it, so that dropping a joined `Vm` is
+- [x] Make `Vm` the owner of all of it, so that dropping a joined `Vm` is
   the whole teardown. Fix the order of the fields where it matters, and
   say why in a comment, as `Vmm` does now.
-- [ ] Check that `UringEngine`'s drain on drop cannot wait for ever on a
+- [x] Check that `UringEngine`'s drain on drop cannot wait for ever on a
   request the guest will never complete, with a test.
-- [ ] Check that closing the VM descriptor releases KVM's hold on the
+- [x] Check that closing the VM descriptor releases KVM's hold on the
   irqfds and ioeventfds, and that nothing needs undoing by hand.
-- [ ] Keep outside the VM what must survive it: the control socket, the
+- [x] Keep outside the VM what must survive it: the control socket, the
   terminal's saved settings, the signal handlers.
-- [ ] Add a hidden flag, `--test-rebuilds <N>` (open question 7): when the
+- [x] Add a hidden flag, `--test-rebuilds <N>` (open question 7): when the
   guest resets, build the VM again from the same definition, up to N
   times. It is the only way to reach the new path in this phase.
-- [ ] A leak test: a guest that reboots itself runs under
+- [x] A leak test: a guest that reboots itself runs under
   `--test-rebuilds 20`, and the test reads `/proc/<pid>/fd`,
   `/proc/<pid>/task` and the mapped size from `/proc/<pid>/statm` after
   the first boot and after the twentieth. They must be equal.
-- [ ] Run the leak test with a disk on each engine and cache mode, with a
+  *As built:* after the second and after the twentieth, each measured
+  while the VM is paused, which is the only moment at which a process is
+  known to hold exactly one whole VM. See the notes below for why the
+  second.
+- [x] Run the leak test with a disk on each engine and cache mode, with a
   network card, and with both.
-- [ ] A guest that writes a file to its disk before each reboot finds it
+- [x] A guest that writes a file to its disk before each reboot finds it
   after: the rebuilt VM is a working one.
-- [ ] Deliberately leak one of each kind (a descriptor, a thread, a
+- [x] Deliberately leak one of each kind (a descriptor, a thread, a
   mapping) and check that the leak test fails.
-- [ ] Record in the notes what had to change, and anything that could not
+- [x] Record in the notes what had to change, and anything that could not
   be given back.
 
 <!--docz:tasks:end-->
+
+#### Notes: what a VM owns, and what gives it back
+
+Nothing had to change in how a VM is taken apart. `RunningVm` already
+joined its threads before its fields dropped, for Phase 2, and every
+resource below was already owned by something that a joined VM drops.
+What changed is in `control.rs`: the VM is built inside a loop, and what
+must outlive it is made before the loop.
+
+| Resource | Owner | What gives it back |
+| --- | --- | --- |
+| Guest memory (one mapping) | An `Arc`: `RunningVm`, the vCPU thread, and each device's queues | The last holder dropping: the vCPU thread when it ends, the devices with their transports, `RunningVm` last |
+| KVM VM descriptor | `RunningVm` | Dropped after `Drop` has joined both threads |
+| KVM vCPU descriptor and its `kvm_run` mapping | The vCPU thread | The thread ending |
+| `/dev/kvm` descriptor | `RunningVm` | Dropped after the VM descriptor |
+| Eventfds registered with KVM (a kick for each queue, an interrupt for each device) | Each device's `QueueNotifier`, on the event-loop thread | The thread ending. KVM's own hold on them goes when the VM descriptor closes: nothing is deregistered by hand |
+| Serial port's interrupt eventfd | The serial device, an `Arc` held by the vCPU thread and the stdin subscriber | Both threads ending |
+| Console file | The serial device | With the serial device |
+| Tap descriptor | The network device, in its transport | The last `Arc` of the transport: the bus (vCPU thread), the notifier (event-loop thread), `RunningVm` |
+| Disk image descriptor | The disk device, in its transport | As the tap |
+| `io_uring`, its eventfd and its buffers | The disk's engine | `UringEngine`'s `Drop`, which waits for the kernel to finish what is in flight first. That is the kernel finishing a read or a write of a file, and never the guest collecting it |
+| Direct-I/O bounce buffers | The disk's engine | With the engine |
+| Halt-check timer | The vCPU thread | `HaltCheck`'s `Drop`, as the thread ends |
+| vCPU thread | `RunningVm` | Stopped and joined by `join`, or by `Drop` |
+| Event-loop thread and its epoll descriptor | `RunningVm` | Told to stop and joined, after the vCPUs |
+| The stop, pause, reset and guest-exit eventfds | `RunningVm` and the threads | With them |
+
+Outside the VM, made once and kept across VMs: the signal thread, the
+control socket and its thread, the exit eventfd, and the terminal's saved
+mode. The handler for the vCPU's kick signal is process-wide, and
+installing it again for each VM changes nothing.
+
+What the leak test showed:
+
+- For every combination of devices, the process holds after twenty VMs
+  the same descriptors (by kind), the same threads (by name) and the same
+  mapped size as after two.
+- After one VM and after two the mapped size differs, by about ninety
+  pages, once: the second VM's threads get their stacks and the allocator
+  settles. So the test compares the second with the twentieth.
+- The kernel's own `io_uring` workers (`iou-wrk-…`) show up as threads of
+  the process. The kernel starts one when a request would block and ends
+  it when the ring's thread ends or after a few idle seconds. They are
+  left out of the count.
+- `kvm-nx-lpage-re`, a kernel thread KVM makes for each VM, is counted,
+  and there is one however many VMs there have been: the VM itself goes.
+- Nothing could not be given back.
+
+What the test cannot see: a leak of less than a page for each VM. A leaked
+descriptor, thread, megabyte and guest memory are each caught; sixteen
+bytes for each VM are not, in twenty VMs.
 
 <!--docz:criteria:start-->
 #### Success Criteria

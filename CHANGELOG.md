@@ -34,6 +34,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Define a VM in one place, from flags or a JSON file
 - Give naos-net.sh a tap name and a host address
 - A control socket, and a VM that pauses, resumes and stops on request
+- Build the VM again in the same process, behind a hidden test flag
 
 ### Bug Fixes
 
@@ -105,6 +106,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - The definition file, a console in a file, and two guests
 - The control socket and its requests
 - What the review and the repeated runs of phase 2 found
+- What a VM owns and what gives it back
 
 ### Testing
 
@@ -122,6 +124,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Observe the disk's engine, its cache mode and the device order
 - Drive a guest through the control socket
 - The guest's clock on both clock sources, writes from four writers, and a paused console
+- Twenty VMs in one process leave it no bigger
 
 ### Miscellaneous Tasks
 

@@ -204,12 +204,6 @@ impl Vm {
         })
     }
 
-    /// Whether the guest's console is the terminal, which whoever starts
-    /// the VM must then have put into raw mode.
-    pub fn console_is_stdio(&self) -> bool {
-        self.console_is_stdio
-    }
-
     /// Start the guest.
     ///
     /// The guest runs on the vCPU thread. The event-loop thread serves the
@@ -281,6 +275,14 @@ impl Vm {
 ///
 /// Dropping it stops the guest and joins the threads. `join` does the same
 /// and says how the guest ended.
+///
+/// Either is the whole teardown: nothing a VM took outlives this. What the
+/// threads own goes as they end (the vCPU descriptor, the halt-check timer,
+/// the event loop's epoll descriptor, the eventfds registered with KVM),
+/// and the devices, with the tap, the disk and its `io_uring`, go with the
+/// last holder of their transport, which is the list here. A process can
+/// then build another VM, and `tests/rebuild_e2e.rs` checks that twenty of
+/// them leave it no bigger.
 ///
 /// The fields drop in declaration order, after `Drop` has joined the
 /// threads: the VM fd, then the guest's memory, then the KVM handle.

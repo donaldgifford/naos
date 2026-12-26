@@ -33,9 +33,7 @@ mod vm;
 use config::{Cidr, ConsoleConfig, DriveConfig, NetConfig, VmConfig};
 use protocol::Request;
 use virtio::block::{CacheMode, EngineKind};
-use virtio::device::VirtioDevice;
 use virtio::net::Mac;
-use virtio::test_device::TestDevice;
 
 /// naos-linux: minimum viable KVM-based hypervisor.
 ///
@@ -144,6 +142,12 @@ struct Args {
     /// Hidden from --help: no guest has a driver for it.
     #[arg(long, hide = true)]
     virtio_test_device: bool,
+
+    /// When the guest resets, build the VM again from the same definition,
+    /// up to N times. Hidden from --help: it is there for the test that a
+    /// VM gives back everything it took.
+    #[arg(long, hide = true, value_name = "N", default_value_t = 0)]
+    test_rebuilds: u32,
 }
 
 /// What naos does other than run a VM.
@@ -258,12 +262,12 @@ fn main() -> Result<()> {
         return control::ctl(api_socket, *request);
     }
     let config = args.config()?;
-
-    let mut extra_devices: Vec<Box<dyn VirtioDevice>> = Vec::new();
-    if args.virtio_test_device {
-        extra_devices.push(Box::new(TestDevice::default()));
-    }
-    control::run(&config, extra_devices, args.api_socket.as_deref())
+    let options = control::Options {
+        api_socket: args.api_socket.as_deref(),
+        test_device: args.virtio_test_device,
+        test_rebuilds: args.test_rebuilds,
+    };
+    control::run(&config, &options)
 }
 
 #[cfg(test)]

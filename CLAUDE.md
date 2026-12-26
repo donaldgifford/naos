@@ -66,7 +66,7 @@ tests whose name contains "page_tables".
 
 Tests that need KVM skip themselves when `/dev/kvm` is not accessible. The e2e
 tests (`tests/boot_e2e.rs`, `tests/block_e2e.rs`, `tests/net_e2e.rs`,
-`tests/config_e2e.rs`, `tests/control_e2e.rs`) also skip
+`tests/config_e2e.rs`, `tests/control_e2e.rs`, `tests/rebuild_e2e.rs`) also skip
 without `testdata/vmlinux`, and some of them without
 `testdata/initramfs.cpio.gz` or `testdata/rootfs.ext4`. The network tests skip
 without the tap `naos-tap0`, the test of two guests without a second tap,
