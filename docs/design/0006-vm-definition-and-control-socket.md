@@ -285,6 +285,7 @@ the rule is about what replacing is allowed.
 | Started with a definition | boots it | boots it |
 | Started with only a socket | waits, empty, for one `create` | waits, empty |
 | The guest stops | process exits | VM is stopped; process stays |
+| A thread of the VM fails | process exits with the error | VM is stopped, status `error`; process stays |
 | The guest resets itself | process exits (open question 6) | guest boots again |
 | A second `create` | refused | allowed after `delete` |
 | `reboot`, `delete` | refused | allowed |

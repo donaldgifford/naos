@@ -554,9 +554,10 @@ just run --config vm.json --console file:/tmp/guest.log \
 - naos ends on `shutdown`, on `SIGTERM` or `SIGINT`, and on Ctrl-a x when the
   guest's console is the terminal. Ctrl-a x is the way out for whoever is at
   the terminal, so it ends naos and not only the guest.
-- naos also ends, with an error, if a VM fails: one of its threads hit
-  something naos does not handle. That is a fault in naos or the host and
-  not a guest stopping, and it is not hidden behind a stopped VM.
+- A VM that fails, because one of its threads hit something naos does not
+  handle, does not end naos either. It leaves a stopped VM, and `info` gives
+  status `error` and what went wrong. A one-shot naos ends with that error
+  and a non-zero status, as it always has.
 
 Use it when the process is worth keeping: its socket path and its process id
 stay the same across the guest's reboots, and whatever started it does not
@@ -640,6 +641,9 @@ $ naos-linux ctl --api-socket /tmp/naos.sock info
 - A `reboot` whose start fails has already stopped the VM, which is then
   `stopped`, and its error says so. So is a guest that reset and could not be
   started again.
+- A VM that failed while it ran is `stopped`. If it is a `stop` or a `reboot`
+  that finds it so, the request is answered with the error, and a `reboot`
+  does not start it again.
 - The status goes back to `none` when something asked of the VM succeeds. A
   request that was refused for the state the VM is in does not change it.
 

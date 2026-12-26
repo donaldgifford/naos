@@ -602,9 +602,12 @@ No test reproduces that race.
 **Three behaviours that are choices, and could be made the other way:**
 
 - A VM thread that fails (a vCPU exit naos does not handle, or the event
-  loop failing) ends a reusable VMM with an error, as it ends a one-shot
-  one. It could now leave a stopped VM with status `error` and a living
-  process.
+  loop failing) ended a reusable VMM with an error, as it ends a one-shot
+  one. *Changed on 2026-12-26, after the phase was merged:* a reusable VMM
+  is left with a stopped VM, status `error` and the reason, and goes on. A
+  `stop` or `reboot` that finds the VM failed is answered with the error,
+  and the `reboot` does not start it again. `shutdown`, and anything in a
+  one-shot VMM, still ends the process with the error.
 - Ctrl-a x ends a reusable VMM, and not only its guest. It is the way out
   for whoever is at the terminal. The design's table says `stop` ends the
   VM "as Ctrl-a x does", which for a reusable VMM is no longer true.
@@ -627,8 +630,11 @@ with no VM. Fifty-five were caught. The four that were not:
   guest that resets over and over, five times, and passes unless the stop
   lands in the moment between the vCPU's reset and the control loop
   hearing of it. It did not in these runs.
-- *`stop` not saying `stopping`.* Nothing looks at `info` while a VM's
-  threads are being joined: a test would have to make a join slow.
+- *`stop` not saying `stopping`.* Nothing looked at `info` while a VM's
+  threads were being joined. *Closed on 2026-12-26:* a test sends the
+  guest's output to a pipe that it does not read, so that the vCPU thread
+  is stuck and the join waits for as long as the test likes, and reads
+  `stopping` meanwhile.
 
 An earlier run found one more, since closed: `ctl create` checked the
 definition's rules itself, and nothing noticed when it did not, because
