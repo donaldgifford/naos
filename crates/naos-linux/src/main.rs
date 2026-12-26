@@ -1,31 +1,39 @@
 //! CLI entry point for naos-linux.
 //!
-//! Turns the arguments into a VM's definition (see `config.rs`), builds the
-//! VMM from it, and runs it. The definition comes from flags, from a JSON
-//! file (`--config`), or from a file with flags laid over it. Errors
-//! propagate via anyhow and are printed to stderr on exit.
+//! Turns the arguments into a VM's definition (see `config.rs`) and hands it
+//! to the control thread (`control.rs`), which runs the VM. The definition
+//! comes from flags, from a JSON file (`--config`), or from a file with flags
+//! laid over it. The `ctl` subcommand is the client for a running naos's
+//! control socket. Errors propagate via anyhow and are printed to stderr on
+//! exit.
 
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
 
 use anyhow::Result;
-use clap::Parser;
+use clap::{Parser, Subcommand};
 
+mod api;
 mod boot;
 mod config;
+mod control;
 mod event_loop;
 mod kernel;
 mod memory;
 mod mmio;
+mod protocol;
 mod serial;
+mod signals;
 mod stdin;
 mod term;
 mod vcpu;
 mod virtio;
-mod vmm;
+mod vm;
 
 use config::{Cidr, ConsoleConfig, DriveConfig, NetConfig, VmConfig};
+use protocol::Request;
 use virtio::block::{CacheMode, EngineKind};
+use virtio::device::VirtioDevice;
 use virtio::net::Mac;
 use virtio::test_device::TestDevice;
 
@@ -44,8 +52,21 @@ use virtio::test_device::TestDevice;
 // and not here, so that a flag that was not given can be told from one given
 // its default: only the first leaves the file's value alone.
 #[derive(Parser, Debug)]
-#[command(name = "naos-linux")]
+#[command(
+    name = "naos-linux",
+    args_conflicts_with_subcommands = true,
+    subcommand_negates_reqs = true
+)]
 struct Args {
+    #[command(subcommand)]
+    command: Option<Command>,
+
+    /// Answer requests on a Unix socket at PATH: see the ctl subcommand.
+    /// The socket's file can be opened by you alone, and is removed when
+    /// naos ends.
+    #[arg(long, value_name = "PATH")]
+    api_socket: Option<PathBuf>,
+
     /// Read the VM's definition from a JSON file. Its fields are named in
     /// DEVELOPMENT.md. A field it leaves out takes the default of its flag.
     #[arg(long, value_name = "FILE")]
@@ -123,6 +144,26 @@ struct Args {
     /// Hidden from --help: no guest has a driver for it.
     #[arg(long, hide = true)]
     virtio_test_device: bool,
+}
+
+/// What naos does other than run a VM.
+#[derive(Subcommand, Debug)]
+enum Command {
+    /// Send one request to a running naos and print its answer.
+    ///
+    /// "info" prints the VM's state and definition. "pause" stops the guest
+    /// where it is and "resume" lets it go on. "stop" ends the VM, as
+    /// pulling its plug would: it is not a request to the guest. "shutdown"
+    /// ends naos.
+    Ctl {
+        /// The socket that naos was started with.
+        #[arg(long, value_name = "PATH")]
+        api_socket: PathBuf,
+
+        /// What to ask for.
+        #[arg(value_enum)]
+        request: Request,
+    },
 }
 
 impl Args {
@@ -209,16 +250,20 @@ impl Args {
 
 fn main() -> Result<()> {
     let args = Args::parse();
+    if let Some(Command::Ctl {
+        api_socket,
+        request,
+    }) = &args.command
+    {
+        return control::ctl(api_socket, *request);
+    }
     let config = args.config()?;
 
-    let mut devices = config.devices()?;
+    let mut extra_devices: Vec<Box<dyn VirtioDevice>> = Vec::new();
     if args.virtio_test_device {
-        devices.push(Box::new(TestDevice::default()));
+        extra_devices.push(Box::new(TestDevice::default()));
     }
-
-    let vmm = vmm::Vmm::new(&config, devices)?;
-
-    vmm.run()
+    control::run(&config, extra_devices, args.api_socket.as_deref())
 }
 
 #[cfg(test)]

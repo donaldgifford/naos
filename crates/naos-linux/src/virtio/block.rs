@@ -485,6 +485,16 @@ impl VirtioDevice for Block {
         start_pass(engine, running)
     }
 
+    // Requests the kernel has not finished would be written into the
+    // guest's memory while it is paused. Wait for them, and answer them:
+    // the driver finds the answers when the guest runs again.
+    fn quiesce(&mut self) -> Result<()> {
+        let (Engine::Uring(engine), Some(running)) = (&mut self.engine, &mut self.running) else {
+            return Ok(());
+        };
+        finish(running, &engine.uring.drain())
+    }
+
     fn reset(&mut self) {
         if let Engine::Uring(engine) = &mut self.engine {
             // The driver may reuse its buffers as soon as the reset is

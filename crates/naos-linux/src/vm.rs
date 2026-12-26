@@ -1,25 +1,32 @@
-// vmm.rs
+// vm.rs
 //
-// The Vmm struct: orchestrates initialization and owns all VMM resources.
+// One virtual machine: `Vm` is a VM that has been set up and not started,
+// and `RunningVm` is one whose threads are running.
 //
 // Initialization follows a strict order dictated by KVM's API constraints.
 // Each step is annotated with why it happens where it does.
+//
+// A running VM is a vCPU thread and an event-loop thread. Whoever holds the
+// `RunningVm` learns that the guest has stopped by itself from two eventfds
+// (`reset_event` and `guest_exit_event`), can pause it and let it go on, and
+// ends it with `join`. What the process does about any of that is not
+// decided here: see `control.rs`.
 
-use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
 use anyhow::{Context, Result, anyhow};
+use kvm_bindings::kvm_clock_data;
 use kvm_ioctls::{Kvm, VcpuFd, VmFd};
 use vm_memory::{Address, GuestMemoryMmap};
+use vmm_sys_util::eventfd::EventFd;
 
 use crate::config::VmConfig;
-use crate::event_loop::ExitNotifier;
-use crate::event_loop::Subscriber;
+use crate::event_loop::{LoopControl, Subscriber};
 use crate::mmio::MmioBus;
 use crate::serial::SerialDevice;
 use crate::stdin::StdinSubscriber;
-use crate::term::RawTermGuard;
+use crate::vcpu::{EndEvents, Ended, Gate, VcpuThread};
 use crate::virtio::device::VirtioDevice;
 use crate::virtio::notify::QueueNotifier;
 use crate::virtio::slot::{self, SLOT_SIZE, Slot};
@@ -29,42 +36,45 @@ use crate::{boot, event_loop, kernel, memory, serial, vcpu};
 /// Index of the first and only vCPU.
 const VCPU_INDEX: u8 = 0;
 
-/// The Vmm struct owns all resources for a single virtual machine.
+/// A virtual machine that is set up and has not started: everything one
+/// owns.
 ///
 /// Teardown order matters: the `VcpuFd` goes first, then the `VmFd`, then the
 /// guest memory that KVM maps into the VM. Rust drops struct fields in
 /// declaration order (first declared, first dropped), so they are declared in
-/// that order. `run` moves the vCPU to its own thread and joins that thread
-/// before the remaining fields drop, which keeps the same order.
-pub struct Vmm {
-    // The vCPU fd. Moves to the vCPU thread in `run`.
+/// that order. `start` moves them to a `RunningVm`, which keeps the same
+/// order.
+pub struct Vm {
+    // The vCPU fd. Moves to the vCPU thread in `start`.
     vcpu: VcpuFd,
 
     // The serial device. The vCPU thread handles the guest's port accesses
     // and the event-loop thread adds input from stdin.
     serial: Arc<Mutex<SerialDevice>>,
-    // Whether the console is the terminal. If it is not, stdin and the
-    // terminal's mode are left alone.
+    // Whether the console is the terminal. If it is not, stdin is left
+    // alone.
     console_is_stdio: bool,
     // Routes the guest's MMIO accesses to the virtio devices. Moves to the
     // vCPU thread.
     mmio_bus: MmioBus,
     // Serve the virtio devices' queues. Move to the event-loop thread.
     queue_notifiers: Vec<Subscriber>,
+    // The devices, for a pause.
+    transports: Vec<Arc<Mutex<MmioTransport>>>,
 
     // The VM fd. Must outlive the vCPU.
-    _vm: VmFd,
+    fd: VmFd,
 
     // Guest memory. Must outlive the VM fd (KVM references it). Shared with the
     // vCPU thread, and later with device backends.
     guest_mem: Arc<GuestMemoryMmap>,
 
     // The Kvm handle holds the /dev/kvm fd. Not used after init.
-    _kvm: Kvm,
+    kvm: Kvm,
 }
 
-impl Vmm {
-    /// Create and fully initialize the VMM.
+impl Vm {
+    /// Create and fully initialize the VM.
     ///
     /// `config` is the VM's definition. `devices` are the guest's virtio
     /// devices, which the caller makes from the same definition (see
@@ -73,7 +83,7 @@ impl Vmm {
     /// in front of the definition's command line.
     ///
     /// After this returns, the vCPU is configured and ready to run.
-    /// Call `self.run()` to start executing guest code.
+    /// Call `self.start()` to start executing guest code.
     pub fn new(config: &VmConfig, devices: Vec<Box<dyn VirtioDevice>>) -> Result<Self> {
         let mem_mib = config.memory_mib;
         let mem_bytes = mem_mib * 1024 * 1024;
@@ -156,7 +166,7 @@ impl Vmm {
         // --- Step 8b: Create the virtio devices ---
         // After the IRQ chip, which their interrupts need, and after guest
         // memory, which they read requests from.
-        let (mmio_bus, queue_notifiers) = attach_devices(&vm, &guest_mem, devices)?;
+        let (mmio_bus, queue_notifiers, transports) = attach_devices(&vm, &guest_mem, devices)?;
 
         // --- Step 9: Create and configure the vCPU ---
         // create_vcpu takes the vCPU index, which is also the APIC ID that KVM
@@ -187,140 +197,291 @@ impl Vmm {
             console_is_stdio: config.console.is_stdio(),
             mmio_bus,
             queue_notifiers,
-            _vm: vm,
+            transports,
+            fd: vm,
             guest_mem,
-            _kvm: kvm,
+            kvm,
         })
     }
 
-    /// Run the VM until the guest halts or an error occurs.
+    /// Whether the guest's console is the terminal, which whoever starts
+    /// the VM must then have put into raw mode.
+    pub fn console_is_stdio(&self) -> bool {
+        self.console_is_stdio
+    }
+
+    /// Start the guest.
     ///
     /// The guest runs on the vCPU thread. The event-loop thread serves the
     /// virtio devices' queues and, when the console is the terminal, forwards
-    /// stdin to the guest's serial port and stops the VM on Ctrl-a x. The
-    /// calling
-    /// thread supervises: it starts both, waits for both, and returns the
-    /// guest's result. Takes `self` because the vCPU moves away for good: a VM
-    /// runs once.
-    pub fn run(self) -> Result<()> {
-        let exit_evt = event_loop::exit_event()?;
-        let notifier = ExitNotifier::new(
-            exit_evt
-                .try_clone()
-                .context("Failed to clone the exit eventfd")?,
-        );
+    /// stdin to the guest's serial port. Ctrl-a x there writes `quit`: it is
+    /// the person at the terminal asking to leave.
+    ///
+    /// Takes `self` because the vCPU moves away for good: a VM runs once.
+    pub fn start(self, quit: &EventFd) -> Result<RunningVm> {
         let mut subscribers = self.queue_notifiers;
-
-        // With the console in a file the guest gets no input, and the
-        // terminal, if there is one, stays as it is.
-        let _raw_term = if self.console_is_stdio {
+        // With the console in a file the guest gets no input.
+        if self.console_is_stdio {
             let stdin: Subscriber = Arc::new(Mutex::new(
                 StdinSubscriber::new(
                     libc::STDIN_FILENO,
                     Arc::clone(&self.serial),
-                    exit_evt
-                        .try_clone()
-                        .context("Failed to clone the exit eventfd")?,
+                    quit.try_clone()
+                        .context("Failed to clone the quit eventfd")?,
                 )
                 .context("Failed to set up serial input")?,
             ));
             subscribers.push(stdin);
+        }
 
-            // Raw mode before anything reads stdin, and restored when this
-            // function returns, by which time both threads have been joined.
-            let guard = RawTermGuard::new(libc::STDIN_FILENO)
-                .context("Failed to put the terminal into raw mode")?;
-            Some(guard)
-        } else {
-            None
-        };
-
+        let events = EndEvents::new()?;
+        let stop_loop = event_loop::exit_event()?;
+        let loop_control = LoopControl::new()?;
         let event_loop = event_loop::spawn(
-            exit_evt
+            stop_loop
                 .try_clone()
-                .context("Failed to clone the exit eventfd")?,
+                .context("Failed to clone the event loop's stop eventfd")?,
             subscribers,
+            Arc::clone(&loop_control),
+            events
+                .guest_exit
+                .try_clone()
+                .context("Failed to clone the guest-exit eventfd")?,
         )?;
 
-        // Nothing below may return before both threads are joined, or the VM
-        // fd would drop while the vCPU is still running.
-        let stop_flag = Arc::new(AtomicBool::new(false));
+        // From here on the threads are joined when this is dropped, on an
+        // error below too: the VM fd must not drop while a vCPU runs.
+        let mut running = RunningVm {
+            vcpus: Vec::new(),
+            gate: Arc::new(Gate::default()),
+            event_loop: Some(event_loop),
+            stop_loop,
+            loop_control,
+            transports: self.transports,
+            saved_clock: None,
+            events,
+            vm: self.fd,
+            _guest_mem: Arc::clone(&self.guest_mem),
+            _kvm: self.kvm,
+        };
         let vcpu = vcpu::spawn(
             self.vcpu,
             self.serial,
             self.mmio_bus,
-            Arc::clone(&self.guest_mem),
-            notifier,
-            Arc::clone(&stop_flag),
-        );
-        if vcpu.is_err() {
-            // No vCPU thread exists to stop the event loop, so do it here.
-            let _ = exit_evt.write(1);
-        }
-
-        supervise(event_loop, vcpu, &stop_flag)
+            self.guest_mem,
+            running.events.try_clone()?,
+            Arc::clone(&running.gate),
+        )?;
+        running.vcpus.push(vcpu);
+        Ok(running)
     }
 }
+
+/// A virtual machine whose threads are running.
+///
+/// Dropping it stops the guest and joins the threads. `join` does the same
+/// and says how the guest ended.
+///
+/// The fields drop in declaration order, after `Drop` has joined the
+/// threads: the VM fd, then the guest's memory, then the KVM handle.
+pub struct RunningVm {
+    // One thread for each vCPU. There is one vCPU today. Everything below
+    // that acts on vCPU threads acts on all of them, so that more of them
+    // change this list and nothing else.
+    vcpus: Vec<VcpuThread>,
+    // Stops and pauses the vCPU threads.
+    gate: Arc<Gate>,
+    // The event-loop thread, which serves every device. `None` once joined.
+    event_loop: Option<JoinHandle<Result<()>>>,
+    // Ends the event loop.
+    stop_loop: EventFd,
+    // Pauses the event loop.
+    loop_control: Arc<LoopControl>,
+    // The devices, to have them finish their work for a pause.
+    transports: Vec<Arc<Mutex<MmioTransport>>>,
+    // The guest's clock as it was when the guest was paused, for as long
+    // as it is paused.
+    saved_clock: Option<kvm_clock_data>,
+    // Written by the threads when the guest stops by itself.
+    events: EndEvents,
+
+    // The VM fd. Must outlive the vCPUs, which are joined before it drops.
+    vm: VmFd,
+    // Guest memory. Must outlive the VM fd (KVM references it).
+    _guest_mem: Arc<GuestMemoryMmap>,
+    // The Kvm handle holds the /dev/kvm fd.
+    _kvm: Kvm,
+}
+
+impl RunningVm {
+    /// Becomes readable when the guest has asked the platform to reset.
+    pub fn reset_event(&self) -> &EventFd {
+        &self.events.reset
+    }
+
+    /// Becomes readable when the guest is gone for any other reason that
+    /// the host did not ask for: it halted for good, or a thread failed.
+    /// `join` says which.
+    pub fn guest_exit_event(&self) -> &EventFd {
+        &self.events.guest_exit
+    }
+
+    /// Stop the guest where it is, and return when it has stopped: nothing
+    /// runs guest code, nothing serves a device, and nothing is written to
+    /// the guest's memory until `resume`.
+    ///
+    /// This function and `resume` are the only places that know the order,
+    /// which is over kinds of thread and not over particular ones:
+    ///
+    /// 1. Every vCPU. Until they have all stopped the guest can still ask
+    ///    its devices for things, and its clock is still being read.
+    /// 2. The guest's clock, saved. From here on the guest must not see
+    ///    time pass, so it is read as soon as nothing can read it.
+    /// 3. Every device thread, and then every device: what the host was
+    ///    still doing for the guest is finished, and nothing new is taken
+    ///    up. A frame that arrives meanwhile waits in the tap.
+    ///
+    /// Fails, leaving the guest running, if the guest has stopped.
+    pub fn pause(&mut self) -> Result<()> {
+        if self.saved_clock.is_some() {
+            return Ok(());
+        }
+        self.gate.pause(&self.vcpus)?;
+
+        let mut clock = match self.vm.get_clock() {
+            Ok(clock) => clock,
+            Err(error) => {
+                self.gate.resume();
+                return Err(error).context("Failed to read the guest's clock");
+            }
+        };
+        // Written back as it is: with a flag that says the host's time of
+        // day goes with it, KVM would add the time the pause took.
+        clock.flags = 0;
+        self.saved_clock = Some(clock);
+
+        self.loop_control.pause();
+        for transport in &self.transports {
+            crate::virtio::transport::lock(transport).quiesce();
+        }
+        Ok(())
+    }
+
+    /// Let a paused guest go on, in the reverse order: its clock is put
+    /// back to where it stopped, then the devices are served again, then
+    /// the vCPUs run. Does nothing to a guest that is not paused.
+    pub fn resume(&mut self) -> Result<()> {
+        let Some(clock) = self.saved_clock else {
+            return Ok(());
+        };
+        self.vm
+            .set_clock(&clock)
+            .context("Failed to restore the guest's clock")?;
+        self.saved_clock = None;
+        self.loop_control.resume();
+        self.gate.resume();
+        Ok(())
+    }
+
+    /// Stop the guest, whatever it is doing and whether or not it is
+    /// paused, wait for its threads, and say how it ended.
+    pub fn join(mut self) -> Result<Ended> {
+        self.stop_threads()
+    }
+
+    /// Stop and join every thread. Safe to call twice: the second call
+    /// finds nothing to join.
+    fn stop_threads(&mut self) -> Result<Ended> {
+        // A paused event loop would not see that it is to stop.
+        self.loop_control.resume();
+        let vcpus = std::mem::take(&mut self.vcpus);
+        match self.event_loop.take() {
+            Some(event_loop) => supervise(vcpus, &self.gate, event_loop, &self.stop_loop),
+            None => Ok(Ended::Stopped),
+        }
+    }
+}
+
+impl Drop for RunningVm {
+    fn drop(&mut self) {
+        // The VM fd must not close while a vCPU runs.
+        let _ = self.stop_threads();
+    }
+}
+
+/// What `attach_devices` makes: the bus, a subscriber for each device, and
+/// the devices.
+type Attached = (MmioBus, Vec<Subscriber>, Vec<Arc<Mutex<MmioTransport>>>);
 
 /// Give each device a slot and connect it to the VM.
 ///
 /// Returns the bus that routes the guest's register accesses to the devices,
-/// and one event-loop subscriber per device, which serves its queues. With no
-/// devices both are empty, and nothing is asked of KVM.
+/// one event-loop subscriber per device, which serves its queues, and the
+/// devices themselves. With no devices all three are empty, and nothing is
+/// asked of KVM.
 ///
 /// The VM must already have its in-kernel interrupt controller.
 fn attach_devices(
     vm: &VmFd,
     guest_mem: &Arc<GuestMemoryMmap>,
     devices: Vec<Box<dyn VirtioDevice>>,
-) -> Result<(MmioBus, Vec<Subscriber>)> {
+) -> Result<Attached> {
     let mut bus = MmioBus::default();
     let mut queue_notifiers: Vec<Subscriber> = Vec::with_capacity(devices.len());
+    let mut transports = Vec::with_capacity(devices.len());
     for (index, device) in devices.into_iter().enumerate() {
         let slot = Slot::new(index).context("Too many virtio devices")?;
         let transport = MmioTransport::new(device, Arc::clone(guest_mem))?;
         let transport = Arc::new(Mutex::new(transport));
         let notifier = QueueNotifier::register(vm, Arc::clone(&transport), slot.base, slot.gsi)
             .with_context(|| format!("Failed to connect virtio device {index} to KVM"))?;
-        bus.insert(slot.base, SLOT_SIZE, transport)?;
+        bus.insert(slot.base, SLOT_SIZE, Arc::clone(&transport))?;
         queue_notifiers.push(Arc::new(Mutex::new(notifier)));
+        transports.push(transport);
     }
-    Ok((bus, queue_notifiers))
+    Ok((bus, queue_notifiers, transports))
 }
 
-/// Wait for both threads, making sure that neither outlives the other.
+/// Stop and wait for every thread of a VM, and say how the guest ended.
 ///
-/// The event loop is joined first. It ends for one of two reasons:
+/// The vCPUs first: once they are joined nothing runs guest code, and the
+/// event loop, which serves what the guest asks for, can go. Each vCPU is
+/// told to stop, which does nothing to one that has ended by itself and
+/// interrupts one that is running or paused. Only this function signals a
+/// vCPU thread to stop, and only before joining it: a thread's id is not
+/// valid after the join.
 ///
-/// - The vCPU thread ended, and its `ExitNotifier` wrote `exit_evt`. This is
-///   the normal path: the guest halted, reset, or failed.
-/// - The loop itself stopped, on an error or a panic, while the guest may
-///   still be running.
-///
-/// Either way the vCPU is then told to stop. That does nothing in the first
-/// case and interrupts the guest in the second. Only this function signals
-/// the vCPU thread, and only before joining it: a thread's id is not valid
-/// after the join.
+/// The guest's result comes first: it is the one a user can act on. If a
+/// vCPU says the host stopped it, that is the answer only when nothing else
+/// went wrong.
 pub fn supervise(
+    vcpus: Vec<VcpuThread>,
+    gate: &Gate,
     event_loop: JoinHandle<Result<()>>,
-    vcpu: Result<JoinHandle<Result<()>>>,
-    stop_flag: &AtomicBool,
-) -> Result<()> {
+    stop_loop: &EventFd,
+) -> Result<Ended> {
+    let mut ended = Ok(Ended::Stopped);
+    for handle in vcpus {
+        vcpu::stop(&handle, gate);
+        let result = join_thread(handle, "vCPU");
+        // The first vCPU that did not simply stop when asked says how the
+        // guest ended.
+        if matches!(ended, Ok(Ended::Stopped)) {
+            ended = result;
+        }
+    }
+    // The write fails only if the counter is at its maximum, and then the
+    // loop is being stopped anyway.
+    let _ = stop_loop.write(1);
     let loop_result = join_thread(event_loop, "event-loop");
-    let vcpu_result = vcpu.and_then(|handle| {
-        vcpu::stop(&handle, stop_flag);
-        join_thread(handle, "vCPU")
-    });
-
-    // The guest's result comes first: it is the one a user can act on.
-    vcpu_result.and(loop_result)
+    ended.and_then(|ended| loop_result.map(|()| ended))
 }
 
 /// Wait for a thread and return its result.
 ///
 /// A panic on that thread becomes an error here, so the caller can still clean
 /// up and exit non-zero.
-pub fn join_thread(handle: JoinHandle<Result<()>>, name: &str) -> Result<()> {
+pub fn join_thread<T>(handle: JoinHandle<Result<T>>, name: &str) -> Result<T> {
     handle.join().unwrap_or_else(|payload| {
         // `panic!` carries a &str or a String, depending on its arguments.
         let message = payload
@@ -334,7 +495,6 @@ pub fn join_thread(handle: JoinHandle<Result<()>>, name: &str) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::AtomicBool;
     use std::sync::{Arc, Mutex};
     use std::thread;
     use std::time::{Duration, Instant};
@@ -345,7 +505,8 @@ mod tests {
     use vm_memory::{Bytes, GuestAddress};
 
     use super::{attach_devices, join_thread};
-    use crate::event_loop::{self, ExitNotifier, exit_event};
+    use crate::event_loop::{self, exit_event};
+    use crate::vcpu::{EndEvents, Gate};
     use crate::virtio::device::VirtioDevice;
     use crate::virtio::notify::tests::pending_interrupts;
     use crate::virtio::slot::{self, Slot};
@@ -379,7 +540,9 @@ mod tests {
         let Some(vm) = vm(false) else {
             return;
         };
-        let (bus, queue_notifiers) = attach_devices(&vm, &memory(), Vec::new()).unwrap();
+        let (bus, queue_notifiers, transports) =
+            attach_devices(&vm, &memory(), Vec::new()).unwrap();
+        assert!(transports.is_empty());
         assert!(bus.find(Slot::new(0).unwrap().base, 4).is_none());
         assert_eq!(queue_notifiers.len(), 0);
     }
@@ -405,7 +568,8 @@ mod tests {
         };
         let devices = vec![mock(2), mock(1)];
         let cmdline = slot::cmdline(devices.len(), "quiet").unwrap();
-        let (bus, queue_notifiers) = attach_devices(&vm, &memory(), devices).unwrap();
+        let (bus, queue_notifiers, transports) = attach_devices(&vm, &memory(), devices).unwrap();
+        assert_eq!(transports.len(), queue_notifiers.len());
         assert_eq!(queue_notifiers.len(), 2);
 
         for (index, device_type) in [(0, 2_u8), (1, 1)] {
@@ -433,9 +597,10 @@ mod tests {
         }
         // Nothing past the second slot.
         assert!(bus.find(Slot::new(2).unwrap().base, 4).is_none());
-        // The transports are shared with the event loop's subscribers.
+        // Each transport is shared by the bus, the event loop's subscriber,
+        // and the list a pause goes through.
         let (transport, _) = bus.find(Slot::new(0).unwrap().base, 4).unwrap();
-        assert_eq!(Arc::strong_count(transport), 2);
+        assert_eq!(Arc::strong_count(transport), 3);
     }
 
     #[test]
@@ -444,7 +609,7 @@ mod tests {
             (thread::spawn(|| panic!("plain")), "plain"),
             (thread::spawn(|| panic!("code {}", 7)), "code 7"),
         ] {
-            let error = join_thread(handle, "vCPU").unwrap_err();
+            let error = join_thread::<()>(handle, "vCPU").unwrap_err();
             assert_eq!(
                 error.to_string(),
                 format!("vCPU thread panicked: {expected}")
@@ -455,7 +620,7 @@ mod tests {
     #[test]
     fn a_thread_result_passes_through() {
         join_thread(thread::spawn(|| Ok(())), "vCPU").unwrap();
-        let error = join_thread(thread::spawn(|| anyhow::bail!("boom")), "vCPU").unwrap_err();
+        let error = join_thread::<()>(thread::spawn(|| anyhow::bail!("boom")), "vCPU").unwrap_err();
         assert_eq!(error.to_string(), "boom");
     }
 
@@ -527,7 +692,7 @@ mod tests {
         guest_memory::register(&vm, &mem).unwrap();
 
         let device: Box<dyn VirtioDevice> = Box::new(TestDevice::default());
-        let (bus, queue_notifiers) = attach_devices(&vm, &mem, vec![device]).unwrap();
+        let (bus, queue_notifiers, _transports) = attach_devices(&vm, &mem, vec![device]).unwrap();
         let slot = Slot::new(0).unwrap();
 
         // The driver's part, done from the host: bring the device up and
@@ -574,10 +739,11 @@ mod tests {
         regs.rsp = STACK_TOP;
         vcpu.set_regs(&regs).unwrap();
 
-        // Run it the way `Vmm::run` does, without the terminal.
+        // Run it the way `Vm::start` does, without the terminal.
         let exit_evt = exit_event().unwrap();
-        let event_loop = event_loop::spawn(exit_evt.try_clone().unwrap(), queue_notifiers).unwrap();
-        let stop_flag = Arc::new(AtomicBool::new(false));
+        let event_loop =
+            event_loop::spawn_alone(exit_evt.try_clone().unwrap(), queue_notifiers).unwrap();
+        let gate = Arc::new(Gate::default());
         let serial = Arc::new(Mutex::new(
             crate::serial::create(Box::new(std::io::stdout())).unwrap(),
         ));
@@ -586,8 +752,8 @@ mod tests {
             serial,
             bus,
             Arc::clone(&mem),
-            ExitNotifier::new(exit_evt),
-            Arc::clone(&stop_flag),
+            EndEvents::new().unwrap(),
+            Arc::clone(&gate),
         )
         .unwrap();
 
@@ -596,8 +762,9 @@ mod tests {
             thread::sleep(Duration::from_millis(1));
         }
         let timed_out = !guest.is_finished();
-        vcpu::stop(&guest, &stop_flag);
+        vcpu::stop(&guest, &gate);
         let guest_result = join_thread(guest, "vCPU");
+        exit_evt.write(1).unwrap();
         join_thread(event_loop, "event-loop").unwrap();
         assert!(!timed_out, "the guest never took the interrupt");
         guest_result.unwrap();

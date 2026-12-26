@@ -265,67 +265,77 @@ its socket. One pull request.
 <!--docz:tasks:start-->
 #### Tasks
 
-- [ ] Rename for what the things are (open question 2): today's `Vmm`
+- [x] Rename for what the things are (open question 2): today's `Vmm`
   becomes `Vm` in `vm.rs`, and the process-level code goes in `control.rs`.
-- [ ] `vcpu::run` returns why it ended: the guest reset, the guest halted
+- [x] `vcpu::run` returns why it ended: the guest reset, the guest halted
   for good, or the host asked. The vCPU thread then writes the eventfd for
   that reason: reset or guest exit. Its callers and tests follow.
-- [ ] Split `Vm::run` into `start`, which returns a handle holding both
+- [x] Split `Vm::run` into `start`, which returns a handle holding both
   threads, the stop flag and the reset and guest-exit eventfds,
   and `join`, which does what `supervise` does now and returns the reason.
-- [ ] Add the pause flag: the vCPU thread checks it where it checks the
+- [x] Add the pause flag: the vCPU thread checks it where it checks the
   stop flag, and waits on a condition variable while it is set. `pause`
   returns only when the thread is waiting. `stop` wakes a paused thread.
-- [ ] Keep the vCPU threads in a list, though it has one entry. `pause`,
+- [x] Keep the vCPU threads in a list, though it has one entry. `pause`,
   `resume`, `stop` and `join` each act on every entry, and `pause` returns
   when all of them are waiting. No other part of the code is made general
   for this.
-- [ ] Define pausing as an order over kinds of thread and not over
+- [x] Define pausing as an order over kinds of thread and not over
   particular threads: every vCPU, then the clock, then every device
   thread; and the reverse on resume. Write it in one function, with the
   order and its reason in a comment, so that a second device thread or a
   second vCPU changes a list and not the order.
-- [ ] Pause the VM's event loop too (open question 10): after the vCPU
+- [x] Pause the VM's event loop too (open question 10): after the vCPU
   has stopped, the loop's thread is woken by an eventfd and waits. `pause`
   returns when both are waiting. `resume` starts the loop, then the vCPU.
   A frame that arrives meanwhile stays in the tap.
-- [ ] The guest's clock (open question 6): as the vCPU pauses, call
+- [x] The guest's clock (open question 6): as the vCPU pauses, call
   `KVM_KVMCLOCK_CTRL` and ignore a failure; once it has paused, read the
   clock with `KVM_GET_CLOCK`; before it resumes, write it back with
   `KVM_SET_CLOCK`. Order on pause: vCPU, clock, devices. On resume:
   clock, devices, vCPU.
-- [ ] `protocol.rs`: the request and response types, and line framing over
+  *As built:* that is not enough. A Linux guest on a processor whose TSC
+  never stops takes the TSC for its clock and not KVM's, and the TSC counts
+  through a pause. So each vCPU thread also reads its TSC as it stops and
+  sets it back before it runs again (`KVM_VCPU_TSC_OFFSET`, or a write of
+  the MSR on a kernel before 5.16), and `KVM_KVMCLOCK_CTRL` is called then
+  and not as the vCPU pauses, because it also makes KVM write the vCPU's
+  copy of its clock again after the TSC has changed.
+- [x] `protocol.rs`: the request and response types, and line framing over
   a stream: partial reads, several requests in one read, a limit of 64 KiB
   a line, and a client that goes away.
-- [ ] The state machine as a pure function of state, request and rule,
+- [x] The state machine as a pure function of state, request and rule,
   giving the next state or an error. No I/O in it.
-- [ ] Bind the socket (`--api-socket <PATH>`): refuse if something is
+  *As built:* a function of state and request. There is one rule until
+  Phase 4 adds `--reusable`, and the parameter comes with it.
+- [x] Bind the socket (`--api-socket <PATH>`): refuse if something is
   listening there, replace a dead file, mode `0600` with no moment at
   which it is wider (open question 4), and remove the file on every
   way out that runs destructors.
-- [ ] The control loop (open question 3), in `control.rs`: an `epoll` set
+- [x] The control loop (open question 3), in `control.rs`: an `epoll` set
   from `vmm-sys-util` over the exit, reset, guest-exit and request
   eventfds, and a `match` on which fired. With no `--api-socket` there is
   no request eventfd, and naos behaves as now.
-- [ ] The API thread, in `api.rs`: it owns the listener and the
+- [x] The API thread, in `api.rs`: it owns the listener and the
   connections, reads and frames requests, sends each to the control thread
   down a channel together with a channel for the answer, writes the
   request eventfd, and writes the answer back to the client. The control
   thread handles one request at a time.
-- [ ] `info` returns the state and the definition. `shutdown` stops the VM
+- [x] `info` returns the state and the definition. `shutdown` stops the VM
   if there is one and ends the process with status 0.
-- [ ] Signals (open question 5): block `SIGTERM` and `SIGINT` in every
+- [x] Signals (open question 5): block `SIGTERM` and `SIGINT` in every
   thread, and wait for them on a thread of their own, which writes the
   exit eventfd. The control loop then ends the VM, restores the terminal
   and removes the socket, as for `shutdown`.
-- [ ] The `ctl` subcommand: one request, the answer printed, a non-zero
+- [x] The `ctl` subcommand: one request, the answer printed, a non-zero
   status for an error or a socket that cannot be reached.
-- [ ] Unit tests: the state machine as a table of every request in every
+- [x] Unit tests: the state machine as a table of every request in every
   state; the framing cases above; two clients at once; a request cut off
   by a client that leaves; a client that connects and sends nothing does
   not delay a guest's exit.
-- [ ] Guest tests: `info` says running; a guest printing ten lines a
-  second prints none for two seconds after `pause` and goes on after
+- [x] Guest tests: `info` says running; a guest printing ten lines a
+  second (*as built:* hundreds; the image has no `sleep`) prints none for
+  two seconds after `pause` and goes on after
   `resume`; across a three-second pause the guest's own clock moves by
   far less than three seconds, and its disk and card work afterwards; a
   disk write in flight when `pause` arrives is complete after `resume`;
@@ -334,13 +344,26 @@ its socket. One pull request.
   refused; Ctrl-a x and the guest's own `reboot -f` still end naos with a
   socket present; `SIGTERM`, and `SIGINT` with a file console, each end
   naos with status 0, the terminal restored and the socket removed.
-- [ ] Run the pause and stop tests two hundred times each, looking for a
+- [x] Run the pause and stop tests two hundred times each, looking for a
   request that hangs.
-- [ ] Deliberate breakages of the state machine, the framing, the pause
+  *As run:* eleven tests of pause, stop and the signals, two hundred times
+  each, 2,200 passes and no hang.
+- [x] Deliberate breakages of the state machine, the framing, the pause
   flag, the order of pausing and the clock's restore, each caught.
-- [ ] An independent review of the threads' interplay before the pull
+  *As run:* forty-two, and forty-one caught once four tests were tightened
+  and one added. The one that is not: leaving out `KVM_KVMCLOCK_CTRL`
+  changes nothing on the host this was run on, where KVM writes the vCPU's
+  copy of its clock again anyway.
+- [x] An independent review of the threads' interplay before the pull
   request, as for the tap.
-- [ ] `DEVELOPMENT.md`: the socket, the requests, `ctl`. `CLAUDE.md`:
+  *What it found:* no deadlock or lost wake-up. Fixed: a new socket could
+  be connected to before it had its mode, a race could make naos remove
+  another naos's socket, a failing `accept` spun, and a naos whose vCPU
+  thread is stuck writing the guest's output could only be ended with
+  `SIGKILL`, so a second signal now kills. Left, and written down in
+  `DEVELOPMENT.md`: Ctrl-a x waits while the guest is paused, because the
+  thread that reads the terminal is the one that serves the devices.
+- [x] `DEVELOPMENT.md`: the socket, the requests, `ctl`. `CLAUDE.md`:
   `vm.rs`, `control.rs`, `api.rs`, `signals.rs`, `protocol.rs`.
 
 <!--docz:tasks:end-->

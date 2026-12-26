@@ -33,6 +33,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Connect the network card to a tap, and SSH into the guest
 - Define a VM in one place, from flags or a JSON file
 - Give naos-net.sh a tap name and a host address
+- A control socket, and a VM that pauses, resumes and stops on request
 
 ### Bug Fixes
 
@@ -50,6 +51,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Net-down turns forwarding off again if net-nat turned it on
 - Let the guest through Docker's filter when net-nat is used
 - Naos-net.sh touches only taps, and a tap has one address
+- A private socket from its first moment, and a second signal kills
 
 ### Refactor
 
@@ -101,6 +103,8 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Review ADR-0007 as a two-layer control proposal
 - Record where ADR-0007's questions stand; it stays Proposed
 - The definition file, a console in a file, and two guests
+- The control socket and its requests
+- What the review and the repeated runs of phase 2 found
 
 ### Testing
 
@@ -116,6 +120,8 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Test net-nat with a guest and a second network namespace
 - Boot guests from a definition file, with a file console, and two at once
 - Observe the disk's engine, its cache mode and the device order
+- Drive a guest through the control socket
+- The guest's clock on both clock sources, writes from four writers, and a paused console
 
 ### Miscellaneous Tasks
 

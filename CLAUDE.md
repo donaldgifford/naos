@@ -18,11 +18,19 @@ lints; crates live under `crates/`.
 - **`crates/naos-linux/`**: the KVM backend for x86_64 guests, a binary crate.
   `config.rs` is a VM's definition, `VmConfig`: the flags and a JSON file
   (`--config`) both produce one, a flag overrides the file, and a VM is built
-  from nothing else. `vmm.rs` sets up the VM in the order KVM requires, `boot.rs` writes the boot
-  structures and registers, `vcpu.rs` runs the exit loop on the vCPU thread, and
-  `event_loop.rs` runs the epoll loop on its own thread. `stdin.rs` forwards
-  stdin to the guest's serial port from that loop, and `term.rs` puts the
-  terminal into raw mode for the length of a run. `mmio.rs` routes the guest's
+  from nothing else. `vm.rs` is one VM: `Vm` sets it up in the order KVM
+  requires, and `RunningVm` is its threads, with `pause`, `resume` and `join`.
+  `boot.rs` writes the boot structures and registers, `vcpu.rs` runs the exit
+  loop on the vCPU thread, and `event_loop.rs` runs the epoll loop that serves
+  the devices on its own thread. `control.rs` is the main thread: it starts
+  the VM, waits on an epoll set for the guest to stop, a signal or a request,
+  and decides what the process does. `api.rs` is the thread that serves the
+  control socket (`--api-socket`), `protocol.rs` is what is said on it and
+  which requests are allowed in which state, `signals.rs` turns `SIGTERM` and
+  `SIGINT` into an orderly end, and the `ctl` subcommand is the client.
+  `stdin.rs` forwards stdin to the guest's serial port from the event loop,
+  and `term.rs` puts the terminal into raw mode for the length of a run.
+  `mmio.rs` routes the guest's
   MMIO accesses to devices. `virtio/` is the virtio-mmio device model: the
   register block (`transport.rs`), the trait a device implements (`device.rs`),
   virtqueue handling (`queue.rs`), the KVM eventfds for kicks and interrupts
@@ -58,7 +66,7 @@ tests whose name contains "page_tables".
 
 Tests that need KVM skip themselves when `/dev/kvm` is not accessible. The e2e
 tests (`tests/boot_e2e.rs`, `tests/block_e2e.rs`, `tests/net_e2e.rs`,
-`tests/config_e2e.rs`) also skip
+`tests/config_e2e.rs`, `tests/control_e2e.rs`) also skip
 without `testdata/vmlinux`, and some of them without
 `testdata/initramfs.cpio.gz` or `testdata/rootfs.ext4`. The network tests skip
 without the tap `naos-tap0`, the test of two guests without a second tap,

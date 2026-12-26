@@ -457,7 +457,65 @@ tail -f /tmp/guest.log
 The output is appended, so a second run does not wipe out the first one's log.
 A file naos makes can be read by you alone: a console shows whatever the guest
 prints. The guest gets no input, and Ctrl-a x is not there to stop it. Get in
-by SSH, and stop the guest from inside (`reboot -f` in the test image).
+by SSH and stop the guest from inside (`reboot -f` in the test image), or stop
+it from outside through the control socket, below.
+
+### The control socket
+
+`--api-socket <PATH>` makes a Unix socket on which a running naos takes
+requests. `naos-linux ctl` is the client: it sends one request and prints the
+answer.
+
+```bash
+just run --config vm.json --console file:/tmp/guest.log --api-socket /tmp/naos.sock &
+
+naos=target/debug/naos-linux
+$naos ctl --api-socket /tmp/naos.sock info      # the state and the definition
+$naos ctl --api-socket /tmp/naos.sock pause
+$naos ctl --api-socket /tmp/naos.sock resume
+$naos ctl --api-socket /tmp/naos.sock stop
+```
+
+| Request    | What it does                                                    |
+| ---------- | --------------------------------------------------------------- |
+| `info`     | Prints the VM's state (`running` or `paused`) and its definition |
+| `pause`    | Stops the guest where it is                                     |
+| `resume`   | Lets a paused guest go on                                       |
+| `stop`     | Ends the VM, as pulling its plug would                          |
+| `shutdown` | Ends naos, stopping the VM first                                |
+
+`ctl` exits with status 0 when the request was done, and with 1 and the reason
+on standard error when it was refused (`resume` of a guest that is not paused,
+say) or the socket could not be reached.
+
+`pause` returns when the guest has stopped: nothing runs its code, nothing
+serves its devices, and what the disk was doing is finished. While it is paused
+its clock stands still, so the guest does not see the time the pause took. What
+arrives for its network card waits in the tap, and what is typed at its console
+waits too. That includes Ctrl-a x: a paused guest is resumed or stopped with
+`ctl`, or naos is ended with a signal. `stop` is not a request to the
+guest: nothing in the guest is told, and what it had not written to its disk
+is lost, as with a power cut. naos runs one VM, so `stop` ends naos too, and
+today differs from `shutdown` in name only.
+
+The socket's file can be opened by you alone, and whoever can open it controls
+the VM. naos removes it when it ends, whichever way that is: a request, the
+guest stopping by itself, Ctrl-a x, or `SIGTERM` or `SIGINT`, which naos takes
+as a request to end in good order (the terminal is put back, and the exit
+status is 0). If naos cannot end in good order, because the guest's output
+goes to a pipe that nothing reads, say, a second signal kills it where it
+stands. That and `SIGKILL` leave the file behind, and the next naos given the
+same path replaces it. A path that another naos is listening on is refused.
+The path can be about 95 bytes long at most, which is the kernel's limit for a
+socket less the room naos needs to make it under a temporary name.
+
+The protocol is one JSON object per line each way, and is not stable yet:
+
+```console
+$ printf '{"request": "pause"}\n{"request": "pause"}\n' | nc -U /tmp/naos.sock
+{"ok":null}
+{"error":"the VM is already paused"}
+```
 
 ## When it doesn't work
 

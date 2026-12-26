@@ -201,6 +201,15 @@ impl MmioTransport {
         }
     }
 
+    /// The VM is being paused: let the device finish what it has under way.
+    /// See `VirtioDevice::quiesce`. Does nothing unless the device is
+    /// running.
+    pub fn quiesce(&mut self) {
+        if self.status == RUNNING && self.device.quiesce().is_err() {
+            self.fail();
+        }
+    }
+
     /// The driver kicked queue `index`: let the device serve it.
     ///
     /// Does nothing unless the device is running. A kick can arrive late,

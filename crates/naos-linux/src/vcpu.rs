@@ -44,6 +44,15 @@
 // interrupts off, and ends if it is. An idle guest is halted too, many times
 // a second, but with interrupts on, waiting for the next one.
 //
+// Pausing
+// -------
+// A pause is asked for the same way as a stop: set a flag in the `Gate` the
+// host shares with the vCPU threads, then kick. The loop looks at the gate
+// before every KVM_RUN, and waits there while a pause is wanted. `Gate::pause`
+// returns once every thread is waiting, so that the caller knows that
+// nothing is running guest code. A thread that ends is counted too, so that
+// a guest that stops at the same moment cannot leave the caller waiting.
+//
 // What this does not catch is a guest that has panicked: Linux then spins
 // with interrupts on, which looks like any busy guest. `panic=1` on the
 // kernel command line turns a panic into a reset, which does end the VM.
@@ -51,17 +60,22 @@
 use std::cell::Cell;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 
 use anyhow::{Context, Result, bail, ensure};
-use kvm_bindings::{KVM_MP_STATE_HALTED, kvm_run};
+use kvm_bindings::{
+    KVM_MP_STATE_HALTED, KVM_VCPU_TSC_CTRL, KVM_VCPU_TSC_OFFSET, KVMIO, Msrs, kvm_device_attr,
+    kvm_msr_entry, kvm_run,
+};
 use kvm_ioctls::VcpuFd;
 use libc::{c_int, c_void, siginfo_t};
 use vm_memory::GuestMemoryMmap;
+use vmm_sys_util::eventfd::EventFd;
+use vmm_sys_util::ioctl::ioctl_with_ref;
+use vmm_sys_util::ioctl_iow_nr;
 use vmm_sys_util::signal::{Killable, register_signal_handler};
 
-use crate::event_loop::ExitNotifier;
 use crate::mmio::MmioBus;
 use crate::serial::{self, SerialDevice};
 
@@ -202,15 +216,283 @@ fn halted_for_good(vcpu: &VcpuFd) -> Result<bool> {
     Ok(regs.rflags & RFLAGS_IF == 0)
 }
 
-/// Ask the vCPU thread to stop, whatever the guest is doing.
+/// Why a vCPU thread ended, when nothing went wrong.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ended {
+    /// The guest asked the platform to reset: `reboot`, or a panic with
+    /// `panic=1`.
+    Reset,
+    /// The guest halted for good: `poweroff` or `halt`, or a triple fault.
+    Halted,
+    /// The host asked, through [`stop`].
+    Stopped,
+}
+
+/// A vCPU thread: what joining it gives.
+pub type VcpuThread = JoinHandle<Result<Ended>>;
+
+/// The eventfds a vCPU thread tells the host through that the guest has
+/// stopped by itself. Nothing is written when the host asked for the stop.
+pub struct EndEvents {
+    /// The guest reset.
+    pub reset: EventFd,
+    /// The guest is gone for any other reason: it halted for good, or the
+    /// thread failed.
+    pub guest_exit: EventFd,
+}
+
+impl EndEvents {
+    /// Two new eventfds, nonblocking so that reading one that was not
+    /// written fails and does not wait.
+    pub fn new() -> Result<Self> {
+        let new = || EventFd::new(libc::EFD_NONBLOCK).context("Failed to create an eventfd");
+        Ok(Self {
+            reset: new()?,
+            guest_exit: new()?,
+        })
+    }
+
+    /// A second handle on the same two eventfds.
+    pub fn try_clone(&self) -> Result<Self> {
+        let clone = |evt: &EventFd| evt.try_clone().context("Failed to clone an eventfd");
+        Ok(Self {
+            reset: clone(&self.reset)?,
+            guest_exit: clone(&self.guest_exit)?,
+        })
+    }
+}
+
+/// Tells the host how a vCPU thread ended, when it is dropped: on a clean
+/// end, on an error and on a panic alike.
+struct EndGuard {
+    events: EndEvents,
+    gate: Arc<Gate>,
+    /// Set when the loop returned without an error.
+    ended: Option<Ended>,
+}
+
+impl Drop for EndGuard {
+    fn drop(&mut self) {
+        // Before the event: whoever it wakes may ask for a pause, which
+        // must already see that this thread will never wait.
+        self.gate.thread_ended();
+        // A write fails only when the counter is at its maximum, and then
+        // the event is pending anyway.
+        let _ = match self.ended {
+            Some(Ended::Stopped) => Ok(()),
+            Some(Ended::Reset) => self.events.reset.write(1),
+            Some(Ended::Halted) | None => self.events.guest_exit.write(1),
+        };
+    }
+}
+
+/// What the host wants of the vCPU threads, and where they have got to with
+/// it. One is shared by the host and every vCPU thread of a VM.
+#[derive(Default)]
+pub struct Gate {
+    /// The threads are to end.
+    stop: AtomicBool,
+    /// The threads are to wait. Read before every `KVM_RUN`, so it is
+    /// outside the lock; it only changes with the lock held.
+    pause: AtomicBool,
+    threads: Mutex<Threads>,
+    /// Signalled when anything above changes.
+    changed: Condvar,
+}
+
+/// How many vCPU threads are where.
+#[derive(Default)]
+struct Threads {
+    /// Waiting in [`Gate::wait_while_paused`].
+    waiting: usize,
+    /// Ended, for any reason.
+    ended: usize,
+}
+
+impl Gate {
+    fn threads(&self) -> MutexGuard<'_, Threads> {
+        // The counts are whole numbers changed in one step each, so they
+        // are still right after a panic on another thread.
+        self.threads.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Whether the threads have been asked to end.
+    pub fn stop_requested(&self) -> bool {
+        self.stop.load(Ordering::Acquire)
+    }
+
+    /// Ask the threads to end, and wake any that are waiting out a pause.
+    /// A thread inside `KVM_RUN` also needs a kick: see [`stop`].
+    pub fn request_stop(&self) {
+        let _threads = self.threads();
+        self.stop.store(true, Ordering::Release);
+        self.changed.notify_all();
+    }
+
+    /// Stop every thread in `vcpus` where it is, and return when all of
+    /// them are waiting.
+    ///
+    /// Fails, and asks for no pause, if a thread has ended: there is then
+    /// no guest to pause.
+    pub fn pause(&self, vcpus: &[VcpuThread]) -> Result<()> {
+        let mut threads = self.threads();
+        // The flag first: a thread relies on seeing it once the signal has
+        // interrupted it.
+        self.pause.store(true, Ordering::Release);
+        for vcpu in vcpus {
+            // This fails only if the thread is already gone, which the
+            // count below shows.
+            let _ = vcpu.kill(KICK_SIGNAL);
+        }
+        while threads.ended == 0 && threads.waiting < vcpus.len() {
+            threads = self
+                .changed
+                .wait(threads)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        if threads.ended > 0 {
+            self.pause.store(false, Ordering::Release);
+            self.changed.notify_all();
+            bail!("the guest has stopped");
+        }
+        Ok(())
+    }
+
+    /// Let the threads that are waiting out a pause go on.
+    pub fn resume(&self) {
+        let _threads = self.threads();
+        self.pause.store(false, Ordering::Release);
+        self.changed.notify_all();
+    }
+
+    /// On a vCPU thread: wait for as long as a pause is wanted.
+    ///
+    /// `before` runs once if there is a wait, before the host is told that
+    /// this thread is waiting, and what it returns is returned once the
+    /// wait is over. Returns `None` if there was no wait.
+    fn wait_while_paused<T>(&self, before: impl FnOnce() -> T) -> Option<T> {
+        if !self.pause.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut threads = self.threads();
+        let wanted = |gate: &Self| gate.pause.load(Ordering::Acquire) && !gate.stop_requested();
+        if !wanted(self) {
+            return None;
+        }
+        let before = before();
+        threads.waiting += 1;
+        self.changed.notify_all();
+        while wanted(self) {
+            threads = self
+                .changed
+                .wait(threads)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        threads.waiting -= 1;
+        Some(before)
+    }
+
+    /// On a vCPU thread: it is about to end.
+    fn thread_ended(&self) {
+        self.threads().ended += 1;
+        self.changed.notify_all();
+    }
+}
+
+/// The MSR that holds a vCPU's time-stamp counter.
+const MSR_IA32_TSC: u32 = 0x10;
+
+// `KVM_GET_DEVICE_ATTR` and `KVM_SET_DEVICE_ATTR`, which `kvm-ioctls` has
+// for a vCPU on aarch64 only.
+ioctl_iow_nr!(KVM_GET_DEVICE_ATTR, KVMIO, 0xe2, kvm_device_attr);
+ioctl_iow_nr!(KVM_SET_DEVICE_ATTR, KVMIO, 0xe1, kvm_device_attr);
+
+/// What the guest's time-stamp counter reads now.
+fn guest_tsc(vcpu: &VcpuFd) -> Result<u64> {
+    let entry = kvm_msr_entry {
+        index: MSR_IA32_TSC,
+        ..Default::default()
+    };
+    let mut msrs = Msrs::from_entries(&[entry]).context("Failed to build an MSR list")?;
+    let read = vcpu
+        .get_msrs(&mut msrs)
+        .context("Failed to read the guest's TSC")?;
+    ensure!(read == 1, "KVM did not read the guest's TSC");
+    Ok(msrs.as_slice()[0].data)
+}
+
+/// Read or write the offset KVM adds to the host's TSC to make this
+/// vCPU's. Fails on a kernel before 5.16, which has no such attribute.
+fn tsc_offset(vcpu: &VcpuFd, request: libc::c_ulong, offset: &mut u64) -> std::io::Result<()> {
+    let attr = kvm_device_attr {
+        flags: 0,
+        group: KVM_VCPU_TSC_CTRL,
+        attr: u64::from(KVM_VCPU_TSC_OFFSET),
+        addr: ptr::from_mut(offset) as u64,
+    };
+    // SAFETY: `vcpu` is an open vCPU fd, `attr` is a whole `kvm_device_attr`
+    // that the kernel only reads, and its `addr` points at a `u64` that is
+    // borrowed mutably for the length of the call, which is what the kernel
+    // reads or writes for this attribute.
+    let failed = unsafe { ioctl_with_ref(vcpu, request, &attr) };
+    if failed < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// On a vCPU thread that is about to run the guest again after a pause:
+/// take the pause out of the guest's time.
+///
+/// A guest's clock is one of two things. With KVM's clock, the host puts
+/// the saved value back (see `RunningVm::resume`). With the TSC, which
+/// Linux prefers when the processor says its TSC never stops, the counter
+/// went on counting through the pause, so it is set back here to what it
+/// read when the vCPU stopped. Both are done whichever the guest uses.
+///
+/// Nothing here can be allowed to stop the guest, so a failure leaves the
+/// guest's clock ahead by the length of the pause and is otherwise ignored.
+fn after_pause(vcpu: &VcpuFd, tsc_at_pause: Result<u64>) {
+    if let (Ok(at_pause), Ok(now)) = (tsc_at_pause, guest_tsc(vcpu)) {
+        let mut offset = 0;
+        let moved_back = tsc_offset(vcpu, KVM_GET_DEVICE_ATTR(), &mut offset).and_then(|()| {
+            // The counter wraps, and so does its offset.
+            offset = offset.wrapping_sub(now.wrapping_sub(at_pause));
+            tsc_offset(vcpu, KVM_SET_DEVICE_ATTR(), &mut offset)
+        });
+        if moved_back.is_err() {
+            // An older kernel: write the counter itself. KVM takes a value
+            // within a second of the one it expects for an attempt to keep
+            // vCPUs in step, and ignores it, so a pause shorter than that
+            // stays in the guest's time.
+            let entry = kvm_msr_entry {
+                index: MSR_IA32_TSC,
+                data: at_pause,
+                ..Default::default()
+            };
+            if let Ok(msrs) = Msrs::from_entries(&[entry]) {
+                let _ = vcpu.set_msrs(&msrs);
+            }
+        }
+    }
+    // Tell the guest's kernel that it was stopped by the host, so that its
+    // watchdogs do not take the pause for a hang. This also has KVM write
+    // this vCPU's copy of its clock again, which the change to the TSC made
+    // stale. It fails for a guest that does not use KVM's clock, which has
+    // neither the watchdog nor the copy.
+    let _ = vcpu.kvmclock_ctrl();
+}
+
+/// Ask the vCPU thread to stop, whatever the guest is doing, and whether or
+/// not it is paused.
 ///
 /// Safe to call more than once, and on a thread that has already ended. Must
 /// not be called after the thread has been joined, which the borrow of
 /// `handle` enforces.
-pub fn stop(handle: &JoinHandle<Result<()>>, stop_flag: &AtomicBool) {
+pub fn stop(handle: &VcpuThread, gate: &Gate) {
     // The flag first: the vCPU loop relies on seeing it once the signal has
     // interrupted it.
-    stop_flag.store(true, Ordering::Release);
+    gate.request_stop();
     // This fails only if the thread is already gone, which is the goal.
     let _ = handle.kill(KICK_SIGNAL);
 }
@@ -222,16 +504,16 @@ pub fn stop(handle: &JoinHandle<Result<()>>, stop_flag: &AtomicBool) {
 /// long as the guest can run. The caller must keep the `VmFd` alive until it
 /// has joined the thread.
 ///
-/// `exit` is dropped when the thread ends, which stops the event loop. Setting
-/// `stop_flag` through [`stop`] ends the thread from the host side.
+/// When the thread ends by itself it writes one of `events`: see
+/// [`EndEvents`]. [`stop`] ends it from the host side, through `gate`.
 pub fn spawn(
     vcpu: VcpuFd,
     serial_dev: Arc<Mutex<SerialDevice>>,
     bus: MmioBus,
     guest_mem: Arc<GuestMemoryMmap>,
-    exit: ExitNotifier,
-    stop_flag: Arc<AtomicBool>,
-) -> Result<JoinHandle<Result<()>>> {
+    events: EndEvents,
+    gate: Arc<Gate>,
+) -> Result<VcpuThread> {
     // Install the handler before the thread exists. `KICK_SIGNAL` would
     // otherwise keep its default action, which is to kill the process.
     // Installing it again for another vCPU is harmless.
@@ -243,15 +525,21 @@ pub fn spawn(
         .spawn(move || {
             // Locals drop in reverse order: the kick target is cleared, the
             // vCPU closes, the memory reference is released, and then the
-            // event loop is told. That holds on a panic too.
-            let _exit = exit;
+            // host is told. That holds on a panic too.
+            let mut end = EndGuard {
+                events,
+                gate: Arc::clone(&gate),
+                ended: None,
+            };
             let _guest_mem = guest_mem;
             let mut vcpu = vcpu;
             let _kick_target = KickTarget::register(&mut vcpu);
             // After the kick target, so that it is dropped before it: the
             // timer stops while its signal still means something.
             let _halt_check = HaltCheck::start()?;
-            run(&mut vcpu, &serial_dev, &bus, &stop_flag)
+            let ended = run(&mut vcpu, &serial_dev, &bus, &gate)?;
+            end.ended = Some(ended);
+            Ok(ended)
         })
         .context("Failed to spawn the vCPU thread")
 }
@@ -259,17 +547,25 @@ pub fn spawn(
 /// Run the vCPU until the guest resets or halts for good, the host asks it
 /// to stop, or an unhandled exit occurs.
 ///
-/// This function does not return until the VM is done. It returns `Ok(())`
-/// when the guest halted or reset, and when `stop_flag` was set. On unexpected
-/// exits, it returns an error describing the exit reason.
+/// This function does not return until the VM is done. It returns why it
+/// ended: the guest reset, the guest halted, or `gate` was asked for a
+/// stop. On unexpected exits, it returns an error describing the exit
+/// reason.
 pub fn run(
     vcpu: &mut VcpuFd,
     serial_dev: &Mutex<SerialDevice>,
     bus: &MmioBus,
-    stop_flag: &AtomicBool,
-) -> Result<()> {
+    gate: &Gate,
+) -> Result<Ended> {
     // Check before every KVM_RUN, never after: see the header of this file.
-    while !stop_flag.load(Ordering::Acquire) {
+    loop {
+        let paused = gate.wait_while_paused(|| guest_tsc(vcpu));
+        if gate.stop_requested() {
+            return Ok(Ended::Stopped);
+        }
+        if let Some(tsc_at_pause) = paused {
+            after_pause(vcpu, tsc_at_pause);
+        }
         // KVM_RUN: enter the guest. This blocks until a vmexit occurs.
         // The guest could run for microseconds or milliseconds depending
         // on what it's doing. During kernel boot, exits are frequent
@@ -285,7 +581,7 @@ pub fn run(
                 // This is also the moment to look at the guest: see "Noticing
                 // a guest that has halted for good" in the header.
                 if halted_for_good(vcpu)? {
-                    break;
+                    return Ok(Ended::Halted);
                 }
                 continue;
             }
@@ -305,7 +601,7 @@ pub fn run(
                     // reset request is our cue to stop — the same clean exit as
                     // Hlt. Without this the kernel spins forever retrying the
                     // reset and naos never returns.
-                    break;
+                    return Ok(Ended::Reset);
                 }
                 // Any other port is silently ignored. A real VMM would log
                 // these; for the MVP the kernel probes ports we don't emulate
@@ -338,7 +634,7 @@ pub fn run(
             // itself: see `halted_for_good`. The tests' small guests do not.
             // Shutdown: a triple fault. Both are a clean exit for us.
             kvm_ioctls::VcpuExit::Hlt | kvm_ioctls::VcpuExit::Shutdown => {
-                break;
+                return Ok(Ended::Halted);
             }
 
             // --- Everything else ---
@@ -349,8 +645,6 @@ pub fn run(
             }
         }
     }
-
-    Ok(())
 }
 
 /// The 8042 keyboard-controller command port. `reboot=k` resets the machine by
@@ -379,24 +673,24 @@ fn is_reset_request(port: u16, data: &[u8]) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex};
-    use std::thread::{self, JoinHandle};
+    use std::thread;
     use std::time::{Duration, Instant};
 
-    use anyhow::{Result, bail};
+    use anyhow::bail;
     use kvm_bindings::{KVM_GUESTDBG_ENABLE, KVM_GUESTDBG_USE_SW_BP, kvm_guest_debug};
     use kvm_ioctls::{VcpuFd, VmFd};
     use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap};
+    use vmm_sys_util::eventfd::EventFd;
     use vmm_sys_util::signal::{Killable, register_signal_handler};
 
     use super::{
-        HaltCheck, KBD_CMD_PORT, KBD_RESET_CMD, KICK_SIGNAL, KVM_RUN, KickTarget, PCI_RESET_BIT,
-        PCI_RESET_PORT, handle_kick, is_reset_request, run, spawn, stop,
+        EndEvents, Ended, Gate, HaltCheck, KBD_CMD_PORT, KBD_RESET_CMD, KICK_SIGNAL, KVM_RUN,
+        KickTarget, PCI_RESET_BIT, PCI_RESET_PORT, VcpuThread, handle_kick, is_reset_request, run,
+        spawn, stop,
     };
-    use crate::event_loop::{ExitNotifier, exit_event};
     use crate::mmio::MmioBus;
-    use crate::vmm::{join_thread, supervise};
+    use crate::vm::{join_thread, supervise};
 
     /// The full-reset bit (cold vs warm) accompanies the system-reset bit on the
     /// PCI reset register; it must not, on its own, count as a reset request.
@@ -503,31 +797,33 @@ mod tests {
     /// `jmp $`: the guest spins forever without ever exiting to userspace.
     const SPIN: [u8; 2] = [0xEB, 0xFE];
 
+    /// Counts down from 4096 and then halts: a guest that stops by itself
+    /// a moment after it starts.
+    ///   mov ecx, 0x1000; again: dec ecx; jnz again; hlt
+    const SHORT_COUNT_THEN_HLT: [u8; 10] =
+        [0xB9, 0x00, 0x10, 0x00, 0x00, 0xFF, 0xC9, 0x75, 0xFC, 0xF4];
+
     /// Long enough for the vCPU thread to be inside `KVM_RUN`.
     const SETTLE: Duration = Duration::from_millis(20);
 
     /// Start `code` on a vCPU thread. The `VmFd` must outlive the thread.
-    fn start(code: &[u8], stop_flag: &Arc<AtomicBool>) -> Option<(VmFd, JoinHandle<Result<()>>)> {
-        start_in(code, stop_flag, false)
+    fn start(code: &[u8], gate: &Arc<Gate>) -> Option<(VmFd, VcpuThread)> {
+        start_in(code, gate, false)
     }
 
-    fn start_in(
-        code: &[u8],
-        stop_flag: &Arc<AtomicBool>,
-        irq_chip: bool,
-    ) -> Option<(VmFd, JoinHandle<Result<()>>)> {
+    fn start_in(code: &[u8], gate: &Arc<Gate>, irq_chip: bool) -> Option<(VmFd, VcpuThread)> {
         let (vm, mem, vcpu) = guest_in(code, irq_chip)?;
         let serial = Arc::new(Mutex::new(
             crate::serial::create(Box::new(std::io::stdout())).unwrap(),
         ));
-        let notifier = ExitNotifier::new(exit_event().unwrap());
+        let notifier = EndEvents::new().unwrap();
         let handle = spawn(
             vcpu,
             serial,
             MmioBus::default(),
             mem,
             notifier,
-            Arc::clone(stop_flag),
+            Arc::clone(gate),
         )
         .unwrap();
         Some((vm, handle))
@@ -539,14 +835,14 @@ mod tests {
     // for it.
     #[test]
     fn a_guest_halted_with_interrupts_off_ends_the_vcpu_thread() {
-        let stop_flag = Arc::new(AtomicBool::new(false));
+        let gate = Arc::new(Gate::default());
         let started = Instant::now();
-        let Some((_vm, handle)) = start_in(&HLT, &stop_flag, true) else {
+        let Some((_vm, handle)) = start_in(&HLT, &gate, true) else {
             return;
         };
         // Nobody stops it. It is noticed at the next check.
         join_thread(handle, "vCPU").unwrap();
-        assert!(!stop_flag.load(Ordering::Acquire));
+        assert!(!gate.stop_requested());
         assert!(started.elapsed() < Duration::from_secs(5));
     }
 
@@ -557,14 +853,14 @@ mod tests {
         // sti; hlt; jmp to the hlt
         const IDLE: [u8; 4] = [0xFB, 0xF4, 0xEB, 0xFD];
 
-        let stop_flag = Arc::new(AtomicBool::new(false));
-        let Some((_vm, handle)) = start_in(&IDLE, &stop_flag, true) else {
+        let gate = Arc::new(Gate::default());
+        let Some((_vm, handle)) = start_in(&IDLE, &gate, true) else {
             return;
         };
         // Long enough for two checks.
         thread::sleep(Duration::from_millis(2500));
         assert!(!handle.is_finished(), "an idle guest was taken for dead");
-        stop(&handle, &stop_flag);
+        stop(&handle, &gate);
         join_thread(handle, "vCPU").unwrap();
     }
 
@@ -572,14 +868,14 @@ mod tests {
     // stretches of ordinary work, and a check can land in one.
     #[test]
     fn a_busy_guest_with_interrupts_off_keeps_running() {
-        let stop_flag = Arc::new(AtomicBool::new(false));
-        let Some((_vm, handle)) = start_in(&SPIN, &stop_flag, true) else {
+        let gate = Arc::new(Gate::default());
+        let Some((_vm, handle)) = start_in(&SPIN, &gate, true) else {
             return;
         };
         // Long enough for two checks.
         thread::sleep(Duration::from_millis(2500));
         assert!(!handle.is_finished(), "a busy guest was taken for dead");
-        stop(&handle, &stop_flag);
+        stop(&handle, &gate);
         join_thread(handle, "vCPU").unwrap();
     }
 
@@ -638,13 +934,7 @@ mod tests {
             return;
         };
         let serial = Mutex::new(crate::serial::create(Box::new(std::io::stdout())).unwrap());
-        run(
-            &mut vcpu,
-            &serial,
-            &MmioBus::default(),
-            &AtomicBool::new(false),
-        )
-        .unwrap();
+        run(&mut vcpu, &serial, &MmioBus::default(), &Gate::default()).unwrap();
     }
 
     /// Guest RAM in these tests is 2 MiB, so this address is mapped by the
@@ -669,7 +959,7 @@ mod tests {
         regs.rax = eax.into();
         vcpu.set_regs(&regs).unwrap();
         let serial = Mutex::new(crate::serial::create(Box::new(std::io::stdout())).unwrap());
-        run(&mut vcpu, &serial, bus, &AtomicBool::new(false)).unwrap();
+        run(&mut vcpu, &serial, bus, &Gate::default()).unwrap();
         Some(vcpu.get_regs().unwrap().rax)
     }
 
@@ -712,15 +1002,7 @@ mod tests {
             return;
         };
         let serial = Mutex::new(crate::serial::create(Box::new(std::io::stdout())).unwrap());
-        assert!(
-            run(
-                &mut vcpu,
-                &serial,
-                &MmioBus::default(),
-                &AtomicBool::new(false)
-            )
-            .is_err()
-        );
+        assert!(run(&mut vcpu, &serial, &MmioBus::default(), &Gate::default()).is_err());
     }
 
     #[test]
@@ -729,12 +1011,11 @@ mod tests {
             return;
         };
         let serial = Mutex::new(crate::serial::create(Box::new(std::io::stdout())).unwrap());
-        run(
-            &mut vcpu,
-            &serial,
-            &MmioBus::default(),
-            &AtomicBool::new(true),
-        )
+        run(&mut vcpu, &serial, &MmioBus::default(), &{
+            let gate = Gate::default();
+            gate.request_stop();
+            gate
+        })
         .unwrap();
     }
 
@@ -746,26 +1027,27 @@ mod tests {
         let serial = Arc::new(Mutex::new(
             crate::serial::create(Box::new(std::io::stdout())).unwrap(),
         ));
-        let exit_evt = exit_event().unwrap();
-        let notifier = ExitNotifier::new(exit_evt.try_clone().unwrap());
+        let events = EndEvents::new().unwrap();
+        let notifier = events.try_clone().unwrap();
         // Nonblocking: this read fails while nothing has been written.
-        assert!(exit_evt.read().is_err());
+        assert!(events.guest_exit.read().is_err());
 
-        let stop_flag = Arc::new(AtomicBool::new(false));
+        let gate = Arc::new(Gate::default());
         let handle = spawn(
             vcpu,
             serial,
             MmioBus::default(),
             Arc::clone(&mem),
             notifier,
-            stop_flag,
+            gate,
         )
         .unwrap();
         join_thread(handle, "vCPU").unwrap();
         // The thread released its reference to guest memory when it ended,
-        // and signalled the event loop.
+        // and told the host that the guest is gone, and not that it reset.
         assert_eq!(Arc::strong_count(&mem), 1);
-        assert_eq!(exit_evt.read().unwrap(), 1);
+        assert_eq!(events.guest_exit.read().unwrap(), 1);
+        assert!(events.reset.read().is_err());
     }
 
     #[test]
@@ -776,26 +1058,26 @@ mod tests {
         let serial = Arc::new(Mutex::new(
             crate::serial::create(Box::new(std::io::stdout())).unwrap(),
         ));
-        let exit_evt = exit_event().unwrap();
-        let notifier = ExitNotifier::new(exit_evt.try_clone().unwrap());
-        let stop_flag = Arc::new(AtomicBool::new(false));
-        let handle = spawn(vcpu, serial, MmioBus::default(), mem, notifier, stop_flag).unwrap();
+        let events = EndEvents::new().unwrap();
+        let notifier = events.try_clone().unwrap();
+        let gate = Arc::new(Gate::default());
+        let handle = spawn(vcpu, serial, MmioBus::default(), mem, notifier, gate).unwrap();
         let error = join_thread(handle, "vCPU").unwrap_err();
         assert!(error.to_string().contains("Unexpected vCPU exit"));
-        assert_eq!(exit_evt.read().unwrap(), 1);
+        assert_eq!(events.guest_exit.read().unwrap(), 1);
     }
 
     #[test]
     fn stop_ends_a_spinning_guest() {
-        let stop_flag = Arc::new(AtomicBool::new(false));
-        let Some((_vm, handle)) = start(&SPIN, &stop_flag) else {
+        let gate = Arc::new(Gate::default());
+        let Some((_vm, handle)) = start(&SPIN, &gate) else {
             return;
         };
         thread::sleep(SETTLE);
         assert!(!handle.is_finished());
 
-        stop(&handle, &stop_flag);
-        stop(&handle, &stop_flag); // A second request is harmless.
+        stop(&handle, &gate);
+        stop(&handle, &gate); // A second request is harmless.
         join_thread(handle, "vCPU").unwrap();
     }
 
@@ -804,25 +1086,25 @@ mod tests {
         // No sleep: the request races with thread start-up, and must win
         // whichever side gets there first.
         for _ in 0..50 {
-            let stop_flag = Arc::new(AtomicBool::new(false));
-            let Some((_vm, handle)) = start(&SPIN, &stop_flag) else {
+            let gate = Arc::new(Gate::default());
+            let Some((_vm, handle)) = start(&SPIN, &gate) else {
                 return;
             };
-            stop(&handle, &stop_flag);
+            stop(&handle, &gate);
             join_thread(handle, "vCPU").unwrap();
         }
     }
 
     #[test]
     fn stop_after_the_guest_has_halted_is_harmless() {
-        let stop_flag = Arc::new(AtomicBool::new(false));
-        let Some((_vm, handle)) = start(&HLT, &stop_flag) else {
+        let gate = Arc::new(Gate::default());
+        let Some((_vm, handle)) = start(&HLT, &gate) else {
             return;
         };
         while !handle.is_finished() {
             thread::yield_now();
         }
-        stop(&handle, &stop_flag);
+        stop(&handle, &gate);
         join_thread(handle, "vCPU").unwrap();
     }
 
@@ -835,8 +1117,8 @@ mod tests {
         const COUNT_DOWN_THEN_HLT: [u8; 10] =
             [0xB9, 0x00, 0x00, 0x00, 0x40, 0xFF, 0xC9, 0x75, 0xFC, 0xF4];
 
-        let stop_flag = Arc::new(AtomicBool::new(false));
-        let Some((_vm, handle)) = start(&COUNT_DOWN_THEN_HLT, &stop_flag) else {
+        let gate = Arc::new(Gate::default());
+        let Some((_vm, handle)) = start(&COUNT_DOWN_THEN_HLT, &gate) else {
             return;
         };
         for _ in 0..5 {
@@ -845,7 +1127,7 @@ mod tests {
         }
         // No stop request: the guest ends by itself.
         join_thread(handle, "vCPU").unwrap();
-        assert!(!stop_flag.load(Ordering::Acquire));
+        assert!(!gate.stop_requested());
     }
 
     // The case a no-op handler gets wrong: the signal arrives after the loop
@@ -875,13 +1157,7 @@ mod tests {
         // The first KVM_RUN returns EINTR. With the stop flag clear, the loop
         // must clear `immediate_exit` and run the guest to its HLT.
         kick_self();
-        run(
-            &mut vcpu,
-            &serial,
-            &MmioBus::default(),
-            &AtomicBool::new(false),
-        )
-        .unwrap();
+        run(&mut vcpu, &serial, &MmioBus::default(), &Gate::default()).unwrap();
         assert_eq!(vcpu.get_kvm_run().immediate_exit, 0);
     }
 
@@ -906,8 +1182,8 @@ mod tests {
     // is still running, and the supervisor must stop the guest to report it.
     #[test]
     fn supervisor_stops_the_guest_when_the_event_loop_fails() {
-        let stop_flag = Arc::new(AtomicBool::new(false));
-        let Some((_vm, vcpu)) = start(&SPIN, &stop_flag) else {
+        let gate = Arc::new(Gate::default());
+        let Some((_vm, vcpu)) = start(&SPIN, &gate) else {
             return;
         };
         let event_loop = thread::spawn(|| {
@@ -915,7 +1191,205 @@ mod tests {
             bail!("epoll broke")
         });
 
-        let error = supervise(event_loop, Ok(vcpu), &stop_flag).unwrap_err();
+        let stop_loop = crate::event_loop::exit_event().unwrap();
+        let error = supervise(vec![vcpu], &gate, event_loop, &stop_loop).unwrap_err();
         assert_eq!(error.to_string(), "epoll broke");
+        // The loop was told to stop, which a real one would have needed.
+        assert_eq!(stop_loop.read().unwrap(), 1);
+    }
+
+    /// An event loop that ends when it is told to.
+    fn idle_loop() -> (thread::JoinHandle<anyhow::Result<()>>, EventFd) {
+        let stop_loop = crate::event_loop::exit_event().unwrap();
+        let handle =
+            crate::event_loop::spawn_alone(stop_loop.try_clone().unwrap(), Vec::new()).unwrap();
+        (handle, stop_loop)
+    }
+
+    // Joining says how the guest ended: by itself, or because it was asked.
+    #[test]
+    fn joining_says_whether_the_guest_stopped_itself() {
+        // A guest that halted before anyone asked.
+        let gate = Arc::new(Gate::default());
+        let Some((_vm, vcpu)) = start(&HLT, &gate) else {
+            return;
+        };
+        while !vcpu.is_finished() {
+            thread::sleep(Duration::from_millis(1));
+        }
+        let (event_loop, stop_loop) = idle_loop();
+        let ended = supervise(vec![vcpu], &gate, event_loop, &stop_loop).unwrap();
+        assert_eq!(ended, Ended::Halted);
+
+        // A guest that would have run for ever.
+        let gate = Arc::new(Gate::default());
+        let (_vm, vcpu) = start(&SPIN, &gate).unwrap();
+        let (event_loop, stop_loop) = idle_loop();
+        let ended = supervise(vec![vcpu], &gate, event_loop, &stop_loop).unwrap();
+        assert_eq!(ended, Ended::Stopped);
+    }
+
+    // The 8042 reset is how a Linux guest reboots here, and the host has
+    // to be able to tell it from a halt.
+    #[test]
+    fn a_reset_is_told_apart_from_a_halt() {
+        // mov al, 0xfe; out 0x64, al; hlt
+        let reset = [0xb0, KBD_RESET_CMD, 0xe6, 0x64, 0xf4];
+        let Some((_vm, mem, vcpu)) = guest(&reset) else {
+            return;
+        };
+        let serial = Arc::new(Mutex::new(
+            crate::serial::create(Box::new(std::io::stdout())).unwrap(),
+        ));
+        let events = EndEvents::new().unwrap();
+        let gate = Arc::new(Gate::default());
+        let handle = spawn(
+            vcpu,
+            serial,
+            MmioBus::default(),
+            mem,
+            events.try_clone().unwrap(),
+            gate,
+        )
+        .unwrap();
+        assert_eq!(join_thread(handle, "vCPU").unwrap(), Ended::Reset);
+        assert_eq!(events.reset.read().unwrap(), 1);
+        assert!(events.guest_exit.read().is_err());
+    }
+
+    // A thread the host stopped tells nobody: the host knows.
+    #[test]
+    fn a_stopped_guest_writes_neither_event() {
+        let Some((_vm, mem, vcpu)) = guest(&SPIN) else {
+            return;
+        };
+        let serial = Arc::new(Mutex::new(
+            crate::serial::create(Box::new(std::io::stdout())).unwrap(),
+        ));
+        let events = EndEvents::new().unwrap();
+        let gate = Arc::new(Gate::default());
+        let handle = spawn(
+            vcpu,
+            serial,
+            MmioBus::default(),
+            mem,
+            events.try_clone().unwrap(),
+            Arc::clone(&gate),
+        )
+        .unwrap();
+        thread::sleep(SETTLE);
+        stop(&handle, &gate);
+        assert_eq!(join_thread(handle, "vCPU").unwrap(), Ended::Stopped);
+        assert!(events.reset.read().is_err());
+        assert!(events.guest_exit.read().is_err());
+    }
+
+    /// A running guest that counts in its memory.
+    fn pause_guest() -> Option<(VmFd, VcpuThread, Arc<Gate>, Arc<GuestMemoryMmap>)> {
+        // The guest adds one to a word of its memory, for ever:
+        //   mov ebx, COUNTER; again: inc dword [rbx]; jmp again
+        let count = [0xbb, 0x00, 0x00, 0x18, 0x00, 0xff, 0x03, 0xeb, 0xfc];
+        let (vm, mem, vcpu) = guest(&count)?;
+        let serial = Arc::new(Mutex::new(
+            crate::serial::create(Box::new(std::io::stdout())).unwrap(),
+        ));
+        let gate = Arc::new(Gate::default());
+        let handle = spawn(
+            vcpu,
+            serial,
+            MmioBus::default(),
+            Arc::clone(&mem),
+            EndEvents::new().unwrap(),
+            Arc::clone(&gate),
+        )
+        .unwrap();
+        Some((vm, handle, gate, mem))
+    }
+
+    /// The number the counting guest adds to, which is in its memory at
+    /// 1.5 MiB: above its code, and inside the 2 MiB it has.
+    fn counter(mem: &GuestMemoryMmap) -> u32 {
+        mem.read_obj(GuestAddress(0x18_0000)).unwrap()
+    }
+
+    // While paused the guest runs no instruction at all, and goes on from
+    // where it was.
+    #[test]
+    fn a_paused_guest_runs_nothing_until_it_is_resumed() {
+        let Some((_vm, handle, gate, mem)) = pause_guest() else {
+            return;
+        };
+        let vcpus = [handle];
+        for _ in 0..20 {
+            gate.pause(&vcpus).unwrap();
+            // It has returned, so the thread is already waiting: not about
+            // to be.
+            assert_eq!(gate.threads().waiting, 1);
+            let at_pause = counter(&mem);
+            thread::sleep(Duration::from_millis(20));
+            assert_eq!(counter(&mem), at_pause, "the guest ran while paused");
+            // A second pause of a paused guest returns too.
+            gate.pause(&vcpus).unwrap();
+
+            gate.resume();
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while counter(&mem) == at_pause {
+                assert!(Instant::now() < deadline, "the guest did not go on");
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+        let [handle] = vcpus;
+        stop(&handle, &gate);
+        assert_eq!(join_thread(handle, "vCPU").unwrap(), Ended::Stopped);
+    }
+
+    // The plug can be pulled on a paused guest.
+    #[test]
+    fn stop_ends_a_paused_guest() {
+        let Some((_vm, handle, gate, _mem)) = pause_guest() else {
+            return;
+        };
+        let vcpus = [handle];
+        gate.pause(&vcpus).unwrap();
+        let [handle] = vcpus;
+        stop(&handle, &gate);
+        assert_eq!(join_thread(handle, "vCPU").unwrap(), Ended::Stopped);
+    }
+
+    // A guest that has gone cannot be paused, and asking does not wait
+    // for ever.
+    #[test]
+    fn a_guest_that_has_stopped_cannot_be_paused() {
+        let gate = Arc::new(Gate::default());
+        let Some((_vm, handle)) = start(&HLT, &gate) else {
+            return;
+        };
+        while !handle.is_finished() {
+            thread::sleep(Duration::from_millis(1));
+        }
+        let vcpus = [handle];
+        let error = gate.pause(&vcpus).unwrap_err();
+        assert_eq!(error.to_string(), "the guest has stopped");
+        let [handle] = vcpus;
+        join_thread(handle, "vCPU").unwrap();
+    }
+
+    // A pause asked for at the moment the guest stops: either answer is
+    // right, and neither is a wait without end.
+    #[test]
+    fn a_pause_that_races_with_the_guest_stopping_returns() {
+        for _ in 0..200 {
+            let gate = Arc::new(Gate::default());
+            let Some((_vm, handle)) = start(&SHORT_COUNT_THEN_HLT, &gate) else {
+                return;
+            };
+            let vcpus = [handle];
+            if gate.pause(&vcpus).is_ok() {
+                gate.resume();
+            }
+            let [handle] = vcpus;
+            stop(&handle, &gate);
+            join_thread(handle, "vCPU").unwrap();
+        }
     }
 }

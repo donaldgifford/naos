@@ -1,7 +1,7 @@
 //! End-to-end smoke test: boot the bundled test kernel and confirm naos-linux
 //! reaches the documented success signal (the init panic) and exits cleanly.
 //!
-//! This exercises the parts no unit test can reach on its own — `Vmm::new`, the
+//! This exercises the parts no unit test can reach on its own — `Vm::new`, the
 //! vCPU run loop, serial output, and the reset-driven clean exit — by running
 //! the built binary against a real kernel.
 //!
@@ -773,6 +773,121 @@ fn a_terminal_session_types_commands_and_quits_with_ctrl_a_x() {
         console.fail(&format!("expected a clean exit, got {status:?}"));
     }
     assert_eq!(terminal_settings(&console.terminal), cooked);
+}
+
+// With a control socket, every way out of a terminal session still puts the
+// terminal back and takes the socket's file away: Ctrl-a x, and the signals
+// that would otherwise kill naos where it stands with the terminal raw.
+#[test]
+fn every_way_out_restores_the_terminal_and_removes_the_socket() {
+    let kernel = kernel_path();
+    let initramfs = busybox_initramfs_path();
+    if !kvm_accessible() || !kernel.exists() || !initramfs.exists() {
+        eprintln!(
+            "skipping boot_e2e: needs /dev/kvm access, a kernel at {}, and an initramfs at {}",
+            kernel.display(),
+            initramfs.display()
+        );
+        return;
+    }
+    // Not under the target directory, whose path may be longer than a
+    // socket's can be.
+    let socket = std::env::temp_dir().join(format!("naos-{}-ways-out.sock", std::process::id()));
+
+    for way_out in ["ctrl-a x", "SIGTERM", "SIGINT", "stop"] {
+        let _ = std::fs::remove_file(&socket);
+        let flags = [
+            "--initramfs",
+            initramfs.to_str().unwrap(),
+            "--api-socket",
+            socket.to_str().unwrap(),
+        ];
+        let mut console = Console::boot(&kernel, &flags);
+        let cooked = console.at_start;
+        console.wait_for("built-in shell");
+        console.wait_for("# ");
+        assert_ne!(terminal_settings(&console.terminal), cooked, "{way_out}");
+        assert!(socket.exists(), "{way_out}");
+
+        let signal = |signal| {
+            // SAFETY: kill takes no pointers. The child has not been waited
+            // for, so its pid is still its own.
+            let sent = unsafe { libc::kill(console.naos.id().cast_signed(), signal) };
+            assert_eq!(sent, 0);
+        };
+        match way_out {
+            "ctrl-a x" => console.type_keys(&[0x01, b'x']),
+            "SIGTERM" => signal(libc::SIGTERM),
+            "SIGINT" => signal(libc::SIGINT),
+            _ => {
+                let ctl = Command::new(env!("CARGO_BIN_EXE_naos-linux"))
+                    .args(["ctl", "--api-socket", socket.to_str().unwrap(), "stop"])
+                    .stdin(Stdio::null())
+                    .output()
+                    .unwrap();
+                assert!(ctl.status.success(), "{ctl:?}");
+            }
+        }
+
+        let status = console.wait();
+        if !status.success() {
+            console.fail(&format!("{way_out}: expected a clean exit, got {status:?}"));
+        }
+        assert_eq!(terminal_settings(&console.terminal), cooked, "{way_out}");
+        assert!(!socket.exists(), "{way_out}: the socket's file was left");
+    }
+}
+
+// A paused guest's console waits with the rest of it. What is typed is not
+// lost, and that includes Ctrl-a x: it does nothing until the guest is
+// resumed, and then it ends naos.
+#[test]
+fn keys_typed_at_a_paused_guest_wait_for_resume() {
+    let kernel = kernel_path();
+    let initramfs = busybox_initramfs_path();
+    if !kvm_accessible() || !kernel.exists() || !initramfs.exists() {
+        eprintln!(
+            "skipping boot_e2e: needs /dev/kvm access, a kernel at {}, and an initramfs at {}",
+            kernel.display(),
+            initramfs.display()
+        );
+        return;
+    }
+    let socket = std::env::temp_dir().join(format!("naos-{}-keys.sock", std::process::id()));
+    let _ = std::fs::remove_file(&socket);
+    let flags = [
+        "--initramfs",
+        initramfs.to_str().unwrap(),
+        "--api-socket",
+        socket.to_str().unwrap(),
+    ];
+    let mut console = Console::boot(&kernel, &flags);
+    console.wait_for("built-in shell");
+    console.wait_for("# ");
+    let ctl = |request: &str| {
+        let ctl = Command::new(env!("CARGO_BIN_EXE_naos-linux"))
+            .args(["ctl", "--api-socket", socket.to_str().unwrap(), request])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert!(ctl.status.success(), "{request}: {ctl:?}");
+    };
+
+    ctl("pause");
+    console.type_keys(b"echo typed-$(uname -r)\r");
+    console.type_keys(&[0x01, b'x']);
+    thread::sleep(Duration::from_millis(500));
+    assert!(
+        console.naos.try_wait().unwrap().is_none(),
+        "naos ended while paused"
+    );
+
+    ctl("resume");
+    let status = console.wait();
+    if !status.success() {
+        console.fail(&format!("expected a clean exit, got {status:?}"));
+    }
+    assert!(!socket.exists());
 }
 
 // Without `--tap` the guest has no network card at all.
