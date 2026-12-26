@@ -329,7 +329,9 @@ impl Control {
     /// everything it took has been given back.
     ///
     /// If one of its threads had failed, that is the error, and the VM is
-    /// stopped all the same.
+    /// stopped all the same. What becomes of the error is the caller's to
+    /// decide: it ends a one-shot VMM, and a reusable one keeps it for
+    /// `info`.
     fn stop_vm(&mut self) -> Result<Ended> {
         let live = match std::mem::replace(&mut self.slot, Slot::Empty) {
             Slot::Live(live) => *live,
@@ -371,9 +373,20 @@ impl Control {
             // stopped, and the loop takes one event at a time.
             bail!("A guest ended and there is no running VM");
         }
-        // Joining says how the guest ended, and whether a thread failed:
-        // that ends the process under either rule.
-        let ended = self.stop_vm()?;
+        // Joining says how the guest ended, and whether a thread failed. A
+        // one-shot VMM ends with that error, as it ends with its VM. A
+        // reusable one is left with a stopped VM, and `info` says why.
+        let ended = match self.stop_vm() {
+            Ok(ended) => ended,
+            Err(error) if self.rule == Rule::Reusable => {
+                let error = error.context("the VM failed");
+                eprintln!("naos: {error:#}");
+                self.error = Some(format!("{error:#}"));
+                self.publish();
+                return Ok(Next::Continue);
+            }
+            Err(error) => return Err(error),
+        };
         match (self.rule, ended) {
             // One-shot: the process ends with its VM, whichever way the
             // VM ended.
@@ -484,8 +497,11 @@ impl Control {
                         .start_again()
                         .context("the VM was stopped and could not be started again")
                 }),
-                // A thread of the VM had failed.
-                Err(error) => return (failed(&error), Err(error)),
+                // A thread of the VM had failed. It is stopped, and is not
+                // started again: whoever asked is told, and decides.
+                Err(error) => self.changed(|_| {
+                    Err(error.context("the VM had failed, and was not started again"))
+                }),
             },
             Request::Stop | Request::Shutdown => {
                 // Under the one-shot rule the process ends with its VM,
@@ -494,7 +510,12 @@ impl Control {
                 match self.stop_vm() {
                     Ok(_) if ends => (Ok(()), Next::End),
                     Ok(_) => (Ok(()), Next::Continue),
-                    Err(error) => return (failed(&error), Err(error)),
+                    // A thread of the VM had failed. A process that is
+                    // ending ends with that error.
+                    Err(error) if ends => return (failed(&error), Err(error)),
+                    // A reusable VMM has the stopped VM that was asked
+                    // for, and `info` says what was wrong with it.
+                    Err(error) => self.changed(|_| Err(error.context("the VM had failed"))),
                 }
             }
         };
@@ -828,5 +849,195 @@ mod tests {
             seen.1.recv().unwrap(),
             [State::Created, State::Starting, State::Created]
         );
+    }
+
+    /// `jmp $`: a guest that runs for ever.
+    const SPIN: [u8; 2] = [0xEB, 0xFE];
+    /// `int3`: with `fail_on_a_breakpoint`, a guest whose vCPU thread
+    /// fails as soon as it runs.
+    const BREAKPOINT: [u8; 1] = [0xCC];
+
+    /// Give `control` a running VM whose kernel is `code`, as `start` would,
+    /// and with a vCPU that fails at a breakpoint. `None` without KVM.
+    fn run(control: &mut Control, name: &str, code: &[u8]) -> Option<()> {
+        if !std::path::Path::new("/dev/kvm").exists()
+            || std::fs::File::options()
+                .read(true)
+                .write(true)
+                .open("/dev/kvm")
+                .is_err()
+        {
+            eprintln!("skipping: needs /dev/kvm");
+            return None;
+        }
+        let scratch =
+            std::env::temp_dir().join(format!("naos_control_{name}_{}", std::process::id()));
+        let kernel = scratch.with_extension("elf");
+        std::fs::write(
+            &kernel,
+            crate::kernel::tests::elf64_running(0x10_0000, code),
+        )
+        .unwrap();
+        let mut config = definition(kernel.to_str().unwrap());
+        config.memory_mib = 32;
+        config.console = super::super::config::ConsoleConfig::File(scratch.with_extension("log"));
+
+        let vm = super::Vm::new(&config, Vec::new()).unwrap();
+        vm.fail_on_a_breakpoint();
+        let vm = vm.start(&control.exit).unwrap();
+        super::watch(&control.epoll, vm.reset_event(), Dispatch::Reset).unwrap();
+        super::watch(&control.epoll, vm.guest_exit_event(), Dispatch::GuestExit).unwrap();
+        control.given += 1;
+        control.slot = Slot::Live(Box::new(super::Live {
+            config,
+            paused: false,
+            vm,
+            _raw_term: None,
+        }));
+        control.publish();
+        let _ = std::fs::remove_file(kernel);
+        Some(())
+    }
+
+    /// Wait for the control loop's next event, as `wait` does.
+    fn next_event(control: &Control) -> Dispatch {
+        let mut events = [super::EpollEvent::default(); 1];
+        assert_eq!(
+            control.epoll.wait(10_000, &mut events).unwrap(),
+            1,
+            "no event"
+        );
+        Dispatch::from_token(events[0].data()).unwrap()
+    }
+
+    // A VM whose thread fails does not take a reusable VMM with it: the VM
+    // is a stopped one, `info` says what went wrong, and the VMM goes on
+    // to its next VM.
+    #[test]
+    fn a_vm_that_fails_leaves_a_reusable_vmm_with_a_stopped_vm_and_the_reason() {
+        let mut reusable = control(Rule::Reusable);
+        if run(&mut reusable, "fails", &BREAKPOINT).is_none() {
+            return;
+        }
+        assert_eq!(next_event(&reusable), Dispatch::GuestExit);
+        assert_eq!(reusable.guest_ended().unwrap(), Next::Continue);
+
+        let info = reusable.report.get();
+        assert_eq!(info, reusable.info());
+        assert_eq!((info.state, info.status), (State::Stopped, Status::Error));
+        let why = info.error.unwrap();
+        assert!(why.starts_with("the VM failed: "), "{why}");
+        assert!(why.contains("Unexpected vCPU exit"), "{why}");
+        assert!(info.config.is_some());
+
+        // It is a stopped VM like any other, and the error goes with it.
+        assert!(ask(&mut reusable, Request::Stop).is_err());
+        assert_eq!(reusable.report.get().status, Status::Error);
+        assert_eq!(ask(&mut reusable, Request::Delete), Ok(Next::Continue));
+        let info = reusable.report.get();
+        assert_eq!((info.state, info.status), (State::Deleted, Status::None));
+        assert_eq!(ask(&mut reusable, Request::Create), Ok(Next::Continue));
+    }
+
+    // A one-shot VMM ends with its VM, and with the error if it failed.
+    #[test]
+    fn a_vm_that_fails_ends_a_one_shot_vmm_with_the_error() {
+        let mut one_shot = control(Rule::OneShot);
+        if run(&mut one_shot, "fails_one_shot", &BREAKPOINT).is_none() {
+            return;
+        }
+        assert_eq!(next_event(&one_shot), Dispatch::GuestExit);
+        let error = one_shot.guest_ended().unwrap_err();
+        assert!(
+            format!("{error:#}").contains("Unexpected vCPU exit"),
+            "{error:#}"
+        );
+        assert_eq!(one_shot.state(), State::Stopped);
+
+        // And when it is a request that finds the failure.
+        let mut one_shot = control(Rule::OneShot);
+        run(&mut one_shot, "fails_one_shot_stop", &BREAKPOINT).unwrap();
+        assert_eq!(next_event(&one_shot), Dispatch::GuestExit);
+        let asked = RequestLine {
+            request: Request::Stop,
+            config: None,
+        };
+        let (response, next) = one_shot.answer(asked);
+        assert!(matches!(response, Response::Error(why) if why.contains("Unexpected vCPU exit")));
+        assert!(next.is_err());
+    }
+
+    // A request can be what finds that a VM had failed. `stop` and `reboot`
+    // leave a reusable VMM with the stopped VM and the reason, and
+    // `shutdown`, which ends the process, ends it with the error.
+    #[test]
+    fn a_request_that_finds_a_failed_vm_says_so_and_a_reusable_vmm_goes_on() {
+        for (request, said) in [
+            (Request::Stop, "the VM had failed: "),
+            (
+                Request::Reboot,
+                "the VM had failed, and was not started again: ",
+            ),
+        ] {
+            let mut reusable = control(Rule::Reusable);
+            if run(&mut reusable, &format!("found_{request:?}"), &BREAKPOINT).is_none() {
+                return;
+            }
+            // The VM has failed, and the control loop has not acted on it.
+            assert_eq!(next_event(&reusable), Dispatch::GuestExit);
+            let why = ask(&mut reusable, request).unwrap_err();
+            assert!(why.starts_with(said), "{why}");
+            assert!(why.contains("Unexpected vCPU exit"), "{why}");
+            let info = reusable.report.get();
+            assert_eq!((info.state, info.status), (State::Stopped, Status::Error));
+            assert_eq!(info.error, Some(why));
+            // Nothing of the VM is left to wake the loop.
+            let mut events = [super::EpollEvent::default(); 1];
+            assert_eq!(reusable.epoll.wait(50, &mut events).unwrap(), 0);
+        }
+
+        let mut reusable = control(Rule::Reusable);
+        run(&mut reusable, "found_shutdown", &BREAKPOINT).unwrap();
+        assert_eq!(next_event(&reusable), Dispatch::GuestExit);
+        let asked = RequestLine {
+            request: Request::Shutdown,
+            config: None,
+        };
+        let (response, next) = reusable.answer(asked);
+        assert!(matches!(response, Response::Error(_)));
+        assert!(next.is_err());
+    }
+
+    // The requests that need a guest, against one that runs for ever.
+    #[test]
+    fn a_running_vm_is_paused_resumed_and_stopped() {
+        let mut reusable = control(Rule::Reusable);
+        if run(&mut reusable, "runs", &SPIN).is_none() {
+            return;
+        }
+        let state = |control: &Control| {
+            let info = control.report.get();
+            assert_eq!(info, control.info());
+            assert_eq!(info.status, Status::None);
+            info.state
+        };
+        assert_eq!(state(&reusable), State::Running);
+        assert_eq!(ask(&mut reusable, Request::Pause), Ok(Next::Continue));
+        assert_eq!(state(&reusable), State::Paused);
+        assert_eq!(
+            ask(&mut reusable, Request::Pause).unwrap_err(),
+            "the VM is already paused"
+        );
+        assert_eq!(ask(&mut reusable, Request::Resume), Ok(Next::Continue));
+        assert_eq!(state(&reusable), State::Running);
+        assert_eq!(ask(&mut reusable, Request::Stop), Ok(Next::Continue));
+        assert_eq!(state(&reusable), State::Stopped);
+
+        // One-shot, `stop` ends the process.
+        let mut one_shot = control(Rule::OneShot);
+        run(&mut one_shot, "runs_one_shot", &SPIN).unwrap();
+        assert_eq!(ask(&mut one_shot, Request::Pause), Ok(Next::Continue));
+        assert_eq!(ask(&mut one_shot, Request::Stop), Ok(Next::End));
+        assert_eq!(state(&one_shot), State::Stopped);
     }
 }

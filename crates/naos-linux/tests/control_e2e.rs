@@ -718,6 +718,35 @@ fn sigterm_and_sigint_end_naos_in_good_order() {
     }
 }
 
+/// Wait until a pipe that naos writes the guest's output to, and nobody
+/// reads, is full: the vCPU thread is then stuck writing to it.
+///
+/// The pipe holds some tens of kilobytes, the guest never stops printing,
+/// and what is in the pipe stops growing only when there is no more room.
+/// How long that takes depends on how fast the host is, so it is measured
+/// and not guessed.
+fn wait_until_full(pipe: &std::process::ChildStdout) {
+    let pipe = std::os::fd::AsRawFd::as_raw_fd(pipe);
+    let unread = || {
+        let mut bytes: libc::c_int = 0;
+        // SAFETY: FIONREAD writes one int through the pointer, which is
+        // to a live int, and the descriptor is the child's open pipe.
+        let rc = unsafe { libc::ioctl(pipe, libc::FIONREAD, &raw mut bytes) };
+        assert_eq!(rc, 0);
+        bytes
+    };
+    let full_by = Instant::now() + Duration::from_secs(GUEST_TIMEOUT_SECS.parse().unwrap());
+    let mut last = (unread(), Instant::now());
+    while last.0 < 4096 || last.1.elapsed() < Duration::from_millis(500) {
+        assert!(Instant::now() < full_by, "the pipe never filled");
+        std::thread::sleep(Duration::from_millis(20));
+        let now = unread();
+        if now != last.0 {
+            last = (now, Instant::now());
+        }
+    }
+}
+
 // The first signal asks. If naos cannot answer, the second kills it, so
 // that a person or a service manager is never left with only `SIGKILL`.
 // Here naos cannot answer because the guest's output goes to a pipe that
@@ -744,29 +773,7 @@ fn a_second_signal_kills_a_naos_that_cannot_end_in_good_order() {
         // for, so its pid is still its own.
         assert_eq!(unsafe { libc::kill(naos.id().cast_signed(), signal) }, 0);
     };
-    // Wait until the pipe is full: it holds some tens of kilobytes, the
-    // guest never stops printing, and what is in it stops growing only
-    // when there is no more room. How long that takes depends on how fast
-    // the host is, so it is measured and not guessed.
-    let pipe = std::os::fd::AsRawFd::as_raw_fd(naos.stdout.as_ref().unwrap());
-    let unread = || {
-        let mut bytes: libc::c_int = 0;
-        // SAFETY: FIONREAD writes one int through the pointer, which is
-        // to a live int, and the descriptor is the child's open pipe.
-        let rc = unsafe { libc::ioctl(pipe, libc::FIONREAD, &raw mut bytes) };
-        assert_eq!(rc, 0);
-        bytes
-    };
-    let full_by = Instant::now() + Duration::from_secs(GUEST_TIMEOUT_SECS.parse().unwrap());
-    let mut last = (unread(), Instant::now());
-    while last.0 < 4096 || last.1.elapsed() < Duration::from_millis(500) {
-        assert!(Instant::now() < full_by, "the pipe never filled");
-        std::thread::sleep(Duration::from_millis(20));
-        let now = unread();
-        if now != last.0 {
-            last = (now, Instant::now());
-        }
-    }
+    wait_until_full(naos.stdout.as_ref().unwrap());
 
     signal(&naos, libc::SIGTERM);
     std::thread::sleep(Duration::from_millis(500));
@@ -1248,4 +1255,79 @@ fn a_guest_that_resets_and_cannot_start_again_is_stopped_with_an_error() {
     assert_eq!(naos.info()["status"], "none");
     naos.ok("shutdown");
     naos.ends_cleanly();
+}
+
+// While a VM's threads are being stopped, `info` says `stopping`. Here the
+// stop is made to take as long as the test likes: the guest's output goes
+// to a pipe that nobody reads, so the vCPU thread is stuck writing to it,
+// and the control thread waits for the vCPU thread until the test reads.
+#[test]
+fn info_says_stopping_while_a_vm_is_being_stopped() {
+    if !can_run() {
+        return;
+    }
+    let socket = socket_path("stopping");
+    let cmdline =
+        format!("console=ttyS0 reboot=k panic=1 pci=off rdinit=/bin/sh -- -c \"{TICKING}\"");
+    let mut naos = Command::new(env!("CARGO_BIN_EXE_naos-linux"))
+        .args(["--kernel", kernel_path().to_str().unwrap()])
+        .args(["--initramfs", busybox_initramfs_path().to_str().unwrap()])
+        .args(["--mem", "128", "--cmdline", &cmdline])
+        .args(["--api-socket", socket.to_str().unwrap(), "--reusable"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("failed to spawn naos-linux");
+    let ctl = |request: &str| {
+        Command::new(env!("CARGO_BIN_EXE_naos-linux"))
+            .args(["ctl", "--api-socket", socket.to_str().unwrap(), request])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap()
+    };
+    let state = || {
+        let output = ctl("info").wait_with_output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let info: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        info["state"].as_str().unwrap().to_owned()
+    };
+    wait_until_full(naos.stdout.as_ref().unwrap());
+    assert_eq!(state(), "running");
+
+    // The stop cannot finish, and is not answered.
+    let mut stop = ctl("stop");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while state() != "stopping" {
+        assert!(Instant::now() < deadline, "never stopping: {}", state());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    // It stays so, however often it is asked, and the request is still
+    // waiting. Another request waits behind it.
+    let mut pause = ctl("pause");
+    std::thread::sleep(Duration::from_millis(300));
+    for _ in 0..5 {
+        assert_eq!(state(), "stopping");
+    }
+    assert!(stop.try_wait().unwrap().is_none());
+    assert!(pause.try_wait().unwrap().is_none());
+
+    // Reading the pipe lets the vCPU thread go, and the stop finish.
+    let mut output = naos.stdout.take().unwrap();
+    let reader = std::thread::spawn(move || {
+        let mut sink = Vec::new();
+        let _ = std::io::Read::read_to_end(&mut output, &mut sink);
+    });
+    assert!(stop.wait().unwrap().success());
+    assert_eq!(state(), "stopped");
+    // The request that waited is answered for the state it found.
+    let pause = pause.wait_with_output().unwrap();
+    assert_eq!(why(&pause), "Error: the VM has stopped");
+
+    assert!(ctl("shutdown").wait().unwrap().success());
+    assert!(naos.wait().unwrap().success());
+    reader.join().unwrap();
+    assert!(!socket.exists());
 }

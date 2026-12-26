@@ -111,7 +111,7 @@ fn initramfs_addr(mem_size: u64, kernel_end: u64, size: u64) -> Result<u64> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::{initramfs_addr, load, load_initramfs};
     use std::path::PathBuf;
     use vm_memory::{Address, Bytes, GuestAddress, GuestMemoryMmap};
@@ -133,7 +133,15 @@ mod tests {
     /// Build the smallest valid `x86_64` ELF the loader will accept: an ELF64
     /// header plus a single `PT_LOAD` segment of NOPs at `entry`.
     fn minimal_elf64(entry: u64) -> Vec<u8> {
-        let segment = [0x90_u8; 16]; // NOPs
+        elf64_running(entry, &[])
+    }
+
+    /// The same, with `code` at the entry point and NOPs after it: a
+    /// "kernel" of up to sixteen bytes, for tests that need a guest that
+    /// does one small thing.
+    pub(crate) fn elf64_running(entry: u64, code: &[u8]) -> Vec<u8> {
+        let mut segment = [0x90_u8; 16]; // NOPs
+        segment[..code.len()].copy_from_slice(code);
         let p_offset = ELF_HEADER_LEN + PROGRAM_HEADER_LEN;
 
         let mut elf = Vec::new();

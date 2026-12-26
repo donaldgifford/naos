@@ -54,6 +54,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Let the guest through Docker's filter when net-nat is used
 - Naos-net.sh touches only taps, and a tap has one address
 - A private socket from its first moment, and a second signal kills
+- A VM that fails leaves a reusable naos with a stopped VM, not dead
 
 ### Refactor
 
@@ -109,6 +110,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - What the review and the repeated runs of phase 2 found
 - What a VM owns and what gives it back
 - The two rules, the states, and what Phase 4 found
+- What a failed VM leads to under each rule
 
 ### Testing
 
@@ -130,6 +132,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Both rules against real guests, and the leak tests on --reusable
 - Wait for the pipe to fill, and not three seconds, before the first signal
 - Give the rebuild tests the time the coverage build needs
+- Info says stopping while a VM is being stopped
 
 ### Miscellaneous Tasks
 
