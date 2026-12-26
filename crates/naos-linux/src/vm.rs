@@ -204,6 +204,20 @@ impl Vm {
         })
     }
 
+    /// Have KVM report the guest's breakpoints to naos, which does not
+    /// handle them: a guest that executes `int3` then fails its vCPU
+    /// thread. For tests of what a failed VM leads to.
+    #[cfg(test)]
+    pub(crate) fn fail_on_a_breakpoint(&self) {
+        use kvm_bindings::{KVM_GUESTDBG_ENABLE, KVM_GUESTDBG_USE_SW_BP, kvm_guest_debug};
+        self.vcpu
+            .set_guest_debug(&kvm_guest_debug {
+                control: KVM_GUESTDBG_ENABLE | KVM_GUESTDBG_USE_SW_BP,
+                ..Default::default()
+            })
+            .expect("KVM refused guest debugging");
+    }
+
     /// Start the guest.
     ///
     /// The guest runs on the vCPU thread. The event-loop thread serves the
