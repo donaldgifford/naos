@@ -342,8 +342,8 @@ The guest boots at `10.0.15.2`, with the host, `10.0.15.1`, as its gateway. naos
 puts that on the kernel command line
 (`ip=10.0.15.2::10.0.15.1:255.255.255.252::eth0:off`), so the address is there
 before init runs and needs nothing in the image. A `ip=` of your own in
-`--cmdline` replaces it. The addresses are fixed, and a tap carries one guest: a
-second naos on the same tap stops with an error.
+`--cmdline` replaces it. A tap carries one guest: a second naos on the same tap
+stops with an error. For a second guest see "Two guests at once" below.
 
 The guest makes a new host key at every boot from the initramfs, so `ssh` will
 complain that the host has changed. For a guest you restart often:
@@ -375,7 +375,8 @@ packets you must open yourself.
 
 `just test-net-nat` tests it: a guest must reach an address in a second network
 namespace with the rule and not without it, and `net-down` must put forwarding
-back. CI runs it. It needs `sudo` and `nft`; the top of
+back. CI runs it. It removes `naos-tap0` and `naos-tap1` when it is done, so
+make them again afterwards. It needs `sudo` and `nft`; the top of
 `scripts/test-net-nat.sh` says how to run it with neither.
 
 To put the guest on your LAN instead, with an address from your own DHCP server,
@@ -386,7 +387,77 @@ Ethernet interface to the bridge, and boot the guest with `ip=dhcp` in
 
 The network tests (`tests/net_e2e.rs`) skip without `naos-tap0`, so run
 `just net-up` once for `just test` to include them. The SSH tests also need the
-key and an `ssh` client.
+key and an `ssh` client, and the test of two guests needs the second tap below.
+
+#### Two guests at once
+
+Each guest needs a tap of its own, on a network of its own. `just net-up` takes
+a tap's name and the host's address on it, and `--ip` and `--gateway` tell naos
+the guest's address there:
+
+```bash
+just net-up naos-tap1 10.0.15.5/30
+just run --kernel testdata/vmlinux --initramfs testdata/initramfs.cpio.gz \
+  --tap naos-tap1 --ip 10.0.15.6/30 --gateway 10.0.15.5
+```
+
+The gateway is the host's address on the tap. naos refuses a guest address
+that is the first or the last of its network, and a gateway outside it. `just
+net-nat naos-tap1` and `just net-down naos-tap1` act on that tap alone:
+forwarding stays on until the last tap's NAT rule is gone.
+
+Which names and addresses to use is yours to choose. naos does not hand them
+out.
+
+### A VM defined in a file
+
+`--config <FILE>` reads the VM's definition from a JSON file, in place of flags:
+
+```json
+{
+  "kernel": "testdata/vmlinux",
+  "initramfs": "testdata/initramfs.cpio.gz",
+  "memory_mib": 256,
+  "drive": { "path": "testdata/rootfs.ext4", "engine": "uring", "cache": "buffered" },
+  "net": {
+    "tap": "naos-tap0",
+    "mac": "02:00:00:12:34:56",
+    "address": "10.0.15.2/30",
+    "gateway": "10.0.15.1"
+  },
+  "console": { "file": "/tmp/guest.log" }
+}
+```
+
+```bash
+just run --config vm.json
+```
+
+Only `kernel` is needed, and `path` and `tap` where there is a `drive` or a
+`net`. Everything else takes the default its flag has. The other fields are
+`cmdline`, and `"console": "stdio"` for the terminal, which is the default. A
+field naos does not know is an error and not ignored, so that a misspelt name
+shows.
+
+A flag given with `--config` overrides what the file says, and changes nothing
+else: `just run --config vm.json --mem 512` is the file's VM with more memory.
+
+### A console in a file
+
+`--console file:<PATH>`, or `"console": { "file": "<PATH>" }` in a definition,
+sends the guest's serial output to a file. naos then reads nothing from its
+standard input and leaves the terminal alone, so it can run in the background
+or from a service manager:
+
+```bash
+just run --config vm.json --console file:/tmp/guest.log &
+tail -f /tmp/guest.log
+```
+
+The output is appended, so a second run does not wipe out the first one's log.
+A file naos makes can be read by you alone: a console shows whatever the guest
+prints. The guest gets no input, and Ctrl-a x is not there to stop it. Get in
+by SSH, and stop the guest from inside (`reboot -f` in the test image).
 
 ## When it doesn't work
 

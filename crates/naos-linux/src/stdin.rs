@@ -278,7 +278,9 @@ mod tests {
     impl Harness {
         fn new() -> Self {
             let (input, keyboard) = std::io::pipe().unwrap();
-            let serial = Arc::new(Mutex::new(serial::create().unwrap()));
+            let serial = Arc::new(Mutex::new(
+                serial::create(Box::new(std::io::stdout())).unwrap(),
+            ));
             let exit_evt = EventFd::new(libc::EFD_NONBLOCK).unwrap();
             let subscriber = Arc::new(Mutex::new(
                 StdinSubscriber::new(
@@ -393,7 +395,9 @@ mod tests {
     fn an_input_that_epoll_cannot_watch_is_ignored() {
         // What stdin is under `cargo nextest` and in most scripts.
         let null = File::open("/dev/null").unwrap();
-        let serial = Arc::new(Mutex::new(serial::create().unwrap()));
+        let serial = Arc::new(Mutex::new(
+            serial::create(Box::new(std::io::stdout())).unwrap(),
+        ));
         let exit_evt = EventFd::new(libc::EFD_NONBLOCK).unwrap();
         let subscriber = Arc::new(Mutex::new(
             StdinSubscriber::new(null.as_raw_fd(), serial, exit_evt).unwrap(),

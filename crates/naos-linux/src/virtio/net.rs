@@ -83,7 +83,10 @@ const NUM_BUFFERS_OFFSET: usize = 10;
 const MAX_FRAME: usize = 65_535;
 
 /// A network card's hardware address.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+///
+/// A definition file holds it as the text the flag takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(try_from = "String", into = "String")]
 pub struct Mac([u8; 6]);
 
 impl Mac {
@@ -144,6 +147,20 @@ impl fmt::Display for Mac {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let bytes: Vec<_> = self.0.iter().map(|byte| format!("{byte:02x}")).collect();
         f.write_str(&bytes.join(":"))
+    }
+}
+
+impl TryFrom<String> for Mac {
+    type Error = anyhow::Error;
+
+    fn try_from(text: String) -> Result<Self> {
+        text.parse()
+    }
+}
+
+impl From<Mac> for String {
+    fn from(mac: Mac) -> Self {
+        mac.to_string()
     }
 }
 

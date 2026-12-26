@@ -16,7 +16,9 @@ A Cargo workspace. The root `Cargo.toml` holds the shared package metadata and
 lints; crates live under `crates/`.
 
 - **`crates/naos-linux/`**: the KVM backend for x86_64 guests, a binary crate.
-  `vmm.rs` sets up the VM in the order KVM requires, `boot.rs` writes the boot
+  `config.rs` is a VM's definition, `VmConfig`: the flags and a JSON file
+  (`--config`) both produce one, a flag overrides the file, and a VM is built
+  from nothing else. `vmm.rs` sets up the VM in the order KVM requires, `boot.rs` writes the boot
   structures and registers, `vcpu.rs` runs the exit loop on the vCPU thread, and
   `event_loop.rs` runs the epoll loop on its own thread. `stdin.rs` forwards
   stdin to the guest's serial port from that loop, and `term.rs` puts the
@@ -55,13 +57,16 @@ Arguments after `just test` go to nextest, so `just test page_tables` runs the
 tests whose name contains "page_tables".
 
 Tests that need KVM skip themselves when `/dev/kvm` is not accessible. The e2e
-tests (`tests/boot_e2e.rs`, `tests/block_e2e.rs`, `tests/net_e2e.rs`) also skip
+tests (`tests/boot_e2e.rs`, `tests/block_e2e.rs`, `tests/net_e2e.rs`,
+`tests/config_e2e.rs`) also skip
 without `testdata/vmlinux`, and some of them without
 `testdata/initramfs.cpio.gz` or `testdata/rootfs.ext4`. The network tests skip
-without the tap `naos-tap0`, and the SSH ones without `testdata/ssh-test-key`.
+without the tap `naos-tap0`, the test of two guests without a second tap,
+`naos-tap1`, and the SSH ones without `testdata/ssh-test-key`.
 CI provides all of these and fails if a file is missing. Locally, run
 `just kernel-linux`, `just initramfs` and `just rootfs` once, in that order, and
-`just net-up` (which asks for `sudo`), so that `just test` boots real guests.
+`just net-up` and `just net-up naos-tap1 10.0.15.5/30` (which ask for `sudo`),
+so that `just test` boots real guests.
 The first three need build tools that mise does not install; see
 `DEVELOPMENT.md`.
 

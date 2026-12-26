@@ -5,7 +5,6 @@
 // Initialization follows a strict order dictated by KVM's API constraints.
 // Each step is annotated with why it happens where it does.
 
-use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -14,6 +13,7 @@ use anyhow::{Context, Result, anyhow};
 use kvm_ioctls::{Kvm, VcpuFd, VmFd};
 use vm_memory::{Address, GuestMemoryMmap};
 
+use crate::config::VmConfig;
 use crate::event_loop::ExitNotifier;
 use crate::event_loop::Subscriber;
 use crate::mmio::MmioBus;
@@ -43,6 +43,9 @@ pub struct Vmm {
     // The serial device. The vCPU thread handles the guest's port accesses
     // and the event-loop thread adds input from stdin.
     serial: Arc<Mutex<SerialDevice>>,
+    // Whether the console is the terminal. If it is not, stdin and the
+    // terminal's mode are left alone.
+    console_is_stdio: bool,
     // Routes the guest's MMIO accesses to the virtio devices. Moves to the
     // vCPU thread.
     mmio_bus: MmioBus,
@@ -63,23 +66,21 @@ pub struct Vmm {
 impl Vmm {
     /// Create and fully initialize the VMM.
     ///
-    /// `devices` are the guest's virtio devices. Each gets the next free slot
-    /// (see `virtio/slot.rs`), and a kernel parameter that announces it is
-    /// added in front of `cmdline`.
+    /// `config` is the VM's definition. `devices` are the guest's virtio
+    /// devices, which the caller makes from the same definition (see
+    /// `VmConfig::devices`). Each gets the next free slot (see
+    /// `virtio/slot.rs`), and a kernel parameter that announces it is added
+    /// in front of the definition's command line.
     ///
     /// After this returns, the vCPU is configured and ready to run.
     /// Call `self.run()` to start executing guest code.
-    pub fn new(
-        kernel_path: &Path,
-        initramfs_path: Option<&Path>,
-        mem_mib: u64,
-        cmdline: &str,
-        devices: Vec<Box<dyn VirtioDevice>>,
-    ) -> Result<Self> {
+    pub fn new(config: &VmConfig, devices: Vec<Box<dyn VirtioDevice>>) -> Result<Self> {
+        let mem_mib = config.memory_mib;
         let mem_bytes = mem_mib * 1024 * 1024;
         // Checked first, so that too many devices fails before anything is
-        // set up. With no devices this is `cmdline` unchanged.
-        let cmdline = &slot::cmdline(devices.len(), cmdline)?;
+        // set up. With no devices this is the definition's command line
+        // unchanged.
+        let cmdline = &slot::cmdline(devices.len(), &config.cmdline())?;
 
         // --- Step 1: Open /dev/kvm ---
         // Kvm::new() opens /dev/kvm and checks the API version.
@@ -131,13 +132,15 @@ impl Vmm {
 
         // --- Step 6: Load the kernel ---
         // Copies ELF segments into guest memory and returns the entry point.
-        let kernel = kernel::load(&guest_mem, kernel_path)?;
+        let kernel = kernel::load(&guest_mem, &config.kernel)?;
 
         // --- Step 6b: Load the initramfs, if there is one ---
         // Copied to the top of guest RAM, away from the kernel. The kernel
         // finds it through boot_params (step 7) and unpacks it as its first
         // root filesystem.
-        let initramfs = initramfs_path
+        let initramfs = config
+            .initramfs
+            .as_deref()
             .map(|path| kernel::load_initramfs(&guest_mem, path, kernel.end, mem_bytes))
             .transpose()?;
 
@@ -146,7 +149,8 @@ impl Vmm {
         boot::write_boot_params(&guest_mem, cmdline, mem_bytes, initramfs)?;
 
         // --- Step 8: Create the serial device ---
-        let serial_dev = serial::create().context("Failed to create serial device")?;
+        let serial_dev =
+            serial::create(config.console.open()?).context("Failed to create serial device")?;
         serial::register_irq(&vm, &serial_dev)?;
 
         // --- Step 8b: Create the virtio devices ---
@@ -180,6 +184,7 @@ impl Vmm {
         Ok(Self {
             vcpu,
             serial: Arc::new(Mutex::new(serial_dev)),
+            console_is_stdio: config.console.is_stdio(),
             mmio_bus,
             queue_notifiers,
             _vm: vm,
@@ -190,9 +195,10 @@ impl Vmm {
 
     /// Run the VM until the guest halts or an error occurs.
     ///
-    /// The guest runs on the vCPU thread. The event-loop thread forwards stdin
-    /// to the guest's serial port, stops the VM on Ctrl-a x, and serves the
-    /// virtio devices' queues. The calling
+    /// The guest runs on the vCPU thread. The event-loop thread serves the
+    /// virtio devices' queues and, when the console is the terminal, forwards
+    /// stdin to the guest's serial port and stops the VM on Ctrl-a x. The
+    /// calling
     /// thread supervises: it starts both, waits for both, and returns the
     /// guest's result. Takes `self` because the vCPU moves away for good: a VM
     /// runs once.
@@ -203,24 +209,31 @@ impl Vmm {
                 .try_clone()
                 .context("Failed to clone the exit eventfd")?,
         );
-        let stdin: Subscriber = Arc::new(Mutex::new(
-            StdinSubscriber::new(
-                libc::STDIN_FILENO,
-                Arc::clone(&self.serial),
-                exit_evt
-                    .try_clone()
-                    .context("Failed to clone the exit eventfd")?,
-            )
-            .context("Failed to set up serial input")?,
-        ));
-
         let mut subscribers = self.queue_notifiers;
-        subscribers.push(stdin);
 
-        // Raw mode before anything reads stdin, and restored when this
-        // function returns, by which time both threads have been joined.
-        let _raw_term = RawTermGuard::new(libc::STDIN_FILENO)
-            .context("Failed to put the terminal into raw mode")?;
+        // With the console in a file the guest gets no input, and the
+        // terminal, if there is one, stays as it is.
+        let _raw_term = if self.console_is_stdio {
+            let stdin: Subscriber = Arc::new(Mutex::new(
+                StdinSubscriber::new(
+                    libc::STDIN_FILENO,
+                    Arc::clone(&self.serial),
+                    exit_evt
+                        .try_clone()
+                        .context("Failed to clone the exit eventfd")?,
+                )
+                .context("Failed to set up serial input")?,
+            ));
+            subscribers.push(stdin);
+
+            // Raw mode before anything reads stdin, and restored when this
+            // function returns, by which time both threads have been joined.
+            let guard = RawTermGuard::new(libc::STDIN_FILENO)
+                .context("Failed to put the terminal into raw mode")?;
+            Some(guard)
+        } else {
+            None
+        };
 
         let event_loop = event_loop::spawn(
             exit_evt
@@ -565,7 +578,9 @@ mod tests {
         let exit_evt = exit_event().unwrap();
         let event_loop = event_loop::spawn(exit_evt.try_clone().unwrap(), queue_notifiers).unwrap();
         let stop_flag = Arc::new(AtomicBool::new(false));
-        let serial = Arc::new(Mutex::new(crate::serial::create().unwrap()));
+        let serial = Arc::new(Mutex::new(
+            crate::serial::create(Box::new(std::io::stdout())).unwrap(),
+        ));
         let guest = vcpu::spawn(
             vcpu,
             serial,

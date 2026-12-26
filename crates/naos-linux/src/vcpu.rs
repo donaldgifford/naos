@@ -517,7 +517,9 @@ mod tests {
         irq_chip: bool,
     ) -> Option<(VmFd, JoinHandle<Result<()>>)> {
         let (vm, mem, vcpu) = guest_in(code, irq_chip)?;
-        let serial = Arc::new(Mutex::new(crate::serial::create().unwrap()));
+        let serial = Arc::new(Mutex::new(
+            crate::serial::create(Box::new(std::io::stdout())).unwrap(),
+        ));
         let notifier = ExitNotifier::new(exit_event().unwrap());
         let handle = spawn(
             vcpu,
@@ -635,7 +637,7 @@ mod tests {
         let Some((_vm, _mem, mut vcpu)) = guest(&HLT) else {
             return;
         };
-        let serial = Mutex::new(crate::serial::create().unwrap());
+        let serial = Mutex::new(crate::serial::create(Box::new(std::io::stdout())).unwrap());
         run(
             &mut vcpu,
             &serial,
@@ -666,7 +668,7 @@ mod tests {
         let mut regs = vcpu.get_regs().unwrap();
         regs.rax = eax.into();
         vcpu.set_regs(&regs).unwrap();
-        let serial = Mutex::new(crate::serial::create().unwrap());
+        let serial = Mutex::new(crate::serial::create(Box::new(std::io::stdout())).unwrap());
         run(&mut vcpu, &serial, bus, &AtomicBool::new(false)).unwrap();
         Some(vcpu.get_regs().unwrap().rax)
     }
@@ -709,7 +711,7 @@ mod tests {
         let Some((_vm, _mem, mut vcpu)) = failing_guest() else {
             return;
         };
-        let serial = Mutex::new(crate::serial::create().unwrap());
+        let serial = Mutex::new(crate::serial::create(Box::new(std::io::stdout())).unwrap());
         assert!(
             run(
                 &mut vcpu,
@@ -726,7 +728,7 @@ mod tests {
         let Some((_vm, _mem, mut vcpu)) = guest(&SPIN) else {
             return;
         };
-        let serial = Mutex::new(crate::serial::create().unwrap());
+        let serial = Mutex::new(crate::serial::create(Box::new(std::io::stdout())).unwrap());
         run(
             &mut vcpu,
             &serial,
@@ -741,7 +743,9 @@ mod tests {
         let Some((_vm, mem, vcpu)) = guest(&HLT) else {
             return;
         };
-        let serial = Arc::new(Mutex::new(crate::serial::create().unwrap()));
+        let serial = Arc::new(Mutex::new(
+            crate::serial::create(Box::new(std::io::stdout())).unwrap(),
+        ));
         let exit_evt = exit_event().unwrap();
         let notifier = ExitNotifier::new(exit_evt.try_clone().unwrap());
         // Nonblocking: this read fails while nothing has been written.
@@ -769,7 +773,9 @@ mod tests {
         let Some((_vm, mem, vcpu)) = failing_guest() else {
             return;
         };
-        let serial = Arc::new(Mutex::new(crate::serial::create().unwrap()));
+        let serial = Arc::new(Mutex::new(
+            crate::serial::create(Box::new(std::io::stdout())).unwrap(),
+        ));
         let exit_evt = exit_event().unwrap();
         let notifier = ExitNotifier::new(exit_evt.try_clone().unwrap());
         let stop_flag = Arc::new(AtomicBool::new(false));
@@ -863,7 +869,7 @@ mod tests {
         let Some((_vm, _mem, mut vcpu)) = guest(&HLT) else {
             return;
         };
-        let serial = Mutex::new(crate::serial::create().unwrap());
+        let serial = Mutex::new(crate::serial::create(Box::new(std::io::stdout())).unwrap());
         let _kick_target = KickTarget::register(&mut vcpu);
 
         // The first KVM_RUN returns EINTR. With the stop flag clear, the loop

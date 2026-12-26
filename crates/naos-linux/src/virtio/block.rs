@@ -73,18 +73,46 @@ struct Running {
 }
 
 /// How a disk serves its requests.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+///
+/// A definition file spells these as the flag does: `uring` and `sync`.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    clap::ValueEnum,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
 pub enum EngineKind {
     /// Through `io_uring`, without waiting for each request.
+    #[default]
     Uring,
     /// One request at a time, each one waited for.
     Sync,
 }
 
 /// Whether the host keeps its own copy of the image's data in memory.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+///
+/// A definition file spells these as the flag does: `buffered` and `direct`.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    clap::ValueEnum,
+    serde::Serialize,
+    serde::Deserialize,
+)]
+#[serde(rename_all = "lowercase")]
 pub enum CacheMode {
     /// It does: reads and writes go through the host's page cache.
+    #[default]
     Buffered,
     /// It does not: they go straight to the storage (`O_DIRECT`).
     Direct,

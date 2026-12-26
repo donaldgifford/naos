@@ -463,7 +463,7 @@ pub mod tests {
         let notifier = QueueNotifier::register(&vm, transport, BASE, GSI).unwrap();
 
         with_event_loop(notifier, || {
-            let serial = Mutex::new(crate::serial::create().unwrap());
+            let serial = Mutex::new(crate::serial::create(Box::new(std::io::stdout())).unwrap());
             crate::vcpu::run(&mut vcpu, &serial, &bus, &AtomicBool::new(false)).unwrap();
             // The two kicks are separate eventfds, so their order on the
             // event loop is not fixed.

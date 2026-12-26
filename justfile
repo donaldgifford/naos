@@ -117,15 +117,15 @@ initramfs:
 rootfs:
     ./scripts/build-rootfs-image.sh
 
-# Make the tap device naos-tap0 for a guest's network card (asks for sudo)
+# Make a tap device for a guest's network card (asks for sudo)
 [group('network')]
-net-up:
-    ./scripts/naos-net.sh up
+net-up tap="naos-tap0" address="10.0.15.1/30":
+    ./scripts/naos-net.sh up {{ tap }} {{ address }}
 
-# Let a guest on naos-tap0 reach the network through this host (asks for sudo)
+# Let a guest on a tap reach the network through this host (asks for sudo)
 [group('network')]
-net-nat:
-    ./scripts/naos-net.sh nat
+net-nat tap="naos-tap0":
+    ./scripts/naos-net.sh nat {{ tap }}
 
 # Test net-nat with a guest and a second network namespace (asks for sudo)
 [group('network')]
@@ -133,10 +133,10 @@ test-net-nat:
     cargo build -p {{ crate }}
     sudo ./scripts/test-net-nat.sh target/debug/{{ crate }}
 
-# Remove naos-tap0, and the NAT rule if there is one (asks for sudo)
+# Remove a tap, and its NAT rule if there is one (asks for sudo)
 [group('network')]
-net-down:
-    ./scripts/naos-net.sh down
+net-down tap="naos-tap0":
+    ./scripts/naos-net.sh down {{ tap }}
 
 # Build the aarch64 Image for naos-macos tests (placeholder until stage 2)
 [group('kernel')]

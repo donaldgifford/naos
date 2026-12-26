@@ -31,6 +31,8 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Add a direct cache mode for the virtio disk
 - Add a virtio network card
 - Connect the network card to a tap, and SSH into the guest
+- Define a VM in one place, from flags or a JSON file
+- Give naos-net.sh a tap name and a host address
 
 ### Bug Fixes
 
@@ -47,6 +49,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Give the test kernel futexes, which a glibc SSH server needs
 - Net-down turns forwarding off again if net-nat turned it on
 - Let the guest through Docker's filter when net-nat is used
+- Naos-net.sh touches only taps, and a tap has one address
 
 ### Refactor
 
@@ -97,6 +100,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Keep IMPL-0006 out of the way of more vCPUs and device threads
 - Review ADR-0007 as a two-layer control proposal
 - Record where ADR-0007's questions stand; it stays Proposed
+- The definition file, a console in a file, and two guests
 
 ### Testing
 
@@ -110,6 +114,8 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Check the link's flags, not its state line
 - Show the SSH server's log when it cannot be reached
 - Test net-nat with a guest and a second network namespace
+- Boot guests from a definition file, with a file console, and two at once
+- Observe the disk's engine, its cache mode and the device order
 
 ### Miscellaneous Tasks
 
@@ -121,4 +127,5 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Boot a pinned test kernel on every pull request
 - Build the docs in the lint job
 - Add an ext4 disk image to boot from
+- Copy the guest test files into new worktrees
 

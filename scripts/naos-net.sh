@@ -4,14 +4,25 @@
 #
 # Make, and take away, the host's end of a guest's network link:
 #
-#   naos-net.sh up     a tap device, naos-tap0, with the address 10.0.15.1/30
-#   naos-net.sh nat    let the guest reach the rest of the network through
-#                      this host (run after "up")
-#   naos-net.sh down   remove the tap, and the NAT rule if there is one
+#   naos-net.sh up [TAP] [HOST-ADDRESS]
+#                      a tap device with the host's address on it
+#   naos-net.sh nat [TAP]
+#                      let the guest on that tap reach the rest of the
+#                      network through this host (run after "up")
+#   naos-net.sh down [TAP]
+#                      remove the tap, and its NAT rule if there is one
 #
-# The guest is the other address of the /30, 10.0.15.2. Boot one with:
+# TAP is naos-tap0 unless given, and HOST-ADDRESS is 10.0.15.1/30. The guest
+# is then the other address of the /30, 10.0.15.2, which is also what naos
+# gives a guest unless told otherwise. Boot one with:
 #
 #   just run --kernel testdata/vmlinux --drive testdata/rootfs.ext4 --tap naos-tap0
+#
+# A tap carries one guest. For a second guest make a second tap, on a
+# network of its own, and tell naos the guest's address on it:
+#
+#   naos-net.sh up naos-tap1 10.0.15.5/30
+#   just run ... --tap naos-tap1 --ip 10.0.15.6/30 --gateway 10.0.15.5
 #
 # This is the part of networking that needs root, kept out of naos. The tap
 # is made the property of the user who ran this script, who can then attach
@@ -25,10 +36,14 @@
 
 set -Eeuo pipefail
 
-readonly TAP="naos-tap0"
-readonly HOST_ADDRESS="10.0.15.1/30"
-readonly GUEST_NETWORK="10.0.15.0/30"
-# The nftables table that holds the NAT rule, and nothing else.
+readonly DEFAULT_TAP="naos-tap0"
+readonly DEFAULT_HOST_ADDRESS="10.0.15.1/30"
+# The tap and the host's address on it. Set once, in main.
+TAP=""
+HOST_ADDRESS=""
+# The nftables table that holds the NAT rules, and nothing else. Each tap
+# has a chain of its own in it, so that one tap's rule can be made again or
+# taken away without touching another's.
 readonly NFT_TABLE="naos"
 # An empty chain in that table, there only to say that forwarding was off
 # before "nat" ran. In the table, so that it lasts exactly as long as the
@@ -45,7 +60,7 @@ die() {
 }
 
 usage() {
-  die "Usage: $0 up|nat|down"
+  die "Usage: $0 up [TAP] [HOST-ADDRESS] | nat [TAP] | down [TAP]"
 }
 
 need() {
@@ -86,45 +101,86 @@ tap_exists() {
   ip link show dev "${TAP}" >/dev/null 2>&1
 }
 
+# Stop unless the interface with the tap's name, if there is one, is a
+# tap. The name comes from the command line, and this script deletes the
+# interface it names: it must never be a bridge or a card that happens to
+# have that name. Asked of ip and not read from /sys, which may show
+# another network namespace's interfaces.
+tap_details() {
+  ip -details link show dev "${TAP}" 2>/dev/null
+}
+
+must_be_a_tap() {
+  if tap_exists && [[ "$(tap_details)" != *"tun type tap"* ]]; then
+    die "${TAP} exists and is not a tap. Choose another name."
+  fi
+}
+
+# The name of this tap's chain in the table.
+nat_chain() {
+  echo "nat-${TAP}"
+}
+
+# The network the tap's address is on, like 10.0.15.0/30: what the kernel
+# made a route for when the address was added.
+guest_network() {
+  ip -4 route show dev "${TAP}" proto kernel scope link | awk 'NR == 1 { print $1 }'
+}
+
 up() {
   local owner="$1" uid
   uid="$(id -u "${owner}")"
   # A tap that is somebody else's is no use to this user: naos would be
   # refused. Make it again.
-  if tap_exists && [[ "$(cat "/sys/class/net/${TAP}/owner" 2>/dev/null)" != "${uid}" ]]; then
+  # ip shows the owner by name where it can, and by number where not.
+  local details
+  # Empty when there is no such interface, which is not a failure.
+  details="$(tap_details || true)"
+  if tap_exists && [[ "${details}" != *" user ${owner} "* && "${details}" != *" user ${uid} "* ]]; then
     ip link delete dev "${TAP}"
   fi
   if ! tap_exists; then
     ip tuntap add dev "${TAP}" mode tap user "${owner}"
   fi
-  # "replace" and not "add", which fails if the address is already there.
-  ip addr replace "${HOST_ADDRESS}" dev "${TAP}"
+  # Take away what a run with another address left, so that the tap has
+  # one address and "nat" one network to work from.
+  ip -4 addr flush dev "${TAP}"
+  ip addr add "${HOST_ADDRESS}" dev "${TAP}"
   ip link set dev "${TAP}" up
-  err "${TAP} is up at ${HOST_ADDRESS}, for ${owner}. The guest is 10.0.15.2."
+  err "${TAP} is up at ${HOST_ADDRESS}, for ${owner}."
+  if [[ "${HOST_ADDRESS}" == "${DEFAULT_HOST_ADDRESS}" ]]; then
+    err "The guest is 10.0.15.2."
+  else
+    err "Give the guest another address of that network with --ip,"
+    err "and --gateway ${HOST_ADDRESS%/*}."
+  fi
 }
 
 nat() {
   need nft nftables
-  tap_exists || die "There is no ${TAP}. Run \"$0 up\" first."
-  # Start the table afresh, so that a second run does not add a second rule.
-  # Flushing empties the chains and keeps them, the note below among them.
+  tap_exists || die "There is no ${TAP}. Run \"$0 up ${TAP}\" first."
+  local network
+  network="$(guest_network)"
+  [[ -n "${network}" ]] || die "${TAP} has no address. Run \"$0 up ${TAP}\" first."
   nft add table ip "${NFT_TABLE}"
-  nft flush table ip "${NFT_TABLE}"
   if [[ "$(sysctl -n net.ipv4.ip_forward)" == "0" ]]; then
     nft add chain ip "${NFT_TABLE}" "${FORWARDING_WAS_OFF}"
     sysctl -q -w net.ipv4.ip_forward=1
   fi
-  nft add chain ip "${NFT_TABLE}" postrouting \
+  # Adding a chain that is there does nothing. Empty it then, so that a
+  # second run does not add a second rule.
+  nft add chain ip "${NFT_TABLE}" "$(nat_chain)" \
     '{ type nat hook postrouting priority srcnat; }'
+  nft flush chain ip "${NFT_TABLE}" "$(nat_chain)"
   # What comes from the guest and leaves by any other interface goes out
   # under this host's address.
-  nft add rule ip "${NFT_TABLE}" postrouting \
-    ip saddr "${GUEST_NETWORK}" oifname != "${TAP}" masquerade
+  nft add rule ip "${NFT_TABLE}" "$(nat_chain)" \
+    ip saddr "${network}" oifname != "${TAP}" masquerade
   if has_docker_chain; then
     docker_rules -I
     err "Docker's filter now lets ${TAP} through."
   fi
-  err "The guest reaches the network through this host."
+  err "The guest on ${TAP} (${network}) reaches the network through this host."
   err "IPv4 forwarding is on for the whole host until \"$0 down\"."
   err "Any other firewall that drops forwarded packets must also allow ${TAP}."
 }
@@ -132,11 +188,22 @@ nat() {
 down() {
   if command -v nft >/dev/null 2>&1 \
     && nft list table ip "${NFT_TABLE}" >/dev/null 2>&1; then
-    if nft list chain ip "${NFT_TABLE}" "${FORWARDING_WAS_OFF}" >/dev/null 2>&1; then
-      sysctl -q -w net.ipv4.ip_forward=0
-      err "IPv4 forwarding is off again."
+    if nft list chain ip "${NFT_TABLE}" "$(nat_chain)" >/dev/null 2>&1; then
+      nft delete chain ip "${NFT_TABLE}" "$(nat_chain)"
     fi
-    nft delete table ip "${NFT_TABLE}"
+    # Forwarding and the table last until the last tap's rule is gone:
+    # another guest may still be using them.
+    # Listed first and searched after: a search that stops at its first
+    # match would end the listing early and look like a failure.
+    local table
+    table="$(nft list table ip "${NFT_TABLE}")"
+    if [[ "${table}" != *"chain nat-"* ]]; then
+      if nft list chain ip "${NFT_TABLE}" "${FORWARDING_WAS_OFF}" >/dev/null 2>&1; then
+        sysctl -q -w net.ipv4.ip_forward=0
+        err "IPv4 forwarding is off again."
+      fi
+      nft delete table ip "${NFT_TABLE}"
+    fi
   fi
   if has_docker_chain; then
     docker_rules -D
@@ -148,12 +215,22 @@ down() {
 }
 
 main() {
-  [[ $# -eq 1 ]] || usage
-  case "$1" in
-    up | nat | down) ;;
+  case "${1:-}" in
+    up) [[ $# -le 3 ]] || usage ;;
+    nat | down) [[ $# -le 2 ]] || usage ;;
     *) usage ;;
   esac
+  TAP="${2:-${DEFAULT_TAP}}"
+  HOST_ADDRESS="${3:-${DEFAULT_HOST_ADDRESS}}"
+  readonly TAP HOST_ADDRESS
+  # The kernel allows a name of 15 bytes, and these are the ones that are
+  # safe in a path and in a chain's name.
+  [[ "${TAP}" =~ ^[A-Za-z0-9_.-]{1,15}$ ]] \
+    || die "Not a tap's name: \"${TAP}\" (up to 15 letters, digits, \"_\", \".\" and \"-\")"
+  [[ "${HOST_ADDRESS}" =~ ^[0-9]+(\.[0-9]+){3}/[0-9]+$ ]] \
+    || die "Not an address with a prefix length, like 10.0.15.5/30: \"${HOST_ADDRESS}\""
   need ip iproute2
+  must_be_a_tap
 
   # Everything here needs root. Remember who asked: the tap is for them.
   if [[ "${EUID}" -ne 0 ]]; then
