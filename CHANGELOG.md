@@ -131,6 +131,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Both rules against real guests, and the leak tests on --reusable
 - Wait for the pipe to fill, and not three seconds, before the first signal
 - Give the rebuild tests the time the coverage build needs
+- Info says stopping while a VM is being stopped
 
 ### Miscellaneous Tasks
 
