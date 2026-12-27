@@ -369,7 +369,9 @@ flowchart TD
     G -- no --> I["leave it running,<br/>status error: not the VM recorded"]
 ```
 
-- **The socket's path is the identity** (open question 6). `vmm.sock` for
+- **The socket's path is the identity** (open question 6, where the
+  recommendation is now an id as well; this section is rewritten when
+  that is answered). `vmm.sock` for
   a VM is in a directory that only the manager's user can enter. Whatever
   answers there was started for that VM. The definition in `info` is
   compared with the one stored, as a check.
@@ -393,11 +395,25 @@ Two things change without the manager asking, and it has to notice both.
   `stopped`, with status `error` unless the manager had asked for the
   stop, and its tap is removed.
 - **The guest halts, or the VM fails.** The process is still there, with
-  a stopped VM in it. The VMM's socket has no way to say so unasked, so
-  the manager **asks `info` of each running VMM once a second** (open
-  question 7). `info` is answered by the VMM's API thread at once and
-  costs a few hundred bytes. On `stopped` the manager records the VMM's
-  status and reason, sends `shutdown`, and the process ends.
+  a stopped VM in it. **The VMM tells the manager** (open question 7).
+  The manager keeps one connection to each VMM on which it has sent
+  `watch`. The VMM answers with what `info` would say, and then sends
+  that again, one line each time the state or the status changes. On
+  `stopped` the manager records the VMM's status and reason, sends
+  `shutdown`, and the process ends.
+
+  Nothing is asked on a timer. A VM that lives for five seconds has every
+  one of its changes seen, which a question asked once a second cannot
+  promise. If the connection is lost while the process lives, the manager
+  connects again, and the first line it gets is the state as it now is,
+  so nothing that happened in between is needed.
+
+  This is for a VM's state, with its reason, as it changes. Numbers over
+  time (CPU, I/O) are a different thing and go another way: a store
+  inside the VMM that is read from its files
+  ([[0008-observability-and-metrics-via-rondo]]). The two rest on the
+  same idea, that the VMM records what happens as it happens and nobody
+  has to catch it by asking.
 
 ### Stopping
 
@@ -495,7 +511,7 @@ network card.
 
 ### What changes in the VMM
 
-Two things, both small (open questions 3 and 16):
+Three things (open questions 3, 7 and 16):
 
 1. **`config.rs` and `protocol.rs` move to a library crate** that
    `naos-linux` and the manager both use, so that a definition and the
@@ -504,6 +520,13 @@ Two things, both small (open questions 3 and 16):
 2. **`info` reports a protocol version**, an integer. A manager that has
    been upgraded talks to VMMs started by the old one, so it has to know
    what they speak.
+3. **A `watch` request.** The connection that sends it is answered with
+   the VM's `info`, and then with a line for each change, until it
+   closes. The API thread already holds what `info` says, and the control
+   thread already tells it of each change; what is new is a list of
+   connections to write to. Requests other than `watch` go on other
+   connections, as now. This is an addition to DESIGN-0006's protocol,
+   and that design gets a dated note.
 
 ### Room for a cluster
 
@@ -697,7 +720,8 @@ host reboot is under `/var/lib`, and what must not is under `/run`.
   fails the build.
 - **A stand-in VMM.** A test helper that listens on a socket and answers
   the line protocol from a script: slow to answer, never answers, says
-  `stopped`, closes. The manager's VMM client, its one-second watch, the
+  `stopped`, closes. The manager's VMM client, its `watch` connection and what it does when
+  that is lost, the
   stop ladder and adoption are tested against it without KVM.
 - **End to end, with real guests.** `naosd`, `naos` and `naos-linux`
   built and run, in the manner of the existing e2e tests:
@@ -735,7 +759,8 @@ it does. The manager is added beside it.
    its present state is to be checked); a streamed response followed by a
    client on the Unix socket; the client side of that socket in Rust; and
    the VMM's pid from `SO_PEERCRED` on a connection to its socket.
-1. **The shared crate, and the version in `info`.** No change in
+1. **The shared crate, the version in `info`, and `watch`,** with the
+   VMM's own tests of it. Nothing else changes in
    behaviour.
 2. **The manager without networks.** The store, the state machine, start
    and stop, the API, the CLI. VMs with no cards.
@@ -831,6 +856,8 @@ a reboot happens inside the process. b is Firecracker's: it "exits when
 the guest shuts down or resets" and does not support a guest's reboot. c
 is how Cloud Hypervisor is started to receive a migration.
 
+**Decision:** a, on 2026-12-27.
+
 ### 5. How a VMM is cut loose from the manager
 
 [[0007-management-and-control-api]] question 5 was answered "its own
@@ -856,23 +883,29 @@ with `--daemonize` (a new session, stdio to `/dev/null`). The jailer also
 gives each microVM a control group of its own, which a leaves for later.
 Cloud Hypervisor has nothing here and leaves it to whatever starts it.
 
+**Decision:** a, on 2026-12-27.
+
 ### 6. How the manager knows a VMM is the one it started
 
-- **a.** The socket's path is the identity, the pid is read from the
-  socket with `SO_PEERCRED`, and a pidfd is held from then on. No pid
-  file and no change to the VMM. The spike of phase 0 checks the
-  `SO_PEERCRED` part.
-- **b.** The VMM takes `--id` and reports it in `info`, and the manager
-  writes a pid file with the process's start time. More to check against,
-  and a change to the VMM.
+The recommendation was changed on 2026-12-27 from the socket's path alone
+to an id as well, which is what Firecracker does.
+
+- **a.** Both, as Firecracker and its jailer have it. The manager keeps a
+  directory for each VM, and the VMM's socket is in it. The VMM takes
+  `--id`, and reports it and its pid in `info`. The manager adopts a VMM
+  only if it answers on the VM's socket **and** says the VM's id. The
+  manager also writes a pid file, with the process's start time, for the
+  one case the socket cannot help with: a VMM that has stopped answering
+  and has to be signalled.
+- **b.** The socket's path alone, with the pid read from the connection
+  (`SO_PEERCRED`). No change to the VMM. Whatever answers on the path is
+  believed.
 - **other:**
 
-**Firecracker and Cloud Hypervisor:** not as recommended. Firecracker
-takes `--id` and reports it in its instance information, and the jailer
-keeps a directory and a pid file for each id: that is option b. Cloud
-Hypervisor takes no id, and its `vmm.ping` reports its pid. The
-recommendation's directory for each VM is the jailer's. Reading the pid
-from the socket is neither's.
+**Firecracker and Cloud Hypervisor:** a is Firecracker's. It takes `--id`
+and reports it in its instance information, and the jailer keeps a
+directory and a pid file for each id. Cloud Hypervisor takes no id, and
+its `vmm.ping` reports its pid, as a's `info` would.
 
 ### 7. How the manager learns that a guest stopped
 
@@ -890,6 +923,10 @@ event is the process ending (option c). Cloud Hypervisor writes events to
 a file or descriptor given with `--event-monitor`, which is a kind of
 option b. Neither is asked on a timer. flintlock, which runs Firecracker,
 does check on a timer.
+
+**Decision:** b, on 2026-12-27. The VMM tells the manager, on a connection
+that is held open. The pattern others settled on is taken, and not the
+one that left the VMM untouched.
 
 ### 8. Where state is kept
 

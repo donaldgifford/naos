@@ -118,6 +118,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - The VMM stays a program of its own, apart from the manager
 - Bring ADR-0007 into line with the manager's design
 - Say what Firecracker and Cloud Hypervisor do, under each question
+- Answers to questions 4, 5 and 7 of the manager's design
 
 ### Testing
 
