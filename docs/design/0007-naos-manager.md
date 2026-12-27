@@ -20,7 +20,7 @@ created: 2026-12-26
 - [Background](#background)
   - [What exists](#what-exists)
   - [What others do](#what-others-do)
-  - [ConnectRPC in Rust](#connectrpc-in-rust)
+  - [The API's style](#the-apis-style)
 - [Detailed Design](#detailed-design)
   - [The pieces](#the-pieces)
   - [A VM, to the manager](#a-vm-to-the-manager)
@@ -34,6 +34,7 @@ created: 2026-12-26
   - [Privilege](#privilege)
   - [Inside the manager](#inside-the-manager)
   - [What changes in the VMM](#what-changes-in-the-vmm)
+  - [Room for a cluster](#room-for-a-cluster)
 - [API / Interface Changes](#api--interface-changes)
   - [The API](#the-api)
   - [The command line](#the-command-line)
@@ -52,8 +53,20 @@ created: 2026-12-26
 The naos manager is a daemon that runs many VMs on one Linux host. It
 starts a VMM process (`naos-linux`) for each VM, gives each its definition,
 tap, address and console file, knows what is running, and offers an API
-over ConnectRPC that a command-line client uses. It is layer 2 of
+in HTTP and JSON that a command-line client uses. It is layer 2 of
 [[0007-management-and-control-api]].
+
+naos has three layers, and this is the middle one:
+
+| Layer | What | Speaks |
+| --- | --- | --- |
+| 1 | `naos-linux`, one process for each VM | JSON lines on its own Unix socket (built) |
+| 2 | `naosd`, one for each host (this design) | HTTP and JSON |
+| 3 | Hosts joined together: the same `naosd`, configured to know others ([[0012-federated-hosts-before-a-replicated-cluster]]) | The same API, showing every host |
+
+A host runs the same way alone as it does joined to others. Things built
+on the API (a service that scales groups of VMs, a web interface) are
+separate programs and clients of it.
 
 The property that shapes it: a VM does not depend on the manager. The
 manager can stop, crash or be upgraded, and the VMMs and their guests keep
@@ -74,8 +87,9 @@ running. When it starts again it finds them.
   it cannot corrupt a guest.
 - Several VMs with network cards run at once without anyone choosing tap
   names or addresses by hand.
-- The API is defined in one protobuf schema that generates the server and
-  the CLI's client, and later a browser's client.
+- The API's types are written once, in Rust. An OpenAPI document is
+  generated from them, and clients in other languages are generated from
+  the document.
 - A person can still see and repair the manager's state with `ls`, `cat`
   and `rm`.
 
@@ -84,9 +98,16 @@ running. When it starts again it finds them.
 <!--docz:non-goals:start-->
 ### Non-Goals
 
-- **More than one host.** No clustering, no scheduling, no migration.
-- **An API service and a web interface.** They come later and are clients
-  of this API. Nothing here listens on the network.
+- **More than one host.** No joining, no scheduling, no migration. That is
+  [[0012-federated-hosts-before-a-replicated-cluster]] and a design of its
+  own. What this design must leave room for is in "Room for a cluster".
+- **Services built on the API, and a web interface.** They come later and
+  are clients of this API.
+- **The TCP listener.** The first version listens on a Unix socket. The
+  port, its token and TLS are a later step (open question 14).
+- **Generating SDKs.** The OpenAPI document is produced and kept in the
+  repository. Go and TypeScript clients are generated from it when there
+  is something to use them.
 - **Managing images.** A kernel, an initramfs and a disk are paths that the
   client gives. The manager does not build, copy, snapshot or fetch them.
 - **Making bridges, routes or NAT.** The manager makes taps and hands out
@@ -139,7 +160,8 @@ except asking.
 author stands. None of it is final, since that record is still Proposed:
 the manager is in Rust, its API is ConnectRPC, it talks to a VMM over the
 line protocol, and VMMs are started as processes that do not depend on it
-and are found again through their sockets.
+and are found again through their sockets. On 2026-12-27 the API's style
+was changed to HTTP and JSON (below).
 
 ### What others do
 
@@ -172,30 +194,30 @@ What that teaches:
   only writer. The cases for a database (podman, Incus) rest on several
   writers or on queries across objects.
 
-### ConnectRPC in Rust
+### The API's style
 
-Checked on 2026-12-26. The official implementation is the `connectrpc`
-crate (`connectrpc/connect-rust`), version 0.10.0 of 2026-12-10.
+Decided on 2026-12-27 (open question 18): HTTP and JSON, with the schema
+in the Rust types.
 
-- It serves and calls, passes the Connect conformance suite, and speaks
-  Connect, gRPC and gRPC-Web from the same handlers, with protobuf and
-  JSON bodies and all four kinds of call, server-streaming among them.
-- It is pre-1.0 and says its API "may shift". In 2026 a breaking minor
-  version came out every month or two.
-- It runs on Tokio and hyper, needs Rust 1.88 (naos's minimum is 1.92),
-  and generates code with `buffa`, a newer protobuf library, not `prost`.
-  Its own RFC calls that coupling its largest adoption risk.
-- **Its built-in listeners are TCP.** Serving on a Unix socket is done
-  with one's own accept loop and `Server::serve_connection`, which the
-  documentation offers for "another transport". No example of it was
-  found.
-- **Its client can dial a Unix socket** (`Http2Connection::connect_unix`),
-  over cleartext HTTP/2. Whether the HTTP/1.1 client can was not found.
-- Generated names collide for calls named `Config`, `New` or `register`
-  (open issues). The API below avoids them.
+ConnectRPC was the first choice and was looked at on 2026-12-26. Its
+official Rust crate, `connectrpc` 0.10.0, serves and calls and passes the
+conformance suite. Against it here: it is pre-1.0 with a breaking release
+every month or two, its built-in listeners are TCP only, the build needs
+`protoc` and a newer protobuf library (`buffa`), and a VM's definition,
+which is already a `serde` type, would be written a second time as a
+protobuf message and mapped by hand.
 
-The alternatives are a community crate that calls itself not ready for
-production, and `tonic` with a proxy in front.
+The other style was read from Oxide's control plane, as an example and
+not as code to use. It has no protobuf. An API is Rust types and
+functions, an OpenAPI document is generated from them and kept in the
+repository, a check fails when the two disagree, and clients are
+generated from the document.
+
+For naos that means: one language, the definition types used as they
+are, nothing but cargo in the build, an API that `curl` can call, and Go
+or TypeScript clients from a generator when they are wanted. What is
+given up is typed streaming. The two calls that follow something use
+plain HTTP streaming instead.
 
 <!--docz:background:end-->
 
@@ -206,8 +228,8 @@ production, and `tonic` with a proxy in front.
 
 ```mermaid
 flowchart TB
-    cli["naos (CLI)"] -- "ConnectRPC<br/>Unix socket" --> mgr
-    later["API service, web UI<br/>(later)"] -. "ConnectRPC" .-> mgr
+    cli["naos (CLI)"] -- "HTTP, JSON<br/>Unix socket" --> mgr
+    later["other hosts, services, web UI<br/>(later)"] -. "HTTP, JSON<br/>TCP, with a token" .-> mgr
     subgraph host["one Linux host"]
         mgr["naosd (the manager)"]
         store[("state directory<br/>one directory per VM")]
@@ -258,20 +280,20 @@ has **no process**. A VMM process exists from `starting` to `stopping`.
 
 ```mermaid
 stateDiagram-v2
-    [*] --> creating: CreateVm
+    [*] --> creating: create
     creating --> created
-    created --> starting: StartVm
-    stopped --> starting: StartVm
+    created --> starting: start
+    stopped --> starting: start
     starting --> running
     starting --> created: failed (status error)
-    running --> paused: PauseVm
-    paused --> running: ResumeVm
-    running --> running: RebootVm, or the guest resets
-    running --> stopping: StopVm, or the guest halts
-    paused --> stopping: StopVm
+    running --> paused: pause
+    paused --> running: resume
+    running --> running: reboot, or the guest resets
+    running --> stopping: stop, or the guest halts
+    paused --> stopping: stop
     stopping --> stopped
-    created --> deleting: DeleteVm
-    stopped --> deleting: DeleteVm
+    created --> deleting: delete
+    stopped --> deleting: delete
     deleting --> deleted
     deleted --> [*]
 ```
@@ -282,13 +304,13 @@ stateDiagram-v2
 - `stopped` can be started again. On the VMM's socket it cannot, but
   there a stopped VM still has a process. Here a start is always a new
   process, so nothing of the old run is left to get in the way.
-- `deleted` is what `DeleteVm` returns. A deleted VM is not listed.
+- `deleted` is what a delete returns. A deleted VM is not listed.
 - A call that the state does not allow is refused with the reason and
   changes nothing.
 
 ### Starting a VMM so that it outlives the manager
 
-`StartVm` does this, in order:
+A start does this, in order:
 
 ```mermaid
 sequenceDiagram
@@ -296,7 +318,7 @@ sequenceDiagram
     participant M as naosd
     participant S as state directory
     participant V as naos-linux
-    C->>M: StartVm(web)
+    C->>M: start web
     M->>S: state = starting
     M->>M: make the tap, attach it to the bridge
     M->>S: write definition.json
@@ -354,7 +376,7 @@ flowchart TD
   is empty, which says, correctly, that no VMM survived.
 - A VMM whose socket is there and does not answer, while its process
   lives, is left alone and reported: status `error`, "the VMM is not
-  answering". `StopVm` still works on it, by signal.
+  answering". A stop still works on it, by signal.
 
 ### Watching a VMM
 
@@ -374,7 +396,7 @@ Two things change without the manager asking, and it has to notice both.
 
 ### Stopping
 
-`StopVm` ends the process, in steps, each with a time limit:
+A stop ends the process, in steps, each with a time limit:
 
 1. `shutdown` on the socket. The VMM stops the VM and exits 0.
 2. `SIGTERM` through the pidfd, if the socket did not answer.
@@ -452,9 +474,9 @@ network card.
 
 ### Inside the manager
 
-- **Tokio**, because `connectrpc` needs it. The manager is I/O and
-  waiting, which is what an async runtime is for. The VMM stays
-  synchronous.
+- **Tokio and `axum`.** The manager is I/O and waiting, which is what an
+  async runtime is for, and `axum` serves the same routes on a Unix
+  socket and on a TCP port. The VMM stays synchronous.
 - **One task for each VM** owns that VM's record, its pidfd and its
   connection to the VMM. API calls for a VM are messages to its task and
   are done one at a time, so two clients cannot start the same VM twice.
@@ -473,9 +495,31 @@ Two things, both small (open questions 3 and 16):
 1. **`config.rs` and `protocol.rs` move to a library crate** that
    `naos-linux` and the manager both use, so that a definition and the
    line protocol are written once. `naos-linux` is a binary crate today.
+   The manager's own API types live in the same crate.
 2. **`info` reports a protocol version**, an integer. A manager that has
    been upgraded talks to VMMs started by the old one, so it has to know
    what they speak.
+
+### Room for a cluster
+
+Joining hosts is not designed here. Four things are done now so that it
+can be added without changing what a single host does:
+
+- **A host has an identity.** An id made once and kept in the state
+  directory, and a name, which is the hostname unless configured.
+  `GET /v1/host` returns them.
+- **A host says what it has.** The same call returns the host's memory,
+  the memory its VMs have been given, its CPU count and its number of
+  VMs. Something choosing where to put a VM needs this from every host.
+  Use over time is metrics
+  ([[0008-observability-and-metrics-via-rondo]]) and is not here.
+- **Every VM names its host.** A `Vm` carries the host's name. Alone,
+  that is always this host. Joined, a list holds VMs from several.
+- **A VM's name is unique on its host**, and a VM is `host/name` across
+  hosts. Nothing has to be renamed when hosts are joined.
+
+A host owns its VMs and is the only place their records are kept. That
+does not change when it is joined to others.
 
 <!--docz:detailed-design:end-->
 
@@ -484,62 +528,67 @@ Two things, both small (open questions 3 and 16):
 
 ### The API
 
-One service, `naos.v1.VmService`. Every call is unary but the two that
-follow something.
+HTTP and JSON under `/v1`. The types are in the shared crate, and
+`openapi/naosd.json` is generated from them.
 
-| Call | Does | Allowed when |
+| Request | Does | Allowed when |
 | --- | --- | --- |
-| `CreateVm(name, spec)` | Records a VM | No VM has the name |
-| `GetVm(name)` | The VM: spec, state, status, addresses | always |
-| `ListVms()` | Every VM | always |
-| `StartVm(name)` | Starts a VMM for it | created, stopped |
-| `StopVm(name)` | Ends its VMM | running, paused |
-| `RebootVm(name)` | Stops the guest and starts it again, in the same VMM | running, paused |
-| `PauseVm(name)` | Stops the guest where it is | running |
-| `ResumeVm(name)` | Lets it go on | paused |
-| `DeleteVm(name)` | Forgets it, and frees its address | created, stopped |
-| `WatchVms()` | Streams each change of state or status | always |
-| `ReadConsole(name, follow)` | Streams the console file | always |
+| `GET /v1/host` | This host: id, name, version, capacity | always |
+| `POST /v1/vms` | Records a VM, from a name and a spec | No VM has the name |
+| `GET /v1/vms` | Every VM | always |
+| `GET /v1/vms/{name}` | The VM: spec, state, status, addresses | always |
+| `DELETE /v1/vms/{name}` | Forgets it, and frees its address | created, stopped |
+| `POST /v1/vms/{name}/start` | Starts a VMM for it | created, stopped |
+| `POST /v1/vms/{name}/stop` | Ends its VMM | running, paused |
+| `POST /v1/vms/{name}/reboot` | Stops the guest and starts it again, in the same VMM | running, paused |
+| `POST /v1/vms/{name}/pause` | Stops the guest where it is | running |
+| `POST /v1/vms/{name}/resume` | Lets it go on | paused |
+| `GET /v1/vms/{name}/console` | The console file; with `?follow=true`, what is added to it | always |
+| `GET /v1/events` | Each change of a VM's state or status, as server-sent events | always |
 
-```protobuf
-message Vm {
-  string name = 1;
-  VmSpec spec = 2;
-  VmState state = 3;        // CREATING, CREATED, STARTING, RUNNING, PAUSED,
-                            // STOPPING, STOPPED, DELETING, DELETED
-  VmStatus status = 4;      // NONE, ERROR
-  string status_message = 5;
-  string address = 6;       // "10.0.16.2/24", if it has a card
-  string mac = 7;
-  google.protobuf.Timestamp created = 8;
-  google.protobuf.Timestamp state_changed = 9;
-}
-
-message VmSpec {
-  string kernel = 1;
-  string initramfs = 2;
-  string cmdline = 3;
-  uint64 memory_mib = 4;
-  Drive drive = 5;          // path, engine, cache
-  Network network = 6;      // present: one card on the host's network
+```json
+{
+  "name": "web",
+  "host": "node1",
+  "spec": {
+    "kernel": "/srv/vmlinux",
+    "memory_mib": 256,
+    "drive": { "path": "/srv/web.ext4" },
+    "network": {}
+  },
+  "state": "running",
+  "status": "none",
+  "status_message": "",
+  "address": "10.0.16.4/24",
+  "mac": "02:00:00:00:00:04",
+  "created": "2026-12-26T12:00:00Z",
+  "state_changed": "2026-12-26T12:00:02Z"
 }
 ```
 
-- Calls are **synchronous**: `StartVm` returns when the guest is running
-  or the start has failed (open question 11). Another client sees
+- A `spec` is a VM's definition without what the manager chooses: no tap,
+  no address, no console. `"network": {}` asks for a card.
+- States and status are the words of the VMM's socket, in lower case.
+- Calls are **synchronous**: `start` returns when the guest is running or
+  the start has failed (open question 11). Another client sees
   `starting` meanwhile.
-- A refused call is a Connect error with a code a client can test
-  (`FAILED_PRECONDITION` for a wrong state, `NOT_FOUND`,
-  `ALREADY_EXISTS`) and the reason as its message.
-- The API is served on the Unix socket, and later on a TCP port too
-  (open question 14). Because
-  the server also speaks plain HTTP/1.1 with JSON, it can be called by
-  hand:
+- A refused call has a status a client can test and a body that says why:
+  `404` for no such VM, `409` for a name that is taken or a state that
+  does not allow the request, `400` for a spec that is not valid.
+
+  ```json
+  { "code": "wrong_state", "message": "the VM is running" }
+  ```
+
+- **Listeners** (open question 14). The Unix socket,
+  `/run/naos/naosd.sock`, is always there and asks for no credentials:
+  the group that may open it is the gate. A TCP port is a later step:
+  off unless configured, every request carrying a token, and TLS when the
+  address is not loopback.
+- It can be called by hand:
 
   ```bash
-  curl --unix-socket /run/naos/naosd.sock \
-    -H 'Content-Type: application/json' -d '{}' \
-    http://localhost/naos.v1.VmService/ListVms
+  curl --unix-socket /run/naos/naosd.sock http://localhost/v1/vms
   ```
 
 ### The command line
@@ -551,6 +600,7 @@ naos start|stop|reboot|pause|resume|rm <NAME>
 naos ls
 naos info <NAME>
 naos logs [-f] <NAME>
+naos host
 naos stop --all
 ```
 
@@ -583,6 +633,7 @@ host reboot is under `/var/lib`, and what must not is under `/run`.
 
 ```text
 /var/lib/naos/
+  host.json              this host's id, made once
   vms/
     web/
       vm.json            the record: spec, state, status, tap, address, mac
@@ -636,6 +687,9 @@ host reboot is under `/var/lib`, and what must not is under `/run`.
   nothing given twice. The store: a write is whole or absent, a leftover
   temporary file is ignored, a record that does not parse is reported.
   The spec-to-definition mapping.
+- **The OpenAPI document.** A test generates it and compares it with
+  `openapi/naosd.json`. A change to the API that was not written down
+  fails the build.
 - **A stand-in VMM.** A test helper that listens on a socket and answers
   the line protocol from a script: slow to answer, never answers, says
   `stopped`, closes. The manager's VMM client, its one-second watch, the
@@ -669,14 +723,13 @@ host reboot is under `/var/lib`, and what must not is under `/run`.
 Nothing is replaced: `naos-linux` by hand, with `ctl`, goes on working as
 it does. The manager is added beside it.
 
-0. **A spike, thrown away.** Three things this design assumes and nobody
-   has shown: `connectrpc` serving on a Unix socket through
-   `serve_connection`, called by its own client and by `curl`; the VMM's
-   pid from `SO_PEERCRED` on a connection to its socket; and what the
-   build needs (`protoc`, a C compiler). The same service is also served
-   on a TCP port, to show that both listeners work at once. If the first
-   fails, the API's style is looked at again (open question 18) before
-   anything else is written.
+0. **A spike, thrown away.** What this design assumes and nobody has
+   shown: `axum` serving the same routes on a Unix socket and a TCP port
+   at once; an OpenAPI document generated from the types as they are,
+   with `VmConfig`'s `serde` attributes (`utoipa` is the candidate, and
+   its present state is to be checked); a streamed response followed by a
+   client on the Unix socket; the client side of that socket in Rust; and
+   the VMM's pid from `SO_PEERCRED` on a connection to its socket.
 1. **The shared crate, and the version in `info`.** No change in
    behaviour.
 2. **The manager without networks.** The store, the state machine, start
@@ -684,9 +737,11 @@ it does. The manager is added beside it.
 3. **Surviving.** Adoption, the watch, the stop ladder, and the
    kill-and-adopt tests. A systemd unit.
 4. **Networks.** Taps, the allocator, `naos-net.sh bridge`.
-5. **The console and the watch stream**, the guide, and
+5. **The console and the event stream**, the guide, and
    [[0007-management-and-control-api]] accepted if it is to be (open
    question 17).
+
+The TCP listener and joining hosts come after, each from its own plan.
 
 Each is a pull request or a few, and an implementation plan sets them out
 once this design is settled.
@@ -709,18 +764,22 @@ others are alternatives, and **other** is for an answer not listed.
 
 ### 2. How many crates
 
-- **a.** One new crate, `naos-manager`, with two binaries and the
-  generated API code inside it. Split out an API crate when a second
-  program (the API service) needs the schema.
-- **b.** Three now: `naos-api` (schema and generated code),
-  `naos-manager`, `naos-cli`.
+- **a.** Two new crates. `naos-api`, a library: the VM definition and the
+  line protocol moved out of `naos-linux`, the manager's API types, and
+  the OpenAPI document made from them. `naos-manager`: two binaries,
+  `naosd` and `naos`. Anything that needs the types and not the daemon
+  depends on `naos-api` alone.
+- **b.** Three: the client `naos` in a crate of its own, `naos-cli`.
+- **c.** One: the types stay inside `naos-manager`. Nothing else in Rust
+  can use them without the daemon's dependencies.
 - **other:**
 
 ### 3. How the manager shares the VMM's types
 
-- **a.** A new library crate holding `config.rs` and `protocol.rs`, used
-  by `naos-linux` and the manager. Suggested name: `naos-control`. One
-  definition of a VM and of the line protocol.
+- **a.** `naos-linux` depends on `naos-api` for `config.rs` and
+  `protocol.rs`. One definition of a VM and of the line protocol. The
+  OpenAPI derives are behind a feature that `naos-linux` does not turn
+  on, so the VMM gains no dependency.
 - **b.** The manager has its own copies of the structs. No change to
   `naos-linux`, and two things to keep in step.
 - **c.** The manager runs `naos-linux ctl` for every request. No shared
@@ -818,9 +877,9 @@ in the first version.
 
 ### 11. Whether calls wait
 
-- **a.** They wait: `StartVm` returns when the guest runs or the start
+- **a.** They wait: a start returns when the guest runs or the start
   failed. The states under way are seen by other clients and by
-  `WatchVms`. Simple to use and to script.
+  the event stream. Simple to use and to script.
 - **b.** They return at once with the state under way, and the client
   watches or asks again. Nothing blocks, and every client needs a loop.
 - **other:**
@@ -919,9 +978,8 @@ question 14 does not decide this.
 
 **Decision:** b, on 2026-12-27: HTTP and JSON, with an OpenAPI document
 generated from the Rust types and clients generated from the document.
-The sections above still describe ConnectRPC and are to be rewritten to
-match, once it is settled which crate holds the types and which language
-the manager is in.
+The manager stays in Rust. This document was rewritten to match on the
+same day.
 
 <!--docz:open-questions:end-->
 
@@ -935,9 +993,11 @@ the manager is in.
   what the manager leaves room for
 - DESIGN-0006 and IMPL-0006, `0006-vm-definition-and-control-socket.md`:
   the VMM's definition and socket
-- `connectrpc/connect-rust`, and the `connectrpc` crate's documentation
-  for `Server::serve_connection` and `Http2Connection::connect_unix`
-- Connect RFC 007, the Rust implementation
+- [[0012-federated-hosts-before-a-replicated-cluster]]: how hosts are
+  joined
+- `connectrpc/connect-rust` and Connect RFC 007, for the style not taken
+- `oxidecomputer/omicron`, as an example of an OpenAPI document generated
+  from Rust and checked in
 - libvirt: `virpidfile.c` (checking a pid against its executable),
   `qemu_process.c` (reconnecting to running guests), `libvirtd.service`
 - containerd's `runtime-v2` document, and `containerd.service`

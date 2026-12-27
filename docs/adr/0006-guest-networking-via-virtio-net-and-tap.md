@@ -10,6 +10,8 @@ created: 2026-07-05
 # 0006. Guest networking via virtio-net and a host tap device
 
 <!--toc:start-->
+<!-- markdownlint-capture -->
+<!-- markdownlint-disable MD013 -->
 - [Status](#status)
 - [Context](#context)
 - [Decision](#decision)
@@ -19,6 +21,7 @@ created: 2026-07-05
   - [Neutral](#neutral)
 - [Alternatives Considered](#alternatives-considered)
 - [References](#references)
+<!-- markdownlint-restore -->
 <!--toc:end-->
 
 ## Status

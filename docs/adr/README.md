@@ -29,8 +29,10 @@ docz create adr "Your ADR Title"
 <!-- BEGIN DOCZ AUTO-GENERATED -->
 ## All ADRs
 
+<!-- markdownlint-capture -->
+<!-- markdownlint-disable MD013 -->
 | ID | Title | Status | Date | Author | Link |
-|----|-------|--------|------|--------|------|
+| --- | --- | --- | --- | --- | --- |
 | ADR-0001 | naos is one platform: learning project and homelab VMM | Accepted | 2026-07-05 | Donald Gifford | [0001-naos-is-one-platform-learning-and-homelab.md](0001-naos-is-one-platform-learning-and-homelab.md) |
 | ADR-0002 | microVM-first, with an incremental milestone ladder | Accepted | 2026-07-05 | Donald Gifford | [0002-microvm-first-incremental-milestone-ladder.md](0002-microvm-first-incremental-milestone-ladder.md) |
 | ADR-0003 | Event-driven (epoll) concurrency model | Accepted | 2026-07-05 | Donald Gifford | [0003-event-driven-epoll-concurrency-model.md](0003-event-driven-epoll-concurrency-model.md) |
@@ -42,4 +44,6 @@ docz create adr "Your ADR Title"
 | ADR-0009 | naos-vmm hypervisor abstraction layer | Proposed | 2026-07-05 | Donald Gifford | [0009-naos-vmm-hypervisor-abstraction-layer.md](0009-naos-vmm-hypervisor-abstraction-layer.md) |
 | ADR-0010 | Guest isolation via a jailer | Proposed | 2026-07-05 | Donald Gifford | [0010-guest-isolation-jailer.md](0010-guest-isolation-jailer.md) |
 | ADR-0011 | One VM per VMM process | Accepted | 2026-12-24 | Donald Gifford | [0011-one-process-per-vm.md](0011-one-process-per-vm.md) |
+| ADR-0012 | Federated hosts before a replicated cluster | Proposed | 2026-12-27 | Donald Gifford | [0012-federated-hosts-before-a-replicated-cluster.md](0012-federated-hosts-before-a-replicated-cluster.md) |
+<!-- markdownlint-restore -->
 <!-- END DOCZ AUTO-GENERATED -->

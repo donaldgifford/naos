@@ -114,6 +114,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Design the naos manager
 - Both a socket and a port for the manager's API, and its style
 - Record the answers to questions 14 and 18 of DESIGN-0007
+- The manager's API is HTTP and JSON, and hosts are federated
 
 ### Testing
 

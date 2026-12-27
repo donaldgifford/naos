@@ -10,6 +10,8 @@ created: 2026-07-05
 # 0007. Management and control API
 
 <!--toc:start-->
+<!-- markdownlint-capture -->
+<!-- markdownlint-disable MD013 -->
 - [Status](#status)
 - [Context](#context)
 - [Decision](#decision)
@@ -19,7 +21,15 @@ created: 2026-07-05
   - [Neutral](#neutral)
 - [Alternatives Considered](#alternatives-considered)
 - [Open Questions](#open-questions)
+  - [1. What to do with this record](#1-what-to-do-with-this-record)
+  - [2. The manager's API protocol](#2-the-managers-api-protocol)
+  - [3. What the manager speaks to a VMM](#3-what-the-manager-speaks-to-a-vmm)
+  - [4. The manager's language](#4-the-managers-language)
+  - [5. How VMMs outlive the manager](#5-how-vmms-outlive-the-manager)
+  - [6. Crate names](#6-crate-names)
+  - [7. When the manager is designed](#7-when-the-manager-is-designed)
 - [References](#references)
+<!-- markdownlint-restore -->
 <!--toc:end-->
 
 ## Status
@@ -32,6 +42,21 @@ Proposed
 > (IMPL-0005 is complete; [[0011-one-process-per-vm]] is accepted). The
 > text below is the proposal as it stands after that review. It stays
 > Proposed, by choice, until the manager is closer to being built.
+>
+> **Changed on 2026-12-27**, while the manager was being designed
+> (DESIGN-0007, `docs/design/0007-naos-manager.md`). Where this record and
+> that design differ, the design is the later word:
+>
+> - **The manager's API is HTTP and JSON, not ConnectRPC** (question 2).
+>   The types are written in Rust, an OpenAPI document is generated from
+>   them, and clients are generated from the document.
+> - **There is a third layer**: hosts joined together, which is a mode of
+>   the same manager and not another program
+>   ([[0012-federated-hosts-before-a-replicated-cluster]]).
+> - **The manager's API is reached two ways**: a Unix socket that asks for
+>   no credentials, and later a TCP port that asks for a token.
+>
+> This record is still Proposed.
 
 ## Context
 
