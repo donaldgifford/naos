@@ -868,6 +868,8 @@ TCP port as an option. One service can be served on both.
 - **d.** TCP only, with a token kept in a file that the group can read.
 - **other:**
 
+**Decision:** a, on 2026-12-27.
+
 ### 15. What a VM is called
 
 - **a.** The name is the identity: unique, chosen by the client, fixed
@@ -914,6 +916,12 @@ question 14 does not decide this.
 - **c.** gRPC with `tonic`. Stable and typed. A browser needs gRPC-Web,
   and nothing can be called by hand with `curl`.
 - **other:**
+
+**Decision:** b, on 2026-12-27: HTTP and JSON, with an OpenAPI document
+generated from the Rust types and clients generated from the document.
+The sections above still describe ConnectRPC and are to be rewritten to
+match, once it is settled which crate holds the types and which language
+the manager is in.
 
 <!--docz:open-questions:end-->
 

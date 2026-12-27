@@ -113,6 +113,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - What a failed VM leads to under each rule
 - Design the naos manager
 - Both a socket and a port for the manager's API, and its style
+- Record the answers to questions 14 and 18 of DESIGN-0007
 
 ### Testing
 
