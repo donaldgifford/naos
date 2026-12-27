@@ -759,6 +759,12 @@ once this design is settled.
 Each question has lettered options. **a** is the recommendation, the
 others are alternatives, and **other** is for an answer not listed.
 
+Under each question is what Firecracker and Cloud Hypervisor do about
+it, and whether the recommendation follows either. Both are VMMs with no
+manager, so for many questions the nearest thing is what the programs
+that run them do (the jailer, Kata, flintlock), and the note says so.
+Read from their repositories on 2026-12-27 unless marked.
+
 ### 1. Names
 
 - **a.** The crate is `naos-manager`, the daemon is `naosd`, and the
@@ -766,6 +772,11 @@ others are alternatives, and **other** is for an answer not listed.
 - **b.** `naos-manager` for the daemon's binary too, and `naosctl` for
   the client.
 - **other:**
+
+**Firecracker and Cloud Hypervisor:** neither has a daemon to name. Their
+binaries are `firecracker` and `jailer`, and `cloud-hypervisor` and `ch-
+remote`. A client that is a binary apart from the thing it calls is Cloud
+Hypervisor's shape. Nothing here follows either.
 
 ### 2. How many crates
 
@@ -779,6 +790,11 @@ others are alternatives, and **other** is for an answer not listed.
   can use them without the daemon's dependencies.
 - **other:**
 
+**Firecracker and Cloud Hypervisor:** both are workspaces with the VMM as
+a library crate (`vmm`) and thin binaries. Cloud Hypervisor has a crate
+for its API's client (`api_client`), which is the nearest thing to `naos-
+api`. Neither has a manager crate.
+
 ### 3. How the manager shares the VMM's types
 
 - **a.** `naos-linux` depends on `naos-api` for `config.rs` and
@@ -790,6 +806,11 @@ others are alternatives, and **other** is for an answer not listed.
 - **c.** The manager runs `naos-linux ctl` for every request. No shared
   code at all, a process for each request, and answers parsed from text.
 - **other:**
+
+**Firecracker and Cloud Hypervisor:** not as recommended. Their managers
+are other people's programs in Go (Kata, flintlock), which generate a
+client from each VMM's OpenAPI document. That is option b by generation.
+Option a is open to naos because its manager is in the same workspace.
 
 ### 4. Which rule the manager starts a VMM with
 
@@ -803,6 +824,12 @@ others are alternatives, and **other** is for an answer not listed.
   `create`, `start`, `stop`, `delete` on its socket mirror the API's. A
   stopped VM keeps a process, and nothing is gained yet for it.
 - **other:**
+
+**Firecracker and Cloud Hypervisor:** a is Cloud Hypervisor's way: started
+with its VM as arguments, the process and the VM have separate lives, and
+a reboot happens inside the process. b is Firecracker's: it "exits when
+the guest shuts down or resets" and does not support a guest's reboot. c
+is how Cloud Hypervisor is started to receive a migration.
 
 ### 5. How a VMM is cut loose from the manager
 
@@ -824,6 +851,11 @@ in the first version.
   no longer starts processes itself, and everything goes through D-Bus.
 - **other:**
 
+**Firecracker and Cloud Hypervisor:** a is what Firecracker's jailer does
+with `--daemonize` (a new session, stdio to `/dev/null`). The jailer also
+gives each microVM a control group of its own, which a leaves for later.
+Cloud Hypervisor has nothing here and leaves it to whatever starts it.
+
 ### 6. How the manager knows a VMM is the one it started
 
 - **a.** The socket's path is the identity, the pid is read from the
@@ -834,6 +866,13 @@ in the first version.
   writes a pid file with the process's start time. More to check against,
   and a change to the VMM.
 - **other:**
+
+**Firecracker and Cloud Hypervisor:** not as recommended. Firecracker
+takes `--id` and reports it in its instance information, and the jailer
+keeps a directory and a pid file for each id: that is option b. Cloud
+Hypervisor takes no id, and its `vmm.ping` reports its pid. The
+recommendation's directory for each VM is the jailer's. Reading the pid
+from the socket is neither's.
 
 ### 7. How the manager learns that a guest stopped
 
@@ -846,6 +885,12 @@ in the first version.
   is the event.
 - **other:**
 
+**Firecracker and Cloud Hypervisor:** not as recommended. Firecracker's
+event is the process ending (option c). Cloud Hypervisor writes events to
+a file or descriptor given with `--event-monitor`, which is a kind of
+option b. Neither is asked on a timer. flintlock, which runs Firecracker,
+does check on a timer.
+
 ### 8. Where state is kept
 
 - **a.** Files: a directory for each VM, JSON, written by rename. Seen
@@ -856,6 +901,11 @@ in the first version.
   dependency and migrations.
 - **other:**
 
+**Firecracker and Cloud Hypervisor:** neither keeps state: a VMM is given
+everything each time it starts. The jailer makes a directory for each
+microVM, and the programs that run them (flintlock, Kata) keep files in a
+directory for each VM, as a does.
+
 ### 9. Who the manager runs as
 
 - **a.** Its own user, `naos`, with `CAP_NET_ADMIN` from its unit and
@@ -865,6 +915,12 @@ in the first version.
   VM's card uses a tap the user made beforehand. Works today with
   `naos-net.sh`, and the user is back to naming taps.
 - **other:**
+
+**Firecracker and Cloud Hypervisor:** partly. Cloud Hypervisor's
+documentation gives its binary `cap_net_admin` so that it need not run as
+root, which is a's idea applied to the VMM. Firecracker's jailer starts as
+root and drops each microVM to a uid and gid of its own, which is stronger
+than a and belongs to [[0010-guest-isolation-jailer]].
 
 ### 10. The first network
 
@@ -880,6 +936,12 @@ in the first version.
   host that has other uses for them.
 - **other:**
 
+**Firecracker and Cloud Hypervisor:** both leave bridges, routes and NAT
+to the host, as a does. Firecracker is given a tap that something else
+made, one for each microVM. Cloud Hypervisor can make its own tap when it
+has `cap_net_admin`. Neither allocates addresses: with both, that is the
+job of what runs them.
+
 ### 11. Whether calls wait
 
 - **a.** They wait: a start returns when the guest runs or the start
@@ -888,6 +950,11 @@ in the first version.
 - **b.** They return at once with the state under way, and the client
   watches or asks again. Nothing blocks, and every client needs a loop.
 - **other:**
+
+**Firecracker and Cloud Hypervisor:** a. Both answer a request when the
+action is done: Firecracker's `InstanceStart` and Cloud Hypervisor's
+`vm.boot` are plain HTTP requests with no operation to poll. (From memory,
+not read again.)
 
 ### 12. A VM whose VMM is gone
 
@@ -900,6 +967,10 @@ After a host reboot, or a VMM that died.
   whatever should be running, at startup and when a VMM dies.
 - **other:**
 
+**Firecracker and Cloud Hypervisor:** a. Neither starts anything again.
+Firecracker's production notes leave watching and restarting to the
+operator.
+
 ### 13. The console
 
 - **a.** A file the VMM appends to, read and followed through the API.
@@ -911,6 +982,12 @@ After a host reboot, or a VMM that died.
 - **c.** A small log process beside each VMM, as libvirt's `virtlogd`,
   that rotates and can be attached to.
 - **other:**
+
+**Firecracker and Cloud Hypervisor:** a is one of Cloud Hypervisor's
+settings for its serial port, a file, and b is another, a pty (from
+memory, not read again). Firecracker's serial port is the process's
+stdout, and its production notes say to bound it, so what runs it sends
+stdout to a file.
 
 ### 14. Where the API listens
 
@@ -932,6 +1009,11 @@ TCP port as an option. One service can be served on both.
 - **d.** TCP only, with a token kept in a file that the group can read.
 - **other:**
 
+**Firecracker and Cloud Hypervisor:** the Unix socket is exactly theirs:
+both serve HTTP on a Unix socket, with no credentials. Neither has a TCP
+listener. The port is naos's addition, for a manager that other hosts talk
+to.
+
 **Decision:** a, on 2026-12-27.
 
 ### 15. What a VM is called
@@ -942,6 +1024,10 @@ TCP port as an option. One service can be served on both.
   can change. What every other tool does, and ids to copy around.
 - **other:**
 
+**Firecracker and Cloud Hypervisor:** a is Firecracker's: `--id` is chosen
+by the caller, fixed, and names the jailer's directory. Cloud Hypervisor's
+VM has no name.
+
 ### 16. A protocol version in the VMM's `info`
 
 - **a.** Add it now, before any manager has started a VMM it will later
@@ -949,12 +1035,19 @@ TCP port as an option. One service can be served on both.
 - **b.** Leave it until the protocol first changes.
 - **other:**
 
+**Firecracker and Cloud Hypervisor:** a, in their own form. Firecracker
+has `GET /version` and puts `vmm_version` in its instance information, and
+Cloud Hypervisor's `vmm.ping` returns its version. Both report the build's
+version and not a number for the protocol.
+
 ### 17. ADR-0007
 
 - **a.** Accept [[0007-management-and-control-api]] when this design is
   accepted, with its answers brought into line with this document's.
 - **b.** Keep it Proposed until the manager runs a VM.
 - **other:**
+
+**Firecracker and Cloud Hypervisor:** does not apply.
 
 ### 18. The API's style, if it is not ConnectRPC
 
@@ -980,6 +1073,13 @@ question 14 does not decide this.
 - **c.** gRPC with `tonic`. Stable and typed. A browser needs gRPC-Web,
   and nothing can be called by hand with `curl`.
 - **other:**
+
+**Firecracker and Cloud Hypervisor:** b is the nearest. Both speak HTTP
+and JSON and both keep an OpenAPI document in their repository
+(`firecracker.yaml`, `cloud-hypervisor.yaml`), and Kata generates its Go
+clients from those. The difference: their documents are written by hand
+beside the code, and b generates the document from the types. Neither uses
+protobuf or gRPC.
 
 **Decision:** b, on 2026-12-27: HTTP and JSON, with an OpenAPI document
 generated from the Rust types and clients generated from the document.

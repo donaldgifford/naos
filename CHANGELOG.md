@@ -117,6 +117,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - The manager's API is HTTP and JSON, and hosts are federated
 - The VMM stays a program of its own, apart from the manager
 - Bring ADR-0007 into line with the manager's design
+- Say what Firecracker and Cloud Hypervisor do, under each question
 
 ### Testing
 

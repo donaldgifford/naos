@@ -206,12 +206,20 @@ flowchart TB
 Each question has lettered options. **a** is the recommendation, the
 others are alternatives, and **other** is for an answer not listed.
 
+Under each question is whether Firecracker or Cloud Hypervisor does what
+is recommended. They are VMMs for one VM on one host, so here they mostly
+have nothing to say, and the systems to compare with are those in
+"Supporting Data".
+
 ### 1. Whether hosts share state
 
 - **a.** Federate first, as above. Replicate when moving a VM asks for
   it.
 - **b.** Replicate from the start.
 - **other:**
+
+**Firecracker and Cloud Hypervisor:** neither knows of any other host. No
+comparison applies.
 
 ### 2. How a host knows the others
 
@@ -224,6 +232,8 @@ others are alternatives, and **other** is for an answer not listed.
   without being told. Much more to build and to trust.
 - **other:**
 
+**Firecracker and Cloud Hypervisor:** neither has members. Does not apply.
+
 ### 3. How hosts trust each other
 
 - **a.** The first host makes a certificate authority. A join token lets
@@ -233,6 +243,10 @@ others are alternatives, and **other** is for an answer not listed.
 - **c.** Nothing in naos: the hosts are on a private network or a
   WireGuard mesh that is trusted.
 - **other:**
+
+**Firecracker and Cloud Hypervisor:** neither talks to another host,
+except Cloud Hypervisor during a live migration, where the two ends are
+told about each other by whoever runs them. Does not apply.
 
 ### 4. Where a VM's host is chosen
 
@@ -245,6 +259,9 @@ others are alternatives, and **other** is for an answer not listed.
 - **c.** A scheduler in `naosd`, with policies.
 - **other:**
 
+**Firecracker and Cloud Hypervisor:** neither chooses. A microVM starts on
+the host its VMM was started on.
+
 ### 5. What a VM is called across hosts
 
 - **a.** `host/name`. A name is unique on its host, as DESIGN-0007 has
@@ -254,12 +271,17 @@ others are alternatives, and **other** is for an answer not listed.
   record puts off.
 - **other:**
 
+**Firecracker and Cloud Hypervisor:** Firecracker's `--id` is unique on
+its host and nothing more, which is a's rule.
+
 ### 6. When this is designed
 
 - **a.** After the single-host manager runs VMs. This record is accepted
   or changed then, and a design follows.
 - **b.** Now, alongside DESIGN-0007.
 - **other:**
+
+**Firecracker and Cloud Hypervisor:** does not apply.
 
 <!--docz:alternatives:end-->
 
