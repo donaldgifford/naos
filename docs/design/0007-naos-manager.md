@@ -85,6 +85,11 @@ running. When it starts again it finds them.
   leaves every VMM running, and the manager adopts them when it returns.
 - The manager holds no VM: no guest memory, no KVM descriptor. A fault in
   it cannot corrupt a guest.
+- The VMM does not need the manager. `naos-linux` stays a program of its
+  own that runs and controls one VM by itself, as Firecracker and Cloud
+  Hypervisor do, and the manager is a separate binary built on top of it.
+  Decided on 2026-12-27, after one binary with several roles was
+  considered.
 - Several VMs with network cards run at once without anyone choosing tap
   names or addresses by hand.
 - The API's types are written once, in Rust. An OpenAPI document is
