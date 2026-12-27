@@ -120,6 +120,26 @@ flowchart TB
   putting a new VM where there is room, need no agreement between hosts:
   each answers for itself. Only moving a VM, or taking one over, needs
   two hosts to agree that one has let go before the other takes hold.
+- **What others use when they do share state.** From the author's
+  assistant's knowledge on 2026-12-27, and not read again for this
+  record:
+
+  | System | Shared state | Who votes |
+  | --- | --- | --- |
+  | Proxmox VE | A replicated configuration file system on corosync | Every node |
+  | Kubernetes, k3s | etcd (Raft) | 3 or 5 control nodes |
+  | Nomad, Consul | Raft, with gossip (SWIM) for membership | 3 or 5 servers |
+  | Incus | SQLite replicated with Raft | 3 voters, the rest standing by |
+  | Ceph | Paxos | 3 or 5 monitors |
+
+  Raft is what new systems choose. Only a few nodes vote, and the hosts
+  that run workloads report to them. Who is alive is often found by a
+  separate and cheaper means, gossip, which needs no quorum and can
+  decide nothing. Nobody writes consensus themselves.
+- **The stages this suggests for naos.** A member list changed by `join`
+  and `leave` now. Gossip if there come to be dozens of hosts. Raft,
+  among three or five voting hosts and from an existing library, when a
+  VM can move. None of the later stages is decided here.
 - **naos-linux cannot move a VM yet.** There is no snapshot and no
   migration. Until there is, a replicated store would have nothing to
   do.

@@ -116,6 +116,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Record the answers to questions 14 and 18 of DESIGN-0007
 - The manager's API is HTTP and JSON, and hosts are federated
 - The VMM stays a program of its own, apart from the manager
+- Bring ADR-0007 into line with the manager's design
 
 ### Testing
 
