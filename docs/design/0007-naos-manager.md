@@ -439,11 +439,14 @@ is told about (open question 10):
 
 ```toml
 [network]
+kind = "bridge"
 bridge = "naos0"
 subnet = "10.0.16.0/24"
 gateway = "10.0.16.1"
 ```
 
+- A network has a `kind`, and `bridge` is the only one yet. It is written
+  down so that another can be added without changing what is there.
 - The manager makes a tap for each VM that wants a card, owned by the
   manager's user, and attaches it to the bridge. Tap names are short and
   not derived from the VM's name (an interface name holds fifteen bytes):
@@ -479,7 +482,10 @@ hurts.
 - membership of the group that owns `/dev/kvm`;
 - its state under `/var/lib/naos` and `/run/naos`.
 
-VMMs run as the same user. A VMM therefore reads kernels and disks as
+VMMs run as the same user, **without the capability**: the manager
+takes `CAP_NET_ADMIN` out of what a child inherits before it starts one,
+so a VMM cannot change the host's network. A VMM therefore reads kernels
+and disks as
 `naos`, and a client cannot use the manager to read a file that `naos`
 cannot.
 
@@ -487,6 +493,14 @@ The API socket is `/run/naos/naosd.sock`, mode `0660`, group `naos`. Who
 may use the manager is who is in that group, and that is close to being
 `naos` on this host: say so plainly in the guide. The peer's uid is read
 with `SO_PEERCRED` and logged with each call that changes something.
+
+What this does not give: a guest that breaks out of its VMM is then the
+user `naos`. It can call the manager, talk to every other VMM's socket,
+and read every VM's disk. Keeping one VMM from the others is the
+jailer's work ([[0010-guest-isolation-jailer]]): a user for each VM, a
+root directory with only that VM's files, and a filter on system calls.
+That needs the manager, or a helper, to have more privilege than this
+design gives it, and is decided there.
 
 For development the same binary runs as an ordinary user, with its state
 under `$XDG_STATE_HOME/naos` and `$XDG_RUNTIME_DIR/naos`. Without
@@ -807,6 +821,8 @@ binaries are `firecracker` and `jailer`, and `cloud-hypervisor` and `ch-
 remote`. A client that is a binary apart from the thing it calls is Cloud
 Hypervisor's shape. Nothing here follows either.
 
+**Decision:** a, on 2026-12-28.
+
 ### 2. How many crates
 
 - **a.** Two new crates. `naos-api`, a library: the VM definition and the
@@ -824,6 +840,8 @@ a library crate (`vmm`) and thin binaries. Cloud Hypervisor has a crate
 for its API's client (`api_client`), which is the nearest thing to `naos-
 api`. Neither has a manager crate.
 
+**Decision:** a, on 2026-12-28.
+
 ### 3. How the manager shares the VMM's types
 
 - **a.** `naos-linux` depends on `naos-api` for `config.rs` and
@@ -840,6 +858,8 @@ api`. Neither has a manager crate.
 are other people's programs in Go (Kata, flintlock), which generate a
 client from each VMM's OpenAPI document. That is option b by generation.
 Option a is open to naos because its manager is in the same workspace.
+
+**Decision:** a, on 2026-12-28.
 
 ### 4. Which rule the manager starts a VMM with
 
@@ -985,6 +1005,11 @@ to the host, as a does. Firecracker is given a tap that something else
 made, one for each microVM. Cloud Hypervisor can make its own tap when it
 has `cap_net_admin`. Neither allocates addresses: with both, that is the
 job of what runs them.
+
+**Decision:** a, on 2026-12-28. A network has a kind, and the first kind
+is a bridge. A second kind, a routed tap with a `/30` for each VM
+(option b), may be added beside it for guests that must not reach each
+other, and is not in the first version.
 
 ### 11. Whether calls wait
 
