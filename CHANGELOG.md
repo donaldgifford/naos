@@ -121,6 +121,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Answers to questions 4, 5 and 7 of the manager's design
 - A VMM is known by an id it reports, in the manager's design
 - Answers to questions 1, 2, 3 and 10 of the manager's design
+- The rest of the answers to the manager's design
 
 ### Testing
 

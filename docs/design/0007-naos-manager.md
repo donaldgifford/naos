@@ -259,10 +259,14 @@ Three programs, two of them new:
 
 ### A VM, to the manager
 
-A VM has a **name**, which is its identity: lower-case letters, digits and
-hyphens, forty characters at most, unique on the host (open question 15).
-The name is the directory its state lives in and what every API call
-takes.
+A VM has a **name**, which is what people and the API call it:
+lower-case letters, digits and hyphens, forty characters at most, unique
+on the host, and fixed (open question 15). The name is the directory its
+state lives in and what every API call takes.
+
+It also has an **id**, which the manager makes when the VM is created.
+The id is given to the VMM and is how the manager knows a VMM is this
+VM's (open question 6). It is shown, and nothing is asked for by it.
 
 A client describes a VM with a **spec**: kernel, initramfs, command line,
 memory, a disk, and whether it has a network card. The manager turns a
@@ -802,6 +806,9 @@ once this design is settled.
 Each question has lettered options. **a** is the recommendation, the
 others are alternatives, and **other** is for an answer not listed.
 
+All eighteen were answered between 2026-12-27 and 2026-12-28, and each
+answer is under its question.
+
 Under each question is what Firecracker and Cloud Hypervisor do about
 it, and whether the recommendation follows either. Both are VMMs with no
 manager, so for many questions the nearest thing is what the programs
@@ -970,6 +977,8 @@ everything each time it starts. The jailer makes a directory for each
 microVM, and the programs that run them (flintlock, Kata) keep files in a
 directory for each VM, as a does.
 
+**Decision:** a, on 2026-12-28.
+
 ### 9. Who the manager runs as
 
 - **a.** Its own user, `naos`, with `CAP_NET_ADMIN` from its unit and
@@ -985,6 +994,10 @@ documentation gives its binary `cap_net_admin` so that it need not run as
 root, which is a's idea applied to the VMM. Firecracker's jailer starts as
 root and drops each microVM to a uid and gid of its own, which is stronger
 than a and belongs to [[0010-guest-isolation-jailer]].
+
+**Decision:** a for now, on 2026-12-28. One user, with the capability
+kept from the VMMs. Keeping VMMs from each other is added later, with the
+jailer ([[0010-guest-isolation-jailer]]).
 
 ### 10. The first network
 
@@ -1025,6 +1038,8 @@ action is done: Firecracker's `InstanceStart` and Cloud Hypervisor's
 `vm.boot` are plain HTTP requests with no operation to poll. (From memory,
 not read again.)
 
+**Decision:** a, on 2026-12-28.
+
 ### 12. A VM whose VMM is gone
 
 After a host reboot, or a VMM that died.
@@ -1039,6 +1054,8 @@ After a host reboot, or a VMM that died.
 **Firecracker and Cloud Hypervisor:** a. Neither starts anything again.
 Firecracker's production notes leave watching and restarting to the
 operator.
+
+**Decision:** a, on 2026-12-28.
 
 ### 13. The console
 
@@ -1057,6 +1074,8 @@ settings for its serial port, a file, and b is another, a pty (from
 memory, not read again). Firecracker's serial port is the process's
 stdout, and its production notes say to bound it, so what runs it sends
 stdout to a file.
+
+**Decision:** a, on 2026-12-28.
 
 ### 14. Where the API listens
 
@@ -1087,15 +1106,21 @@ to.
 
 ### 15. What a VM is called
 
-- **a.** The name is the identity: unique, chosen by the client, fixed
-  for the VM's life.
-- **b.** The manager gives each VM an id, and the name is a label that
-  can change. What every other tool does, and ids to copy around.
+Rewritten on 2026-12-28, since question 6 gave every VM an id.
+
+- **a.** The API speaks of a VM by its name: unique on its host, chosen
+  by the client, fixed for the VM's life. The id is made by the manager,
+  is how a VMM is recognised, and is shown and never asked for. Across
+  hosts a VM is `host/name`.
+- **b.** The API speaks of a VM by its id, and the name is a label that
+  can change. Ids to copy around.
 - **other:**
 
-**Firecracker and Cloud Hypervisor:** a is Firecracker's: `--id` is chosen
-by the caller, fixed, and names the jailer's directory. Cloud Hypervisor's
-VM has no name.
+**Firecracker and Cloud Hypervisor:** a is nearest to Firecracker, whose
+`--id` is chosen by the caller, fixed, and names the jailer's directory.
+Cloud Hypervisor's VM has no name.
+
+**Decision:** a, on 2026-12-28.
 
 ### 16. A protocol version in the VMM's `info`
 
@@ -1109,6 +1134,8 @@ has `GET /version` and puts `vmm_version` in its instance information, and
 Cloud Hypervisor's `vmm.ping` returns its version. Both report the build's
 version and not a number for the protocol.
 
+**Decision:** a, on 2026-12-28.
+
 ### 17. ADR-0007
 
 - **a.** Accept [[0007-management-and-control-api]] when this design is
@@ -1117,6 +1144,8 @@ version and not a number for the protocol.
 - **other:**
 
 **Firecracker and Cloud Hypervisor:** does not apply.
+
+**Decision:** a, on 2026-12-28.
 
 ### 18. The API's style, if it is not ConnectRPC
 

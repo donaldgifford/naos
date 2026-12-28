@@ -274,6 +274,8 @@ the host its VMM was started on.
 **Firecracker and Cloud Hypervisor:** Firecracker's `--id` is unique on
 its host and nothing more, which is a's rule.
 
+**Decision:** a, on 2026-12-28, with question 15 of DESIGN-0007.
+
 ### 6. When this is designed
 
 - **a.** After the single-host manager runs VMs. This record is accepted
