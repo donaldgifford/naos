@@ -328,10 +328,10 @@ sequenceDiagram
     M->>M: make the tap, attach it to the bridge
     M->>S: write definition.json
     M->>V: spawn in a new session
-    Note over V: naos-linux --reusable<br/>--config definition.json<br/>--api-socket vmm.sock
+    Note over V: naos-linux --reusable --id ...<br/>--config definition.json<br/>--api-socket vmm.sock
     M->>V: connect to vmm.sock, info
     V-->>M: running
-    M->>S: state = running, pid
+    M->>S: state = running
     M-->>C: the VM, running
 ```
 
@@ -359,31 +359,31 @@ When `naosd` starts it reads the state directory and settles each VM:
 
 ```mermaid
 flowchart TD
-    A["for each VM directory"] --> B{"vmm.sock<br/>answers info?"}
-    B -- yes --> C["adopt: take the VMM's pid from the socket,<br/>open a pidfd, take the state from info"]
-    B -- no --> D{"recorded state<br/>had a process?"}
+    A["for each VM directory"] --> B{"vmm.sock answers info,<br/>and says this VM's id?"}
+    B -- yes --> C["adopt: take the pid from info,<br/>open a pidfd, take the state from info"]
+    B -- "answers with another id" --> X["leave it alone,<br/>status error: not this VM's VMM"]
+    B -- "no answer" --> P{"pid file names a live process<br/>with the recorded start time?"}
+    P -- yes --> Q["status error: the VMM is not answering.<br/>A stop can still signal it"]
+    P -- no --> D{"recorded state<br/>had a process?"}
     D -- no --> E["created or stopped:<br/>nothing to do"]
-    D -- yes --> F["the VMM is gone:<br/>stopped, status error,<br/>remove its tap and socket"]
-    C --> G{"definition in info<br/>is the one stored?"}
-    G -- yes --> H["running, paused or stopped,<br/>as the VMM says"]
-    G -- no --> I["leave it running,<br/>status error: not the VM recorded"]
+    D -- yes --> F["the VMM is gone:<br/>stopped, status error,<br/>remove its tap, socket and pid file"]
 ```
 
-- **The socket's path is the identity** (open question 6, where the
-  recommendation is now an id as well; this section is rewritten when
-  that is answered). `vmm.sock` for
-  a VM is in a directory that only the manager's user can enter. Whatever
-  answers there was started for that VM. The definition in `info` is
-  compared with the one stored, as a check.
-- **The pid comes from the socket**, not from a file: `SO_PEERCRED` on the
-  connection gives the pid of the process that is listening. It cannot be
-  stale, since a connection to it has just succeeded. The manager then
-  opens a pidfd for it and uses only that to watch and to signal.
+- **A VMM is known by its id** (open question 6). Each VM has an id that
+  the manager makes when the VM is created and never changes. The VMM is
+  started with `--id` and says it, and its pid, in `info`. This is what
+  Firecracker does.
+- **A VMM is adopted when two things agree**: it answers on the socket in
+  that VM's directory, which only the manager's user can enter, and the
+  id it says is that VM's. The manager then opens a pidfd for the pid and
+  uses only that to watch and to signal.
+- **A pid file is for the VMM that does not answer.** The manager writes
+  it when it starts a VMM: the pid, and the process's start time, which
+  tells a process from a later one that was given the same number. It is
+  used only to find a VMM whose socket is silent, so that it can be
+  reported and signalled.
 - **The runtime directory is on a tmpfs** (`/run`). After a host reboot it
   is empty, which says, correctly, that no VMM survived.
-- A VMM whose socket is there and does not answer, while its process
-  lives, is left alone and reported: status `error`, "the VMM is not
-  answering". A stop still works on it, by signal.
 
 ### Watching a VMM
 
@@ -511,7 +511,7 @@ network card.
 
 ### What changes in the VMM
 
-Three things (open questions 3, 7 and 16):
+Four things (open questions 3, 6, 7 and 16):
 
 1. **`config.rs` and `protocol.rs` move to a library crate** that
    `naos-linux` and the manager both use, so that a definition and the
@@ -520,7 +520,9 @@ Three things (open questions 3, 7 and 16):
 2. **`info` reports a protocol version**, an integer. A manager that has
    been upgraded talks to VMMs started by the old one, so it has to know
    what they speak.
-3. **A `watch` request.** The connection that sends it is answered with
+3. **`--id`, and the id and pid in `info`.** An id is a string that the
+   VMM is given and repeats. Without `--id`, `info` has none.
+4. **A `watch` request.** The connection that sends it is answered with
    the VM's `info`, and then with a line for each change, until it
    closes. The API thread already holds what `info` says, and the control
    thread already tells it of each change; what is new is a list of
@@ -576,6 +578,7 @@ HTTP and JSON under `/v1`. The types are in the shared crate, and
 
 ```json
 {
+  "id": "0b9f6c1e-5d1c-4c5e-9d57-2f1f0a6f3c11",
   "name": "web",
   "host": "node1",
   "spec": {
@@ -674,11 +677,13 @@ host reboot is under `/var/lib`, and what must not is under `/run`.
   vms/
     web/
       vmm.sock           the VMM's control socket
+      vmm.pid            its pid and start time, written by the manager
 ```
 
 ```json
 {
   "version": 1,
+  "id": "0b9f6c1e-5d1c-4c5e-9d57-2f1f0a6f3c11",
   "name": "web",
   "spec": { "kernel": "/srv/vmlinux", "memory_mib": 256, "network": {} },
   "state": "running",
@@ -696,8 +701,8 @@ host reboot is under `/var/lib`, and what must not is under `/run`.
   is on disk before a process is spawned. A manager that dies in the
   middle finds, on return, a record that says a process may exist, and
   looks.
-- There is no pid in the record. The pid is read from the socket each
-  time the manager starts.
+- The pid is not in the record. It is in a pid file under `/run`, which
+  a reboot clears, and a running VMM says its own.
 - A VM's allocation is in its own record, and the allocator is rebuilt
   from the records. There is no separate table to disagree with them.
 - Deleting a VM removes its directory. A directory with no `vm.json`, or
@@ -757,9 +762,8 @@ it does. The manager is added beside it.
    at once; an OpenAPI document generated from the types as they are,
    with `VmConfig`'s `serde` attributes (`utoipa` is the candidate, and
    its present state is to be checked); a streamed response followed by a
-   client on the Unix socket; the client side of that socket in Rust; and
-   the VMM's pid from `SO_PEERCRED` on a connection to its socket.
-1. **The shared crate, the version in `info`, and `watch`,** with the
+   client on the Unix socket; and the client side of that socket in Rust.
+1. **The shared crate, and `--id`, the version in `info` and `watch`,** with the
    VMM's own tests of it. Nothing else changes in
    behaviour.
 2. **The manager without networks.** The store, the state machine, start
@@ -906,6 +910,9 @@ to an id as well, which is what Firecracker does.
 and reports it in its instance information, and the jailer keeps a
 directory and a pid file for each id. Cloud Hypervisor takes no id, and
 its `vmm.ping` reports its pid, as a's `info` would.
+
+**Decision:** a, on 2026-12-27: an id that the VMM reports, beside the
+socket's path, and a pid file.
 
 ### 7. How the manager learns that a guest stopped
 

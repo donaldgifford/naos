@@ -119,6 +119,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Bring ADR-0007 into line with the manager's design
 - Say what Firecracker and Cloud Hypervisor do, under each question
 - Answers to questions 4, 5 and 7 of the manager's design
+- A VMM is known by an id it reports, in the manager's design
 
 ### Testing
 
