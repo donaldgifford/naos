@@ -4,6 +4,7 @@
 # naos and naos-linux in /usr/local/bin:
 #
 #   useradd --system --user-group --groups kvm --shell /usr/sbin/nologin naos
+#   install -D -m 0644 dist/naosd.toml /etc/naos/naosd.toml
 #   systemctl daemon-reload
 #   systemctl enable --now naosd
 #
@@ -27,8 +28,9 @@ User=naos
 Group=naos
 # The group that owns /dev/kvm. Its name differs between distributions.
 SupplementaryGroups=kvm
-# To make tap devices for VMs that have a network card. naosd takes it
-# out of what a VMM inherits.
+# To make tap devices for VMs that have a network card, on the network
+# that /etc/naos/naosd.toml names. naosd takes it out of what a VMM
+# inherits.
 AmbientCapabilities=CAP_NET_ADMIN
 CapabilityBoundingSet=CAP_NET_ADMIN
 

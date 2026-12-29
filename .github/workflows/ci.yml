@@ -139,6 +139,16 @@ jobs:
           ./scripts/naos-net.sh up naos-tap1 10.0.15.5/30
           ip -brief address show naos-tap0
           ip -brief address show naos-tap1
+      # The manager's network tests make a bridge in a user namespace of
+      # their own, with no sudo. Ubuntu lets a user make the namespace and
+      # gives them no say in it, unless this is turned off. With CI set, the
+      # tests fail and do not skip when they cannot make one.
+      - name: Let a user have a network namespace
+        run: |
+          restricted=/proc/sys/kernel/apparmor_restrict_unprivileged_userns
+          if [ -e "$restricted" ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
       - name: Run tests
         run: just test
       # Restarts naosd, as a unit of systemd, under a running guest. The
@@ -206,6 +216,13 @@ jobs:
           ./scripts/naos-net.sh up naos-tap1 10.0.15.5/30
           ip -brief address show naos-tap0
           ip -brief address show naos-tap1
+      # As in the Test job: the manager's network tests need it.
+      - name: Let a user have a network namespace
+        run: |
+          restricted=/proc/sys/kernel/apparmor_restrict_unprivileged_userns
+          if [ -e "$restricted" ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
       - name: Generate coverage
         run: just coverage
       - name: Upload coverage

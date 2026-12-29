@@ -59,7 +59,9 @@ lints; crates live under `crates/`.
   binaries: `naosd`, the manager, and `naos`, its command-line client. The
   manager keeps a record of each VM and runs one `naos-linux --reusable` for
   each VM that is started; a VMM does not need it. It is the one crate that is
-  asynchronous (`tokio`). `paths.rs` is where everything is kept, and
+  asynchronous (`tokio`). `config.rs` is its own configuration,
+  `naosd.toml`: the VMM and the host's one network. `paths.rs` is where
+  everything is kept, and
   `store.rs` is the records on disk: a write is a temporary file, `fsync`,
   `rename`, and a lock keeps a second `naosd` off the same state.
   `states.rs` is which request is allowed in which state. `vmm.rs` starts a
@@ -69,8 +71,12 @@ lints; crates live under `crates/`.
   a `watch` connection, and ends it in steps (`shutdown`, `SIGTERM` twice,
   `SIGKILL`). A VM does not depend on the manager: `naosd` ends, or is
   killed, and stops no VMM, and `adopt.rs` is how the next one finds each
-  VMM again, by the id it says in `info`. `manager.rs` is every VM by
-  name. `api.rs` is the HTTP API (`axum`) under `/v1` and the `OpenAPI`
+  VMM again, by the id it says in `info`. `net.rs` is the network a VM's
+  card is on: the lowest free address of the subnet, a MAC from the VM's
+  id, and a tap made with ioctls when the VM starts, attached to the
+  host's bridge, and removed when its VMM has ended. That needs
+  `CAP_NET_ADMIN`, which a VMM is started without. `manager.rs` is every
+  VM by name, and gives out the addresses. `api.rs` is the HTTP API (`axum`) under `/v1` and the `OpenAPI`
   document made from it, `daemon.rs` is `naosd` around it (the Unix socket
   `naosd.sock`, the signals), and `client.rs` and `cli.rs` are `naos`. The
   types of the API are in `naos-api` (`manager.rs`). `openapi/naosd.json` is
@@ -122,9 +128,14 @@ when there is none, so `just test` builds this host's crates first.
 `tests/standin.rs` needs no KVM: a stand-in answers on the VMM's socket
 (`tests/common/mod.rs`). `tests/e2e.rs` runs `naosd` and `naos` with real
 guests, and `tests/survive.rs` kills `naosd` under them, a hundred times a
-test. `dist/naosd.service` is an example systemd unit, and `just test-unit`
-(`scripts/test-systemd-unit.sh`) restarts it under a running guest; it needs
-a user systemd, and CI runs it.
+test. `tests/network.rs` gives guests network cards: each of its tests runs
+itself again under `unshare`, in a user and network namespace of its own
+with a bridge made by `scripts/naos-net.sh bridge`, so it needs no `sudo`
+and no bridge on the host. Those skip where a user can make no such
+namespace, and fail there when `CI` is set. `dist/naosd.service` is an
+example systemd unit and `dist/naosd.toml` an example configuration, and
+`just test-unit` (`scripts/test-systemd-unit.sh`) restarts the unit under a
+running guest; it needs a user systemd, and CI runs it.
 
 ## Development Environment
 

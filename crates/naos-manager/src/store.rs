@@ -9,6 +9,7 @@
 //! one for as long as the process lives, and a second naosd cannot have
 //! another.
 
+use crate::net::Assigned;
 use std::fs::{self, DirBuilder, File, OpenOptions, TryLockError};
 use std::io::{ErrorKind, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -51,6 +52,10 @@ pub struct Record {
     pub status: Status,
     /// Why, when it did.
     pub status_message: String,
+    /// The card the VM was given when it was created, if it asked for
+    /// one. It keeps it until it is deleted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<Assigned>,
     /// When the VM was created.
     pub created: String,
     /// When its state last changed.
@@ -70,6 +75,7 @@ impl Record {
             state: State::Creating,
             status: Status::None,
             status_message: String::new(),
+            network: None,
             created: now.clone(),
             state_changed: now,
         }
@@ -86,8 +92,8 @@ impl Record {
             state: self.state,
             status: self.status,
             status_message: self.status_message.clone(),
-            address: None,
-            mac: None,
+            address: self.network.as_ref().map(|card| card.address),
+            mac: self.network.as_ref().map(|card| card.mac),
             created: self.created.clone(),
             state_changed: self.state_changed.clone(),
         }
@@ -252,7 +258,12 @@ impl Store {
             .mode(0o700)
             .create(&directory)
             .with_context(|| format!("Failed to make {}", directory.display()))?;
-        self.write_record(record)
+        let written = self.write_record(record);
+        if written.is_err() {
+            // The directory was made here, and holds no VM.
+            let _ = std::fs::remove_dir_all(&directory);
+        }
+        written
     }
 
     /// Write a VM's record.

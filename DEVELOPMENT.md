@@ -717,7 +717,7 @@ target/debug/naos rm web
 ```
 
 ```text
-NAME  STATE    MEMORY   STATUS
+NAME  STATE    MEMORY   ADDRESS  STATUS
 web   running  128 MiB
 ```
 
@@ -742,14 +742,18 @@ Things to know:
   `console.log` is the guest's serial output and `vmm.log` is what the VMM
   itself printed. When a start fails, the reason `naos` prints is the last
   error in `vmm.log`.
-- `naosd` runs the `naos-linux` beside its own binary. `--vmm` or `$NAOS_VMM`
-  names another.
+- `naosd` runs the `naos-linux` beside its own binary. `--vmm`, `$NAOS_VMM` or
+  `vmm` in its configuration names another, the first of them that is there.
+- Its configuration is `/etc/naos/naosd.toml`, or the file `--config` names.
+  It need not be there. A key in it that `naosd` does not know stops `naosd`
+  with an error that names the key. `dist/naosd.toml` is an example.
 - The paths in `naos create` are made absolute before they are sent, and
   `naosd` reads the files as its own user. The API refuses a relative path.
 - The socket is `naosd.sock`, mode `0660`: who is in its group may use the
   manager. There are no credentials on it.
-- A VM made here has no network card yet. `naos create --net` is refused
-  until the manager can make taps.
+- A VM has a network card only on a host with a network: see
+  [Networks](#networks). Without one, `naos create --net` is refused with
+  the reason.
 - **A VM does not depend on `naosd`.** `SIGTERM` and `SIGINT` end `naosd` and
   stop no VM, and neither does killing it. The next `naosd` finds each VMM
   again: it asks on the VM's socket, and what answers with the VM's id is
@@ -779,10 +783,79 @@ curl --unix-socket "$XDG_RUNTIME_DIR/naos/naosd.sock" http://localhost/v1/vms
 and handlers, and a test fails when the committed one is not what the code
 makes. After a change to the API run `just openapi` and commit the result.
 
+### Networks
+
+A VM that is created with `--net` has a network card, and says nothing else
+about it: the manager chooses its address, its MAC address and its tap. For
+that the host needs one bridge, which the host makes and `naosd` is told of.
+
+```bash
+just net-bridge                  # the bridge naos0, at 10.0.16.1/24
+just net-nat naos0               # optional: guests reach the rest of the network
+```
+
+```toml
+# /etc/naos/naosd.toml
+[network]
+kind = "bridge"
+bridge = "naos0"
+subnet = "10.0.16.0/24"
+gateway = "10.0.16.1"
+```
+
+```bash
+naos create web --kernel testdata/vmlinux --drive testdata/rootfs.ext4 --net
+naos start web
+naos ls
+```
+
+```text
+NAME  STATE    MEMORY   ADDRESS    STATUS
+web   running  256 MiB  10.0.16.2
+```
+
+- An address is the lowest of the subnet that no VM has, and never the
+  network's own, the one for broadcasts, or the gateway's. It is the VM's
+  from `create` to `rm`, across stops and starts and across restarts of
+  `naosd`, and after `rm` it is the next VM's. When none is left, `create` is
+  refused. Which are taken is read from the VMs' records and kept nowhere
+  else.
+- The guest learns its address as it does under `naos-linux --tap`: from
+  the kernel's `ip=` parameter, which the VMM puts on the command line.
+- The MAC address is made from the VM's id, unless the API was given one
+  (`spec.network.mac`).
+- A tap is made when the VM is started and removed when its VMM has ended,
+  however that came about. It is called `naos-` and a number, which is the
+  address's place in the subnet: `naos-2` for `10.0.16.2`. A tap that is
+  left because `naosd` and the VMM were both killed is removed by the next
+  `naosd`.
+- Making a tap needs `CAP_NET_ADMIN`, and nothing else in `naosd` does. The
+  systemd unit gives it. A VMM is started without it, and with no other
+  capability. A `naosd` that lacks it starts all the same, says so, and
+  refuses a VM that asks for a card.
+- `naosd` checks at startup that the bridge is there and that the gateway is
+  an address on the subnet, and does not start otherwise. It never makes or
+  changes the bridge, an address on it, forwarding or NAT.
+- `just net-down naos0` removes the bridge, once nothing is attached to it.
+- The network is one a host has for all its VMs. Changing the subnet under
+  VMs that exist leaves them with addresses that are not on it, and such a
+  VM is refused a start with that reason.
+
+The tests of this (`tests/network.rs`) need no bridge on the host and no
+`sudo`: each runs itself again in a user namespace and a network namespace
+of its own, where it has `CAP_NET_ADMIN` and `scripts/naos-net.sh bridge`
+has made the bridge. They skip on a host where a user can make no such
+namespace. On Ubuntu that is the default, and
+`sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0` changes it,
+which is what CI does.
+
 ### As a systemd service
 
 `dist/naosd.service` is an example unit: `naosd` as its own user, with its
-state in `/var/lib/naos` and its sockets in `/run/naos`. Two of its settings
+state in `/var/lib/naos`, its sockets in `/run/naos`, and `CAP_NET_ADMIN`
+for the taps of VMs that have network cards. `dist/naosd.toml` is an
+example of its configuration, `/etc/naos/naosd.toml`. Two of the unit's
+settings
 are what lets a guest run through `systemctl restart naosd`:
 
 - `KillMode=process`. systemd otherwise kills everything a unit started when

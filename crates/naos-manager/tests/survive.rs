@@ -105,7 +105,7 @@ fn two_guests_go_on_when_naosd_is_told_to_end() {
         daemon.up();
         assert_eq!(
             daemon.ok(&["ls"]),
-            "NAME  STATE    MEMORY   STATUS\none   running  128 MiB\ntwo   paused   128 MiB\n",
+            "NAME  STATE    MEMORY   ADDRESS  STATUS\none   running  128 MiB\ntwo   paused   128 MiB\n",
             "after kill {kill}"
         );
         assert_eq!(daemon.vmms(), vmms, "after kill {kill}");
@@ -246,10 +246,10 @@ fn after_a_reboot_every_vm_is_stopped() {
     assert_eq!(
         daemon.ok(&["ls"]),
         format!(
-            "NAME   STATE    MEMORY   STATUS\n\
+            "NAME   STATE    MEMORY   ADDRESS  STATUS\n\
              never  created  256 MiB\n\
-             one    stopped  128 MiB  {gone}\n\
-             two    stopped  128 MiB  {gone}\n"
+             one    stopped  128 MiB           {gone}\n\
+             two    stopped  128 MiB           {gone}\n"
         )
     );
     assert_eq!(daemon.ok(&["start", "one"]), "one: running\n");

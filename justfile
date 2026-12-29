@@ -143,6 +143,11 @@ rootfs:
 net-up tap="naos-tap0" address="10.0.15.1/30":
     ./scripts/naos-net.sh up {{ tap }} {{ address }}
 
+# Make the bridge that naosd attaches each VM's tap to (asks for sudo)
+[group('network')]
+net-bridge bridge="naos0" address="10.0.16.1/24":
+    ./scripts/naos-net.sh bridge {{ bridge }} {{ address }}
+
 # Let a guest on a tap reach the network through this host (asks for sudo)
 [group('network')]
 net-nat tap="naos-tap0":

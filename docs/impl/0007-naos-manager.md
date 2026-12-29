@@ -802,38 +802,38 @@ address.
 <!--docz:tasks:start-->
 #### Tasks
 
-- [ ] `naosd.toml`: `vmm`, and `[network]` with `kind = "bridge"`,
+- [x] `naosd.toml`: `vmm`, and `[network]` with `kind = "bridge"`,
       `bridge`, `subnet` and `gateway`. An unknown key is an error that
       names it
-- [ ] At startup: the bridge exists, the gateway is in the subnet. With
+- [x] At startup: the bridge exists, the gateway is in the subnet. With
       no `[network]`, a spec that asks for a card is refused with the
       reason
-- [ ] Make a tap: persistent, owned by the manager's user, named `naos-`
+- [x] Make a tap: persistent, owned by the manager's user, named `naos-`
       and a number, and attached to the bridge (open question 2)
-- [ ] Remove a tap
-- [ ] The allocator: the lowest free address of the subnet, never the
+- [x] Remove a tap
+- [x] The allocator: the lowest free address of the subnet, never the
       network's, the broadcast's or the gateway's, and a refusal when
       none is left
-- [ ] An address is kept from `create` to `rm`, across stops and starts.
+- [x] An address is kept from `create` to `rm`, across stops and starts.
       The allocator is rebuilt from the records at startup
-- [ ] A MAC derived from the VM's id, or the one in the spec
-- [ ] A tap is made at `start` and removed when the VM stops, however it
+- [x] A MAC derived from the VM's id, or the one in the spec
+- [x] A tap is made at `start` and removed when the VM stops, however it
       stops. At startup, a tap of a VM that is not running is removed
-- [ ] `CAP_NET_ADMIN` is taken out of what a child inherits before a VMM
+- [x] `CAP_NET_ADMIN` is taken out of what a child inherits before a VMM
       is started, and a test reads a running VMM's capabilities and finds
       none
-- [ ] Without `CAP_NET_ADMIN`, `naosd` starts, and refuses a spec that
+- [x] Without `CAP_NET_ADMIN`, `naosd` starts, and refuses a spec that
       asks for a card
-- [ ] `scripts/naos-net.sh bridge`, and `just net-bridge`
-- [ ] `naos create --net`, and the address in `naos ls` and `naos info`
-- [ ] Unit: the allocator (lowest free, exhausted, rebuilt, nothing given
+- [x] `scripts/naos-net.sh bridge`, and `just net-bridge`
+- [x] `naos create --net`, and the address in `naos ls` and `naos info`
+- [x] Unit: the allocator (lowest free, exhausted, rebuilt, nothing given
       twice, a subnet with no room)
-- [ ] End to end, in a user namespace with a bridge made there, so that
+- [x] End to end, in a user namespace with a bridge made there, so that
       no `sudo` is needed: two VMs reach each other and the host; a VM
       keeps its address across a stop and a start; a deleted VM's address
       is given to the next; no tap is left after a stop, a kill of the
       VMM, or a kill of `naosd` followed by its return
-- [ ] CI runs these, and the log shows them run
+- [x] CI runs these, and the log shows them run
 
 <!--docz:tasks:end-->
 
@@ -850,6 +850,77 @@ address.
 - The network tests run in CI without `sudo` and are not skipped
 
 <!--docz:criteria:end-->
+
+#### Notes
+
+What was built, where a task leaves it open:
+
+- `naosd --config` names the file. Without it `/etc/naos/naosd.toml` is
+  read if it is there. The VMM is the flag's, then the file's, then as
+  before. `dist/naosd.toml` is an example, and a test reads it.
+- A tap's number is its address's place in the subnet: `naos-2` for
+  `10.0.16.2`. So it is one no other VM has, with nothing more to give
+  out, and it says which VM a tap is. The plan had only "a number".
+- What a VM was given is `network` in its record: the tap, the address
+  and the MAC. It is given at `create`, under the lock that the list of
+  VMs is behind, and which addresses are taken is read from that list.
+  Nothing else is kept, so there is nothing to rebuild at startup but the
+  list itself.
+- A tap is made with five ioctls: `TUNSETIFF`, `TUNSETOWNER` and
+  `TUNSETPERSIST` on `/dev/net/tun`, and `SIOCBRADDIF` and `SIOCSIFFLAGS`
+  on a socket. It is removed by attaching to it and making it not
+  persistent.
+- The tap is removed wherever the runtime directory is: after a stop, a
+  failed start, a VMM that ended by itself, and at startup for a VMM that
+  is gone. A manager that starts also removes the tap of a VM that has no
+  VMM, and a start removes one that is in its way. Both are for a tap
+  whose removal failed once.
+- A VMM is started with an empty inheritable set, which also empties the
+  ambient set, and with `CAP_NET_ADMIN` out of its bounding set where the
+  manager may take it out. Under the unit it may not, and need not: the
+  VMM is not root. The first version emptied the ambient set too. Taking
+  that out broke no test, because the kernel does it, so it is not there.
+- At startup only the bridge's name is looked for. `/sys/class/net` would
+  say whether it is a bridge, and shows the interfaces of another network
+  namespace when `naosd` is in one. What is no bridge is found at the
+  first start, with the reason.
+- A VM whose address is not on the network any more, because the
+  configuration changed, is refused a start with that reason. Its address
+  is not changed for it.
+- `naos-net.sh` runs without `sudo` when it already holds
+  `CAP_NET_ADMIN`. `nat` and `down` take a bridge's name too, and `down`
+  leaves a bridge that has interfaces attached.
+- `naos ls` has an `ADDRESS` column, and `naos info` an `address` and a
+  `mac` line. The API already had both fields.
+
+What the tests are:
+
+- `tests/network.rs`. Each test runs itself again under `unshare`, as its
+  own user with every capability ambient, in a network namespace where
+  `naos-net.sh bridge` has made the bridge. Two guests ping each other and
+  the host, and the host pings both. A VMM's five capability sets are
+  read from `/proc`. A VM keeps its address across a stop, a start and a
+  new manager, and a deleted VM's goes to the next. No tap is left after
+  a stop, a guest that halts, a killed VMM, and a killed manager with a
+  killed VMM.
+- Against the stand-in, with no namespace: five VMs created at once get
+  five addresses, a sixth is refused, an address that is given back is
+  given next, and the next manager gives the same answers.
+- CI turns off Ubuntu's restriction on user namespaces for the two jobs
+  that run tests. With `CI` set these tests fail where no namespace can
+  be made.
+- Broken on purpose, one at a time, and caught: the gateway given out, an
+  address given twice, the network's own address given, a deleted VM's
+  address kept, the address and the MAC not shown, a tap not removed, a
+  stopped VM's tap kept at startup, a tap in the way of a start, no
+  capability shed, the inheritable set kept, the bounding set kept, a tap
+  that is not persistent, has no owner, is not on the bridge, or is not
+  up, no check for the capability, for the bridge, for the gateway, or of
+  a changed network, unknown keys taken, one MAC for all, the MAC that
+  was asked for ignored, one tap name for all, `--net` ignored, `vmm` in
+  the file ignored, a named file that is missing allowed, a card started
+  with no network.
+
 <!--docz:phase:end-->
 
 ---

@@ -9,9 +9,11 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use common::{Mode, SLEEPING_VMM, SLOW_TO_END_VMM, STUBBORN_VMM, StandIn, alive, scratch};
-use naos_api::manager::{ApiError, CreateVm, ErrorCode, Vm, VmSpec};
+use naos_api::manager::{ApiError, CreateVm, ErrorCode, NetworkSpec, Vm, VmSpec};
 use naos_api::protocol::{Request, State, Status};
+use naos_manager::config::{NetworkConfig, NetworkKind};
 use naos_manager::manager::Manager;
+use naos_manager::net::{self, Network};
 use naos_manager::paths::Paths;
 use naos_manager::states::Action;
 use naos_manager::store::{Record, Store, new_id};
@@ -54,10 +56,27 @@ impl Host {
     }
 
     async fn open(paths: &Paths, vmm: &std::path::Path, limits: Limits) -> Manager {
+        let none = Err("this naosd has no network".to_owned());
+        Self::open_on(paths, vmm, limits, none).await
+    }
+
+    /// A manager whose VMs have their cards on `network`.
+    async fn open_on(
+        paths: &Paths,
+        vmm: &std::path::Path,
+        limits: Limits,
+        network: Result<Network, String>,
+    ) -> Manager {
         let store = Store::open(paths.clone()).unwrap();
-        Manager::open(store, vmm.to_owned(), "testhost".to_owned(), limits)
-            .await
-            .unwrap()
+        Manager::open(
+            store,
+            vmm.to_owned(),
+            "testhost".to_owned(),
+            limits,
+            network,
+        )
+        .await
+        .unwrap()
     }
 
     /// Create a VM with nothing but a kernel.
@@ -1106,4 +1125,197 @@ async fn a_vmm_of_another_protocol_is_adopted_only_to_be_stopped() {
     next.shutdown().await;
     drop(vmm);
     std::fs::remove_dir_all(paths.state.parent().unwrap()).unwrap();
+}
+
+/// The network of the bridge `naos-none0`, which no host has.
+fn network(subnet: &str, gateway: &str) -> Network {
+    let network = Network::new(&NetworkConfig {
+        kind: NetworkKind::Bridge,
+        bridge: "naos-none0".to_owned(),
+        subnet: subnet.parse().unwrap(),
+        gateway: gateway.parse().unwrap(),
+    });
+    network.unwrap()
+}
+
+fn with_card(mac: Option<&str>) -> VmSpec {
+    let mut spec = VmSpec::new(PathBuf::from("/k"));
+    spec.network = Some(NetworkSpec {
+        mac: mac.map(|mac| mac.parse().unwrap()),
+    });
+    spec
+}
+
+fn address(vm: &Vm) -> String {
+    vm.address.expect("the VM has an address").to_string()
+}
+
+// An address is the lowest that is free, is given to one VM, and is the
+// VM's until it is deleted. Then it is the next VM's. What is free is
+// what no record has, so the next manager gives the same answers.
+#[tokio::test]
+async fn an_address_is_a_vms_from_create_to_rm() {
+    let Host {
+        manager,
+        paths,
+        vmm,
+    } = Host::new("addresses", SLEEPING_VMM, short()).await;
+    drop(manager);
+    // Six addresses a machine can have, and one is the gateway's.
+    let small = || Ok(network("10.0.16.0/29", "10.0.16.1"));
+    let manager = Host::open_on(&paths, &vmm, short(), small()).await;
+    let create = |name: &str, spec: VmSpec| {
+        manager.create(CreateVm {
+            name: name.to_owned(),
+            spec,
+        })
+    };
+
+    // Five at once: each has one, and no two the same.
+    let made = tokio::join!(
+        create("a", with_card(None)),
+        create("b", with_card(None)),
+        create("c", with_card(None)),
+        create("d", with_card(None)),
+        create("e", with_card(None)),
+    );
+    let made = [made.0, made.1, made.2, made.3, made.4].map(Result::unwrap);
+    let mut given: Vec<String> = made.iter().map(address).collect();
+    given.sort();
+    assert_eq!(
+        given,
+        [2, 3, 4, 5, 6].map(|host| format!("10.0.16.{host}/29"))
+    );
+    for vm in &made {
+        // The MAC is made from the id, and the record has all of it.
+        assert_eq!(vm.mac, Some(net::mac_for(&vm.id)));
+        let record: Record =
+            serde_json::from_slice(&std::fs::read(paths.record(&vm.name)).unwrap()).unwrap();
+        let card = record.network.expect("the record has the card");
+        assert_eq!((Some(card.address), Some(card.mac)), (vm.address, vm.mac));
+        let host = card.address.address().octets()[3];
+        assert_eq!(card.tap, format!("naos-{host}"));
+        assert_eq!(manager.get(&vm.name).unwrap(), *vm);
+    }
+
+    // None is left, and a VM that was refused one is not made.
+    assert_eq!(
+        refused(create("f", with_card(None)).await),
+        (
+            ErrorCode::Failed,
+            "no address is left on the network 10.0.16.0/29".to_owned()
+        )
+    );
+    assert_eq!(manager.list().len(), 5);
+    assert!(!paths.vm("f").exists());
+    // A VM with no card needs none.
+    let plain = create("plain", VmSpec::new(PathBuf::from("/k")))
+        .await
+        .unwrap();
+    assert_eq!((plain.address, plain.mac), (None, None));
+
+    // One is given back, and is the one given next, with the MAC that
+    // was asked for.
+    let back = made
+        .iter()
+        .find(|vm| address(vm) == "10.0.16.4/29")
+        .unwrap();
+    manager.act(&back.name, Action::Delete).await.unwrap();
+    let next = create("next", with_card(Some("02:00:00:12:34:56")))
+        .await
+        .unwrap();
+    assert_eq!(address(&next), "10.0.16.4/29");
+    assert_eq!(next.mac.unwrap().to_string(), "02:00:00:12:34:56");
+
+    // The next manager has what the records have, and gives what they
+    // leave free.
+    let before = manager.list();
+    let lowest = before
+        .iter()
+        .find(|vm| vm.address.is_some_and(|a| a.to_string() == "10.0.16.2/29"))
+        .unwrap()
+        .name
+        .clone();
+    manager.shutdown().await;
+    drop(manager);
+    let manager = Host::open_on(&paths, &vmm, short(), small()).await;
+    assert_eq!(manager.list(), before);
+    manager.act(&lowest, Action::Delete).await.unwrap();
+    let again = manager
+        .create(CreateVm {
+            name: "again".to_owned(),
+            spec: with_card(None),
+        })
+        .await
+        .unwrap();
+    assert_eq!(address(&again), "10.0.16.2/29");
+    let full = manager
+        .create(CreateVm {
+            name: "full".to_owned(),
+            spec: with_card(None),
+        })
+        .await;
+    assert_eq!(refused(full).0, ErrorCode::Failed);
+
+    manager.shutdown().await;
+    let _ = std::fs::remove_dir_all(paths.state.parent().unwrap());
+}
+
+// A start that cannot make the VM's tap fails with the reason, and leaves
+// no VMM, no tap, and the VM as it was. Here the tap cannot be made
+// because the bridge is not there, or because the test may not make one.
+#[tokio::test]
+async fn a_start_that_cannot_make_the_tap_fails_and_leaves_nothing() {
+    let Host {
+        manager,
+        paths,
+        vmm,
+    } = Host::new("no-tap", SLEEPING_VMM, short()).await;
+    drop(manager);
+    let wide = || Ok(network("10.0.16.0/24", "10.0.16.1"));
+    let manager = Host::open_on(&paths, &vmm, short(), wide()).await;
+    let web = manager
+        .create(CreateVm {
+            name: "web".to_owned(),
+            spec: with_card(None),
+        })
+        .await
+        .unwrap();
+    assert_eq!(address(&web), "10.0.16.2/24");
+
+    let (code, why) = refused(manager.act("web", Action::Start).await);
+    assert_eq!(code, ErrorCode::Failed);
+    assert!(why.starts_with("Failed to make the tap naos-2: "), "{why}");
+    let after = manager.get("web").unwrap();
+    assert_eq!((after.state, after.status), (State::Created, Status::Error));
+    assert_eq!(after.status_message, why);
+    assert!(!paths.run("web").exists());
+    assert!(!paths.vm("web").join("vmm.args").exists());
+    assert!(!net::interface_exists("naos-2"));
+    manager.shutdown().await;
+    drop(manager);
+
+    // A manager with no network has nowhere to put the card.
+    let manager = Host::open(&paths, &vmm, short()).await;
+    let (_, why) = refused(manager.act("web", Action::Start).await);
+    assert_eq!(
+        why,
+        "the VM has a network card, and this naosd has no network"
+    );
+    manager.shutdown().await;
+    drop(manager);
+
+    // And one whose network is another does not give the VM an address
+    // that is not on it.
+    let other = Ok(network("10.0.17.0/24", "10.0.17.1"));
+    let manager = Host::open_on(&paths, &vmm, short(), other).await;
+    let (_, why) = refused(manager.act("web", Action::Start).await);
+    assert_eq!(
+        why,
+        "the VM's address 10.0.16.2/24 is not one of the network 10.0.17.0/24, which has \
+         changed since the VM was created"
+    );
+    assert_eq!(address(&manager.get("web").unwrap()), "10.0.16.2/24");
+    manager.shutdown().await;
+    let _ = std::fs::remove_dir_all(paths.state.parent().unwrap());
 }
