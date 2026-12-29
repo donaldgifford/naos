@@ -9,13 +9,15 @@
 
 use std::fs::OpenOptions;
 use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::Path;
 use std::process::{ExitStatus, Stdio};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow, bail};
 use naos_api::protocol::{self, Info, Lines, Request, RequestLine, Response};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::unix::AsyncFd;
+use tokio::io::{AsyncReadExt, AsyncWriteExt, Interest};
 use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
 
@@ -25,12 +27,140 @@ pub const ANSWER_LIMIT: Duration = Duration::from_secs(10);
 
 /// A VMM's process.
 ///
-/// It is the manager's child, so the manager has its exit status. Nothing
-/// else in the manager names the type underneath: a VMM that was found
-/// running, and is nobody's child, will be one of these too.
+/// It is held by a pidfd, which is what the manager watches and signals:
+/// a pid names whatever process has the number now, and a pidfd names
+/// the one it was opened for, for as long as it is held.
+///
+/// A VMM that this manager started is also its child, so the manager has
+/// its exit status. One that was found running is nobody's child here,
+/// and of that one it is only known that it has gone.
 #[derive(Debug)]
 pub struct Process {
-    child: Child,
+    pid: u32,
+    pidfd: AsyncFd<OwnedFd>,
+    child: Option<Child>,
+}
+
+/// A pidfd for the process `pid`.
+fn open_pidfd(pid: u32) -> Result<AsyncFd<OwnedFd>> {
+    let failed = || format!("Failed to open a pidfd for the process {pid}");
+    let number = libc::pid_t::try_from(pid).with_context(failed)?;
+    // SAFETY: pidfd_open takes a pid and flags, and no pointer.
+    let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, number, 0) };
+    if fd == -1 {
+        return Err(io::Error::last_os_error()).with_context(failed);
+    }
+    let fd = i32::try_from(fd).with_context(failed)?;
+    // SAFETY: the call succeeded, so `fd` is a descriptor that is open
+    // and that nothing else owns.
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    // A pidfd is readable when its process has ended.
+    //
+    // SAFETY: an `OwnedFd` is one open descriptor for as long as it
+    // lives, and always gives that one. The `AsyncFd` owns it from here,
+    // so it is open until the `AsyncFd` is dropped.
+    unsafe { AsyncFd::register_with_interest(fd, Interest::READABLE) }
+        .map_err(io::Error::from)
+        .with_context(failed)
+}
+
+/// When the process `pid` was started, in clock ticks since the host
+/// booted, if there is such a process and it has not ended.
+///
+/// It is what tells a process from a later one that was given the same
+/// number.
+#[must_use]
+pub fn start_time(pid: u32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    stat_start_time(&stat)
+}
+
+/// The start time in the text of a `/proc/<pid>/stat`.
+///
+/// The second field is the program's name in brackets, and a name can
+/// hold spaces and brackets. So the fields are counted from after the
+/// last `)`: the state is the first, and the start time the twentieth.
+fn stat_start_time(stat: &str) -> Option<u64> {
+    let mut fields = stat.rsplit_once(')')?.1.split_ascii_whitespace();
+    // One that has ended and has not been waited for is not running.
+    if fields.next()? == "Z" {
+        return None;
+    }
+    fields.nth(18)?.parse().ok()
+}
+
+/// What `vmm.pid` holds: which process a VM's VMM is.
+///
+/// It is for the VMM that does not answer on its socket: that one cannot
+/// say its pid, and can still be reported and signalled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PidFile {
+    /// The process's id.
+    pub pid: u32,
+    /// When it was started, as [`start_time`] gives it.
+    pub started: u64,
+}
+
+impl PidFile {
+    /// What to write for the process `pid`, if it is running.
+    #[must_use]
+    pub fn of(pid: u32) -> Option<Self> {
+        start_time(pid).map(|started| Self { pid, started })
+    }
+
+    /// Write it to `path`.
+    ///
+    /// # Errors
+    ///
+    /// The file cannot be written.
+    pub fn write(self, path: &Path) -> Result<()> {
+        std::fs::write(path, format!("{} {}\n", self.pid, self.started))
+            .with_context(|| format!("Failed to write {}", path.display()))
+    }
+
+    /// Read the one at `path`, if there is one and it is whole.
+    #[must_use]
+    pub fn read(path: &Path) -> Option<Self> {
+        let text = std::fs::read_to_string(path).ok()?;
+        let (pid, started) = text.trim_end().split_once(' ')?;
+        Some(Self {
+            pid: pid.parse().ok()?,
+            started: started.parse().ok()?,
+        })
+    }
+
+    /// Whether the process it names is still running: there is one with
+    /// the number, and it was started when this one was.
+    #[must_use]
+    pub fn alive(self) -> bool {
+        start_time(self.pid) == Some(self.started)
+    }
+}
+
+/// The running process that was started as the VMM of the VM `id` with
+/// its socket at `socket`, if there is one.
+///
+/// This is for the VMM that has neither answered nor been written to a
+/// pid file: a manager that was killed between starting one and writing
+/// its pid leaves such a process, and it is found by what it was started
+/// with.
+#[must_use]
+pub fn find_by_arguments(id: &str, socket: &Path) -> Option<PidFile> {
+    let socket = socket.as_os_str().as_encoded_bytes();
+    std::fs::read_dir("/proc")
+        .ok()?
+        .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<u32>().ok())
+        .find(|pid| {
+            let line = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+            let arguments: Vec<&[u8]> = line.split(|byte| *byte == 0).collect();
+            let follows = |flag: &str, value: &[u8]| {
+                arguments
+                    .windows(2)
+                    .any(|pair| pair[0] == flag.as_bytes() && pair[1] == value)
+            };
+            follows("--id", id.as_bytes()) && follows("--api-socket", socket)
+        })
+        .and_then(PidFile::of)
 }
 
 /// What a VMM is started with.
@@ -95,37 +225,105 @@ impl Process {
                 Ok(())
             });
         }
-        let child = command
+        let mut child = command
             .spawn()
             .with_context(|| format!("Failed to run the VMM {}", launch.vmm.display()))?;
-        Ok(Self { child })
+        let opened = child
+            .id()
+            .context("The VMM ended as it was started")
+            .and_then(|pid| Ok((pid, open_pidfd(pid)?)));
+        match opened {
+            Ok((pid, pidfd)) => Ok(Self {
+                pid,
+                pidfd,
+                child: Some(child),
+            }),
+            Err(error) => {
+                // It cannot be watched, so it is not left running.
+                let _ = child.start_kill();
+                Err(error)
+            }
+        }
     }
 
-    /// The process's id, until it has been waited for.
+    /// Take hold of a VMM that is already running and is not this
+    /// manager's child: the process `pid`, and with `started` only if it
+    /// was started then.
+    ///
+    /// # Errors
+    ///
+    /// There is no such process.
+    pub fn adopt(pid: u32, started: Option<u64>) -> Result<Self> {
+        let pidfd = open_pidfd(pid)?;
+        // Asked after the pidfd is held: from here on the number cannot
+        // come to mean another process.
+        let now = start_time(pid);
+        if now.is_none() || started.is_some_and(|started| now != Some(started)) {
+            bail!("The process {pid} is not the VMM that was started");
+        }
+        Ok(Self {
+            pid,
+            pidfd,
+            child: None,
+        })
+    }
+
+    /// The process's id.
     #[must_use]
-    pub fn pid(&self) -> Option<u32> {
-        self.child.id()
+    pub const fn pid(&self) -> u32 {
+        self.pid
     }
 
-    /// Wait for the process to end. Waiting can be given up and taken up
-    /// again without losing the end.
+    /// Wait for the process to end, and return how it ended if this
+    /// manager started it. Of one that was adopted it is only known that
+    /// it has gone.
+    ///
+    /// Waiting can be given up and taken up again without losing the end.
     ///
     /// # Errors
     ///
     /// The process cannot be waited for.
-    pub async fn wait(&mut self) -> Result<ExitStatus> {
-        self.child
-            .wait()
-            .await
-            .context("Failed to wait for the VMM")
+    pub async fn wait(&mut self) -> Result<Option<ExitStatus>> {
+        // The guard is not kept: the descriptor stays readable for good.
+        drop(
+            self.pidfd
+                .readable()
+                .await
+                .context("Failed to wait for the VMM")?,
+        );
+        match &mut self.child {
+            Some(child) => child
+                .wait()
+                .await
+                .map(Some)
+                .context("Failed to wait for the VMM"),
+            None => Ok(None),
+        }
+    }
+
+    /// Send the process a signal. One that has already ended is not an
+    /// error.
+    pub fn signal(&self, signal: libc::c_int) {
+        let no_info = std::ptr::null::<libc::siginfo_t>();
+        // SAFETY: the descriptor is a pidfd that this holds open. A null
+        // pointer for the signal's information is allowed, and means the
+        // information `kill` would give.
+        unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                self.pidfd.as_raw_fd(),
+                signal,
+                no_info,
+                0,
+            );
+        }
     }
 
     /// End the process where it stands, and wait for it, so that none is
     /// left behind.
     pub async fn kill(&mut self) {
-        // The error is that it has already ended.
-        let _ = self.child.start_kill();
-        let _ = self.child.wait().await;
+        self.signal(libc::SIGKILL);
+        let _ = self.wait().await;
     }
 }
 
@@ -233,5 +431,70 @@ impl Watch {
             Some(Response::Ok(None)) => bail!("The VMM told of a change and did not say what"),
             Some(Response::Error(why)) => bail!("The VMM stopped telling: {why}"),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PidFile, find_by_arguments, start_time, stat_start_time};
+
+    // The fields of a stat line are counted from after the last bracket,
+    // because the program's name, which is in brackets, can hold spaces
+    // and brackets of its own.
+    #[test]
+    fn the_start_time_is_counted_from_after_the_name() {
+        let rest = "S 1 2 3 0 -1 4194560 100 0 0 0 5 6 0 0 20 0 1 0 8675309 1000 200";
+        for name in [
+            "naos-linux",
+            "a b",
+            "a) S 1 (b",
+            ") 9 9 9 9 9 9 9 9 9 9 9 9 9 9 9 9 9 9 9 9 9 (",
+        ] {
+            let stat = format!("4242 ({name}) {rest}");
+            assert_eq!(stat_start_time(&stat), Some(8_675_309), "{name}");
+        }
+        // One that has ended and has not been waited for is not running.
+        let zombie = format!("4242 (naos-linux) {}", rest.replacen('S', "Z", 1));
+        assert_eq!(stat_start_time(&zombie), None);
+        // What is not a stat line has no start time.
+        for not in ["", "4242 naos-linux S 1", "4242 (naos-linux) S 1 2"] {
+            assert_eq!(stat_start_time(not), None, "{not:?}");
+        }
+    }
+
+    #[test]
+    fn a_pid_file_names_one_process_and_not_a_later_one() {
+        let own = std::process::id();
+        let named = PidFile::of(own).unwrap();
+        assert_eq!((named.pid, Some(named.started)), (own, start_time(own)));
+        assert!(named.alive());
+        let later = PidFile {
+            started: named.started + 1,
+            ..named
+        };
+        assert!(!later.alive());
+
+        let path = std::env::temp_dir().join(format!("naos-pid-{own}"));
+        named.write(&path).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("{own} {}\n", named.started)
+        );
+        assert_eq!(PidFile::read(&path), Some(named));
+        // One that is cut off, or is not one, is none.
+        for not in ["", "4242", "4242 ", "x 1\n", "4242 1 2\n", "-1 5\n"] {
+            std::fs::write(&path, not).unwrap();
+            assert_eq!(PidFile::read(&path), None, "{not:?}");
+        }
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(PidFile::read(&path), None);
+        // No process has the number 0 for anyone to ask about.
+        assert_eq!(PidFile::of(0), None);
+    }
+
+    #[test]
+    fn no_process_is_found_for_arguments_none_was_started_with() {
+        let socket = std::path::Path::new("/nonexistent/vmm.sock");
+        assert_eq!(find_by_arguments("no-such-id", socket), None);
     }
 }
