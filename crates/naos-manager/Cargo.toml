@@ -1,7 +1,7 @@
 [package]
 name = "naos-manager"
-version = "0.1.0"
-description = "naosd, the manager that runs a host's naos VMs, and naos, its command-line client"
+version = "0.2.0"
+description = "naosd, the manager that runs a host's naos VMs"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -16,10 +16,6 @@ exclude = ["tests/"]
 name = "naosd"
 path = "src/bin/naosd.rs"
 
-[[bin]]
-name = "naos"
-path = "src/bin/naos.rs"
-
 [dependencies]
 anyhow.workspace = true
 # axum: the manager's HTTP API. It serves the same routes on a Unix socket
@@ -30,15 +26,12 @@ axum = { version = "0.8.9", default-features = false, features = [
   "tokio",
 ] }
 clap = { version = "4.6.1", features = ["derive"] }
-# hyper, hyper-util and http-body-util: the client's side of HTTP over a
-# Unix socket, which no ready-made client speaks without more dependencies
-# than these three.
-http-body-util = "0.1.5"
-hyper = { version = "1.13.1", features = ["client", "http1"] }
-hyper-util = { version = "0.1.23", features = ["tokio"] }
+# hyper: the body of an answer that is followed, which axum is given as
+# hyper's trait.
+hyper = "1.13.1"
 # libc: a new session for each VMM (`setsid`), and signals.
 libc = "0.2"
-naos-api = { path = "../naos-api", version = "0.1.0", features = ["openapi"] }
+naos-api = { path = "../naos-api", version = "0.2.0", features = ["openapi"] }
 serde.workspace = true
 serde_json.workspace = true
 # tokio: the manager is I/O and waiting. The VMM stays synchronous.
@@ -63,6 +56,8 @@ toml = { version = "1.2.3", default-features = false, features = [
 utoipa = { version = "6.0.0", features = ["preserve_order"] }
 
 [dev-dependencies]
+# naos: the tests speak to naosd as its client does, and run the client.
+naos = { path = "../naos", version = "0.2.0" }
 # libc: the tests send signals to the processes they start.
 libc = "0.2"
 

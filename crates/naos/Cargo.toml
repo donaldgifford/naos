@@ -1,0 +1,27 @@
+[package]
+name = "naos"
+version = "0.2.0"
+description = "naos, the command-line client of naosd, the manager of a host's naos VMs"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+keywords = ["vmm", "virtualization", "hypervisor", "kvm"]
+categories = ["virtualization", "command-line-utilities"]
+
+[dependencies]
+anyhow.workspace = true
+clap = { version = "4.6.1", features = ["derive"] }
+# The API is HTTP on a Unix socket, which hyper speaks over a stream that
+# this crate connects itself.
+http-body-util = "0.1.5"
+hyper = { version = "1.13.1", features = ["client", "http1"] }
+hyper-util = { version = "0.1.23", features = ["tokio"] }
+naos-api = { path = "../naos-api", version = "0.2.0" }
+serde.workspace = true
+serde_json.workspace = true
+tokio = { version = "1.55.1", features = ["net", "rt"] }
+
+[lints]
+workspace = true

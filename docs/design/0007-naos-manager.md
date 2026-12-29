@@ -902,6 +902,12 @@ The console and the events:
   one VMM is not an event, because the manager's state does not change:
   the VM is `running` before and after.
 
+> **Changed on 2026-12-29, for crates.io.** The client is a fourth
+> crate, `naos`, so that `cargo install naos` gives the command and a
+> host that only speaks to a manager does not build one. It depends on
+> `naos-api` alone, and the table of which request is taken in which
+> state went there with it.
+
 Not built, as the design left them: the TCP listener with its token,
 rotation of `console.log`, and anything between hosts.
 

@@ -6,6 +6,7 @@
 [workspace]
 resolver = "2"
 members = [
+  "crates/naos",
   "crates/naos-api",
   "crates/naos-linux",
   "crates/naos-macos",

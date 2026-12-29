@@ -7,7 +7,7 @@
 
 [package]
 name = "naos-linux"
-version = "0.1.0"
+version = "0.2.0"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -45,7 +45,7 @@ vm-superio = "0.8.1"
 vmm-sys-util = "0.15.0"
 # naos-api: a VM's definition and the control socket's protocol, which the
 # manager shares. `clap` makes the two disk settings parse as flags.
-naos-api = { path = "../naos-api", version = "0.1.0", features = ["clap"] }
+naos-api = { path = "../naos-api", version = "0.2.0", features = ["clap"] }
 serde.workspace = true
 serde_json.workspace = true
 # Planned MVP dependencies (see DESIGN-naos-linux "Crate dependencies"):

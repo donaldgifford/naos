@@ -28,7 +28,7 @@ jobs:
           experimental: true
       - uses: rust-lang/crates-io-auth-action@v1
         id: auth
-      # naos-api first, which the other two depend on: cargo orders them.
+      # naos-api first, which the others depend on: cargo orders them.
       # naos-macos is a placeholder and is `publish = false`.
       - name: Publish
         run: cargo publish --workspace --exclude naos-macos

@@ -13,7 +13,7 @@ set shell := ["bash", "-eu", "-o", "pipefail", "-c"]
 # Name one to narrow a recipe to it, e.g. `just crate=naos-api test`.
 
 crate := ""
-host_crates := if os() == "macos" { "-p naos-macos" } else { "-p naos-api -p naos-linux -p naos-manager" }
+host_crates := if os() == "macos" { "-p naos-macos" } else { "-p naos -p naos-api -p naos-linux -p naos-manager" }
 packages := if crate == "" { host_crates } else { "-p " + crate }
 
 # The VMM for this host, which is what `just run` runs.
@@ -102,7 +102,7 @@ lint: clippy deny lint-yaml lint-actions lint-md
 # naos-manager, which are libraries, have no Rust examples in their docs.
 #
 # The build comes first for naos-manager's tests, which run naos-linux and
-# fail without it. It is built anyway when every crate is tested, and not
+# naos and fail without them. It is built anyway when every crate is tested, and not
 # when the recipe is narrowed to one crate.
 
 # Run the test suite with nextest; extra args are passed through

@@ -431,8 +431,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "naos"
+version = "0.2.0"
+dependencies = [
+ "anyhow",
+ "clap",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "naos-api",
+ "serde",
+ "serde_json",
+ "tokio",
+]
+
+[[package]]
 name = "naos-api"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -443,7 +458,7 @@ dependencies = [
 
 [[package]]
 name = "naos-linux"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -469,15 +484,14 @@ version = "0.1.0"
 
 [[package]]
 name = "naos-manager"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "axum",
  "clap",
- "http-body-util",
  "hyper",
- "hyper-util",
  "libc",
+ "naos",
  "naos-api",
  "serde",
  "serde_json",

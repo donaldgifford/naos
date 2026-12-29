@@ -6,6 +6,14 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [unreleased]
 
+### Features
+
+- [**breaking**] Naos, the command-line client, is a crate of its own
+
+### Testing
+
+- Naos with no naosd, which also has its binary built for the manager's tests
+
 ### Miscellaneous Tasks
 
 - The crates can be published, and a tag publishes them

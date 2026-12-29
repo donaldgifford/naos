@@ -7,22 +7,22 @@
 //!
 //! - [`paths`] says where everything is kept, and [`store`] is the only
 //!   code that writes it.
-//! - [`states`] is which request is allowed in which state.
-//! - [`api`] is the HTTP API, [`daemon`] is `naosd` around it, and
-//!   [`client`] and [`cli`] are `naos`.
+//! - [`states`] is which request is allowed in which state. It is
+//!   `naos-api`'s, because a client goes by it too.
+//! - [`api`] is the HTTP API, and [`daemon`] is `naosd` around it. The
+//!   client, `naos`, is a crate of its own.
 //! - [`vmm`] starts a VMM and speaks to it, [`vm`] is the task that looks
 //!   after one VM, and [`manager`] is the list of them.
 
 pub mod adopt;
 pub mod api;
-pub mod cli;
-pub mod client;
 pub mod config;
 pub mod daemon;
 pub mod manager;
 pub mod net;
 pub mod paths;
-pub mod states;
 pub mod store;
 pub mod vm;
 pub mod vmm;
+
+pub use naos_api::states;

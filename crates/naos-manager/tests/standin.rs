@@ -10,10 +10,10 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use common::{Mode, SLEEPING_VMM, SLOW_TO_END_VMM, STUBBORN_VMM, StandIn, alive, scratch};
+use naos::client::{Client, Followed};
 use naos_api::manager::{ApiError, CreateVm, ErrorCode, NetworkSpec, Vm, VmSpec};
 use naos_api::protocol::{Request, State, Status};
 use naos_manager::api::{self, Peer};
-use naos_manager::client::{Client, Followed};
 use naos_manager::config::{NetworkConfig, NetworkKind};
 use naos_manager::manager::Manager;
 use naos_manager::net::{self, Network};

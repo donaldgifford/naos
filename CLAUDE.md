@@ -20,7 +20,9 @@ lints; crates live under `crates/`.
   `VmConfig`: plain data, with its defaults, the rules it must keep
   (`validate`) and the kernel command line it leads to. `protocol.rs` is what
   is said on a VMM's control socket and which requests are allowed in which
-  state. `mac.rs` and `disk.rs` hold the small types a definition is made of.
+  state. `manager.rs` is the types of the manager's API, and `states.rs` is
+  which request the manager takes in which state, which its client goes by
+  too. `mac.rs` and `disk.rs` hold the small types a definition is made of.
   Two features, both off by default: `clap` makes the disk settings parse as
   flags, and `openapi` makes the types describe themselves for an OpenAPI
   document (`utoipa`). The VMM turns on only the first, so it gains no
@@ -55,8 +57,12 @@ lints; crates live under `crates/`.
   `block/direct.rs`), a network card (`net.rs`, `--tap`; its frames go to a host
   tap device, see `net/tap.rs`), and a loopback for tests (`test_device.rs`, the
   hidden `--virtio-test-device`).
-- **`crates/naos-manager/`**: the manager of a host's VMs, a library with two
-  binaries: `naosd`, the manager, and `naos`, its command-line client. The
+- **`crates/naos/`**: `naos`, the command-line client of the manager, a
+  library and a binary. `cli.rs` is the commands, each one request, and
+  `client.rs` sends a request: HTTP on a Unix socket. It depends on
+  `naos-api` and not on the manager.
+- **`crates/naos-manager/`**: the manager of a host's VMs, a library with a
+  binary, `naosd`. The
   manager keeps a record of each VM and runs one `naos-linux --reusable` for
   each VM that is started; a VMM does not need it. It is the one crate that is
   asynchronous (`tokio`). `config.rs` is its own configuration,
@@ -64,7 +70,7 @@ lints; crates live under `crates/`.
   everything is kept, and
   `store.rs` is the records on disk: a write is a temporary file, `fsync`,
   `rename`, and a lock keeps a second `naosd` off the same state.
-  `states.rs` is which request is allowed in which state. `vmm.rs` starts a
+  `vmm.rs` starts a
   VMM in a session of its own, holds its process by a pidfd, writes the pid
   file, and speaks to its control socket. `vm.rs` is one VM: a task that
   owns its record, does one request at a time, hears what its VMM tells on
@@ -82,7 +88,7 @@ lints; crates live under `crates/`.
   deleted or `naosd` ends: a VM's console file, and `/v1/events`, every
   change of a VM as server-sent events. A client that does not read is
   dropped. `daemon.rs` is `naosd` around it (the Unix socket
-  `naosd.sock`, the signals), and `client.rs` and `cli.rs` are `naos`. The
+  `naosd.sock`, the signals). The
   types of the API are in `naos-api` (`manager.rs`). `openapi/naosd.json` is
   the committed document: a test fails when the code makes another, and
   `just openapi` writes it again.
@@ -95,7 +101,7 @@ designs, implementation plans, and investigations.
 
 Tasks run through [just](https://just.systems/); `just` with no arguments lists
 every recipe. Recipes act on the crates for the current host, not the whole
-workspace: on Linux, `naos-api`, `naos-linux` and `naos-manager`. Narrow a
+workspace: on Linux, `naos`, `naos-api`, `naos-linux` and `naos-manager`. Narrow a
 recipe to one crate with `just crate=naos-api test`.
 
 ```bash
@@ -126,9 +132,9 @@ so that `just test` boots real guests.
 The first three need build tools that mise does not install; see
 `DEVELOPMENT.md`.
 
-The manager's tests (`crates/naos-manager/tests/`) run `naos-linux`: the one
-built beside their own binaries, or `$NAOS_VMM`. They fail, and do not skip,
-when there is none, so `just test` builds this host's crates first.
+The manager's tests (`crates/naos-manager/tests/`) run `naos-linux` and
+`naos`: the ones built beside their own binaries, or `$NAOS_VMM` and
+`$NAOS_CLI`. They fail, and do not skip, when there is none, so `just test` builds this host's crates first.
 `tests/standin.rs` needs no KVM: a stand-in answers on the VMM's socket
 (`tests/common/mod.rs`). Its tests of the console and the events serve the
 API on a socket of their own. `tests/e2e.rs` runs `naosd` and `naos` with real
