@@ -127,6 +127,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Name the gossip and consensus the manager's design leaves room for
 - Approve the manager's design and accept ADR-0007
 - Plan the manager's implementation
+- Answers to the questions of the manager's plan
 
 ### Testing
 

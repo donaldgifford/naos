@@ -112,7 +112,8 @@ are checked off and its success criteria are met.
 
 Three rules hold in every phase and are not repeated in each:
 
-- `just ci` passes before a phase's pull request is opened.
+- A phase is several pull requests, one for each group of its tasks
+  (open question 7). `just ci` passes before each is opened.
 - The guest tests are read in the CI log as run, and not skipped.
 - The new code is deliberately broken, one change at a time, and each
   breakage is seen to fail a test. What is not caught is written in the
@@ -449,10 +450,14 @@ finds when it comes back is right.
         would: every VM is `stopped`
   - [ ] The guest halts by itself: `stopped`, and the process ends
 - [ ] Each kill-and-adopt test repeated a hundred times
-- [ ] **Human required:** install the unit on a host with systemd, start
-      a VM, run `systemctl restart naosd`, and see the guest keep running
-      and be listed. Then `systemctl stop naosd`, and the same (open
-      question 5)
+- [ ] Try the unit in CI: run `naosd` from it with `systemd-run --user`
+      on the runner, start a VM, restart the unit, and see the guest keep
+      running and be listed (open question 5). If the runner allows it,
+      keep the test and drop the next task
+- [ ] **Human required**, unless the task above made it a test: install
+      the unit on a host with systemd, start a VM, run `systemctl restart
+      naosd`, and see the guest keep running and be listed. Then
+      `systemctl stop naosd`, and the same
 
 <!--docz:tasks:end-->
 
@@ -469,8 +474,9 @@ finds when it comes back is right.
 - A VMM that ignores `shutdown` and `SIGTERM` is gone when `naos stop`
   returns
 - The kill-and-adopt tests pass a hundred times in a row
-- The systemd check has been done by a person and its result is written
-  in this plan
+- A restart of the systemd unit is shown to leave guests running, by a
+  test in CI or, failing that, by a person, and which of the two is
+  written in this plan
 
 <!--docz:criteria:end-->
 <!--docz:phase:end-->
@@ -649,7 +655,8 @@ the code shows what belongs together.
       and the ones not caught written down
 - [ ] **Repeated runs** of every test that has a wait in it, before a
       phase is called done
-- [ ] **By hand, once**: the systemd unit (Phase 4)
+- [ ] **The systemd unit** (Phase 4): in CI if the runner allows it, and
+      by hand, once, if it does not
 
 <!--docz:testing:end-->
 
@@ -705,6 +712,7 @@ Risks:
 
 Each question has lettered options. **a** is the recommendation, the
 others are alternatives, and **other** is for an answer not listed.
+All eight were answered on 2026-12-29.
 Under each is what Firecracker and Cloud Hypervisor do, where they do
 anything comparable. What is said of them here is from knowledge and was
 not read again for this plan, except where a file is named.
@@ -719,6 +727,8 @@ not read again for this plan, except where a file is named.
 - **other:**
 
 **Firecracker and Cloud Hypervisor:** does not apply.
+
+**Decision:** a, on 2026-12-29.
 
 ### 2. How taps are made and attached
 
@@ -737,6 +747,8 @@ not read again for this plan, except where a file is named.
 makes and configures its own tap with ioctls, in its `net_util` crate.
 Firecracker opens a tap that something else made and makes none.
 
+**Decision:** a, on 2026-12-29.
+
 ### 3. How the manager's tests find `naos-linux`
 
 Cargo gives a test the path of its own package's binaries and of no
@@ -754,6 +766,8 @@ other's.
 integration tests run the binary from a path in the target directory.
 Firecracker's are in Python and are given the built binaries.
 
+**Decision:** a, on 2026-12-29.
+
 ### 4. Where the stand-in VMM lives
 
 - **a.** In `naos-manager`'s tests, written with `naos-api`'s types. It
@@ -765,6 +779,8 @@ Firecracker's are in Python and are given the built binaries.
 **Firecracker and Cloud Hypervisor:** neither has a stand-in for itself.
 Kata's tests of its hypervisor layer use a mock hypervisor in the test
 code, which is a.
+
+**Decision:** a, on 2026-12-29.
 
 ### 5. How the systemd unit is tested
 
@@ -780,6 +796,11 @@ exercise it.
 - **other:**
 
 **Firecracker and Cloud Hypervisor:** neither ships a unit.
+
+**Decision:** a for this plan, on 2026-12-29, with b as what is wanted.
+Phase 4 tries the unit in CI. If the runner allows it, that test is kept
+and the check by a person is dropped. If it does not, the check by a
+person stands and the reason is written down.
 
 ### 6. What `just` and CI act on
 
@@ -797,6 +818,8 @@ Linux there will be three.
 **Firecracker and Cloud Hypervisor:** both test the whole workspace at
 once, which is b. Neither has a crate for another host.
 
+**Decision:** a, on 2026-12-29.
+
 ### 7. One pull request for each phase
 
 - **a.** Yes, as IMPL-0006 did, each on a branch from `main` with the
@@ -806,6 +829,13 @@ once, which is b. Neither has a crate for another host.
 - **other:**
 
 **Firecracker and Cloud Hypervisor:** does not apply.
+
+**Decision:** b, on 2026-12-29. A pull request for each group of tasks,
+each on a branch from `main` with the `dont-release` label. Phase 3's
+tasks are already in groups. In the other phases a group is the tasks
+that make one thing work with its tests, and is chosen when the phase
+starts. A phase's success criteria are checked when its last group is
+merged.
 
 ### 8. Whether a release is made along the way
 
@@ -817,6 +847,8 @@ Every pull request so far has carried `dont-release`.
 - **other:**
 
 **Firecracker and Cloud Hypervisor:** does not apply.
+
+**Decision:** a, on 2026-12-29.
 
 <!--docz:references:start-->
 ## References
