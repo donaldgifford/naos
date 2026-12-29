@@ -39,7 +39,7 @@ docz create adr "Your ADR Title"
 | ADR-0004 | virtio over MMIO as the device transport | Accepted | 2026-07-05 | Donald Gifford | [0004-virtio-over-mmio-device-transport.md](0004-virtio-over-mmio-device-transport.md) |
 | ADR-0005 | Root filesystem: initramfs first, then virtio-blk | Accepted | 2026-07-05 | Donald Gifford | [0005-root-filesystem-initramfs-then-virtio-blk.md](0005-root-filesystem-initramfs-then-virtio-blk.md) |
 | ADR-0006 | Guest networking via virtio-net and a host tap device | Accepted | 2026-07-05 | Donald Gifford | [0006-guest-networking-via-virtio-net-and-tap.md](0006-guest-networking-via-virtio-net-and-tap.md) |
-| ADR-0007 | Management and control API | Proposed | 2026-07-05 | Donald Gifford | [0007-management-and-control-api.md](0007-management-and-control-api.md) |
+| ADR-0007 | Management and control API | Accepted | 2026-07-05 | Donald Gifford | [0007-management-and-control-api.md](0007-management-and-control-api.md) |
 | ADR-0008 | Observability and metrics via rondo | Proposed | 2026-07-05 | Donald Gifford | [0008-observability-and-metrics-via-rondo.md](0008-observability-and-metrics-via-rondo.md) |
 | ADR-0009 | naos-vmm hypervisor abstraction layer | Proposed | 2026-07-05 | Donald Gifford | [0009-naos-vmm-hypervisor-abstraction-layer.md](0009-naos-vmm-hypervisor-abstraction-layer.md) |
 | ADR-0010 | Guest isolation via a jailer | Proposed | 2026-07-05 | Donald Gifford | [0010-guest-isolation-jailer.md](0010-guest-isolation-jailer.md) |

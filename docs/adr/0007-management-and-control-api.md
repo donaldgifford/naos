@@ -1,7 +1,7 @@
 ---
 id: ADR-0007
 title: "Management and control API"
-status: Proposed
+status: Accepted
 author: Donald Gifford
 created: 2026-07-05
 ---
@@ -34,20 +34,21 @@ created: 2026-07-05
 
 ## Status
 
-Proposed
+Accepted (2026-12-29)
 
 > **Reviewed on 2026-12-24.** This record was written on 2026-07-05 to keep
 > a known need from being forgotten, and was not to be accepted until a VM
 > booted through M4 and the process model was decided. Both are now true
 > (IMPL-0005 is complete; [[0011-one-process-per-vm]] is accepted). The
-> text below is the proposal as it stands after that review. It stays
-> Proposed, by choice, until the manager is closer to being built.
+> text below is the proposal as it stands after that review. It stayed
+> Proposed, by choice, until the manager was designed.
 >
 > **Changed on 2026-12-27**, while the manager was being designed
 > (DESIGN-0007, `docs/design/0007-naos-manager.md`). The manager's API is
 > HTTP and JSON and not ConnectRPC, there is a third layer, and the text
-> below was rewritten to say so. Question 2 keeps both answers. This
-> record is still Proposed.
+> below was rewritten to say so. Question 2 keeps both answers.
+>
+> **Accepted on 2026-12-29**, with DESIGN-0007.
 
 ## Context
 
@@ -208,8 +209,9 @@ after the per-VM socket exists.
 
 Each question has lettered options. **a** is the recommendation, the
 others are alternatives, and **other** is for an answer not listed.
-The answers below were given on 2026-12-24. They say where things stand,
-and they are not final while this record is Proposed.
+The answers below were given on 2026-12-24, and changed where a later
+date says so. They became final when this record was accepted, on
+2026-12-29.
 
 ### 1. What to do with this record
 
@@ -222,6 +224,8 @@ and they are not final while this record is Proposed.
 - **other:**
 
 **Decision:** c, on 2026-12-24. It stays Proposed until we are ready to accept it.
+
+**Accepted on 2026-12-29**, when the manager's design was.
 
 ### 2. The manager's API protocol
 

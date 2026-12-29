@@ -1,7 +1,7 @@
 ---
 id: DESIGN-0007
 title: "naos manager"
-status: Draft
+status: Approved
 author: Donald Gifford
 created: 2026-12-26
 ---
@@ -823,6 +823,7 @@ others are alternatives, and **other** is for an answer not listed.
 
 All eighteen were answered between 2026-12-27 and 2026-12-28, and each
 answer is under its question.
+This design was approved on 2026-12-29.
 
 Under each question is what Firecracker and Cloud Hypervisor do about
 it, and whether the recommendation follows either. Both are VMMs with no
@@ -1160,7 +1161,7 @@ version and not a number for the protocol.
 
 **Firecracker and Cloud Hypervisor:** does not apply.
 
-**Decision:** a, on 2026-12-28.
+**Decision:** a, on 2026-12-28. Both were accepted on 2026-12-29.
 
 ### 18. The API's style, if it is not ConnectRPC
 
