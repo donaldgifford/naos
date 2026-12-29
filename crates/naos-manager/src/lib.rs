@@ -13,6 +13,7 @@
 //! - [`vmm`] starts a VMM and speaks to it, [`vm`] is the task that looks
 //!   after one VM, and [`manager`] is the list of them.
 
+pub mod adopt;
 pub mod api;
 pub mod cli;
 pub mod client;

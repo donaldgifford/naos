@@ -1,0 +1,57 @@
+# An example systemd unit for naosd, the manager of a host's naos VMs.
+#
+# Copy it to /etc/systemd/system/, make the user it names, and put naosd,
+# naos and naos-linux in /usr/local/bin:
+#
+#   useradd --system --user-group --groups kvm --shell /usr/sbin/nologin naos
+#   systemctl daemon-reload
+#   systemctl enable --now naosd
+#
+# Who may use the manager is who is in the group `naos`: the API's socket,
+# /run/naos/naosd.sock, is for that group and has no credentials on it.
+#
+# scripts/test-systemd-unit.sh runs naosd with the settings marked "tested"
+# below and restarts it under a guest that must go on running.
+
+[Unit]
+Description=naos manager: the VMs of this host
+Documentation=https://github.com/donaldgifford/naos
+After=network.target
+
+[Service]
+Type=exec
+ExecStart=/usr/local/bin/naosd
+
+# Not root. A guest that breaks out of its VMM is this user, and no more.
+User=naos
+Group=naos
+# The group that owns /dev/kvm. Its name differs between distributions.
+SupplementaryGroups=kvm
+# To make tap devices for VMs that have a network card. naosd takes it
+# out of what a VMM inherits.
+AmbientCapabilities=CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_ADMIN
+
+# /var/lib/naos: the records, consoles and logs. naosd is told of it in
+# $STATE_DIRECTORY.
+StateDirectory=naos
+StateDirectoryMode=0700
+# /run/naos: the sockets. naosd is told of it in $RUNTIME_DIRECTORY.
+RuntimeDirectory=naos
+RuntimeDirectoryMode=0750
+# Tested. systemd removes a runtime directory when its unit stops, and
+# every running VMM has its socket in this one.
+RuntimeDirectoryPreserve=yes
+
+# Tested. Stopping or restarting the unit signals naosd alone: a VM does
+# not depend on its manager, and the next naosd finds each VMM again.
+# systemd's default is to kill everything the unit started. It calls this
+# setting unsafe, for a service that would leave processes behind without
+# meaning to. This one means to. To stop the VMs, `naos stop --all`. At
+# shutdown the host signals what is left, and each VMM ends in good order.
+KillMode=process
+
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

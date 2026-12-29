@@ -1,8 +1,8 @@
 //! `naosd`: the manager as a process.
 //!
 //! It takes the state directory, takes up the VMs recorded there, serves
-//! the API on a Unix socket until it is told to end, and then stops its
-//! VMMs and goes.
+//! the API on a Unix socket until it is told to end, and then goes. Its
+//! VMMs stay.
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -26,7 +26,8 @@ const VMM: &str = "naos-linux";
 ///
 /// Keeps a record of each VM, runs a naos-linux process for each VM that
 /// is started, and serves an HTTP API on a Unix socket, which the naos
-/// command speaks to. SIGTERM and SIGINT stop every VM and end naosd.
+/// command speaks to. SIGTERM and SIGINT end naosd and stop no VM: the next
+/// naosd finds them again. To stop them, naos stop --all.
 #[derive(Parser, Debug)]
 #[command(name = "naosd", version)]
 #[expect(
@@ -127,7 +128,7 @@ pub async fn serve(paths: Paths, vmm: PathBuf) -> Result<()> {
     let mut terminate = signal(SignalKind::terminate()).context("Failed to wait for SIGTERM")?;
     let mut interrupt = signal(SignalKind::interrupt()).context("Failed to wait for SIGINT")?;
 
-    let manager = Arc::new(Manager::open(store, vmm, host_name(), Limits::default())?);
+    let manager = Arc::new(Manager::open(store, vmm, host_name(), Limits::default()).await?);
     let socket = paths.api_socket();
     let listener = bind(&socket)?;
     eprintln!("naosd: serving {}", socket.display());
@@ -142,9 +143,9 @@ pub async fn serve(paths: Paths, vmm: PathBuf) -> Result<()> {
         })
         .await;
     // No client can ask for anything more. What was being done is
-    // finished, and then each VM is stopped.
+    // finished, and every VMM is left as it is.
     let _ = std::fs::remove_file(&socket);
-    eprintln!("naosd: ending: stopping every VM");
+    eprintln!("naosd: ending: its VMs go on");
     manager.shutdown().await;
     served.context("Serving the API failed")
 }

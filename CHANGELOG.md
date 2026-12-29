@@ -41,6 +41,9 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Naos-manager, with where a host's VMs are kept and their records
 - The manager runs a VMM for each VM that is started
 - Naosd serves the API on a Unix socket, and naos is its client
+- A VM outlives the manager, and the next manager finds it again
+- Naos stop --all
+- An example systemd unit, and a test that restarts it under a guest
 
 ### Bug Fixes
 
@@ -62,6 +65,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - A VM that fails leaves a reusable naos with a stopped VM, not dead
 - Naos-api builds with no feature on
 - A guest that resets is not reported stopped on its way round
+- A VMM that ends at once fails the start with what it said
 
 ### Refactor
 
@@ -141,6 +145,8 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - The shared crate, and IMPL-0007 Phase 1 done
 - Watch, --id, and IMPL-0007 Phase 2 done
 - The manager, and IMPL-0007 Phase 3 done
+- A VM that outlives its manager, and the systemd unit
+- IMPL-0007 Phase 4, what was built and tested
 
 ### Testing
 
@@ -166,6 +172,9 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - The rebuild test reads only whole lines of the console
 - The manager against a stand-in VMM, and against real guests
 - Two races in the manager's stand-in VMM tests
+- Naosd is killed a hundred times under running guests
+- The adoption test waits for the request it looks for
+- A second assertion waits for its request, and a time has more room
 
 ### Miscellaneous Tasks
 

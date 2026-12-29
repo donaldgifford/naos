@@ -141,6 +141,18 @@ jobs:
           ip -brief address show naos-tap1
       - name: Run tests
         run: just test
+      # Restarts naosd, as a unit of systemd, under a running guest. The
+      # runner's user has no session, so its systemd is started first.
+      - name: Test the systemd unit
+        run: |
+          sudo loginctl enable-linger "$USER"
+          XDG_RUNTIME_DIR="/run/user/$(id -u)"
+          export XDG_RUNTIME_DIR
+          for _ in $(seq 1 100); do
+            systemctl --user show-environment >/dev/null 2>&1 && break
+            sleep 0.2
+          done
+          just test-unit
       # After the tests: this takes the tap away when it is done.
       - name: Test NAT for the guest
         run: |

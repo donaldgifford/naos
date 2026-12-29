@@ -9,11 +9,11 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use naos_api::manager::{ApiError, CreateVm, ErrorCode, Host, Vm, check_name};
-use naos_api::protocol::{State, Status};
+use naos_api::protocol::State;
 use tokio::sync::{mpsc, oneshot, watch};
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
 
 use crate::states::{self, Action};
 use crate::store::{Record, Store, new_id};
@@ -72,17 +72,16 @@ impl Manager {
     /// binary a VM is run with, `host` this host's name, and `limits` how
     /// long a VMM is waited for.
     ///
-    /// A VM whose record says it had a process is `stopped`, with the
-    /// reason: this manager starts VMMs and does not yet find them again,
-    /// and one that ends in good order stops them first. What could not be
-    /// read is said on the manager's own output and left alone.
-    ///
-    /// Must be called inside a Tokio runtime.
+    /// A VM whose record says it had a process has its VMM looked for
+    /// ([`crate::adopt`]): the last manager ended, and its VMMs did not.
+    /// Every VM is settled before this returns, so that nothing is asked
+    /// of a VM that is still being found. What could not be read is said
+    /// on the manager's own output and left alone.
     ///
     /// # Errors
     ///
     /// The state directory cannot be read.
-    pub fn open(store: Store, vmm: PathBuf, host: String, limits: Limits) -> Result<Self> {
+    pub async fn open(store: Store, vmm: PathBuf, host: String, limits: Limits) -> Result<Self> {
         let host_id = store.host_id()?;
         let loaded = store.load()?;
         for problem in &loaded.problems {
@@ -98,30 +97,32 @@ impl Manager {
             host_id,
             vms: Vms::default(),
         };
+        // Each VM is looked for by itself: one silent VMM does not keep
+        // the others waiting behind it.
+        let mut settling = JoinSet::new();
         for mut record in loaded.records {
-            let was = record.state;
-            match was {
+            match record.state {
                 // It was never told to anyone as made.
-                State::Creating => record.state = State::Created,
+                State::Creating => {
+                    record.state = State::Created;
+                    manager.shared.store.write_record(&record)?;
+                }
                 // It was being forgotten, and now is.
                 State::Deleting | State::Deleted | State::Empty => {
                     manager.shared.store.remove(&record.name)?;
                     continue;
                 }
-                state if states::has_process(state) => {
-                    record.state = State::Stopped;
-                    record.status = Status::Error;
-                    record.status_message =
-                        format!("naosd ended while the VM was {}", states::name(state));
-                    manager.shared.store.remove_run(&record.name)?;
-                }
                 _ => {}
             }
-            if record.state != was {
-                manager.shared.store.write_record(&record)?;
-            }
-            let (task, entry_parts) = manager.task(record);
-            manager.insert(task, entry_parts, None);
+            let (mut task, ends) = manager.task(record);
+            settling.spawn(async move {
+                task.take_up().await;
+                (task, ends)
+            });
+        }
+        while let Some(settled) = settling.join_next().await {
+            let (task, ends) = settled.context("Finding a VM's VMM was cut off")?;
+            manager.insert(task, ends, None);
         }
         Ok(manager)
     }
@@ -287,8 +288,8 @@ impl Manager {
         }
     }
 
-    /// End every VM's task and wait for each. A task that is ended stops
-    /// its VMM first, and finishes what it was in the middle of.
+    /// End every VM's task and wait for each. A task that is ended
+    /// finishes what it was in the middle of, and leaves its VMM running.
     pub async fn shutdown(&self) {
         let entries = std::mem::take(&mut *locked(&self.vms));
         let tasks: Vec<JoinHandle<()>> = entries

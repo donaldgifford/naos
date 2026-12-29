@@ -18,9 +18,10 @@ use naos_api::manager::{ApiError, ErrorCode, Vm};
 use naos_api::protocol::{Info, Request, State, Status};
 use tokio::sync::{mpsc, oneshot, watch};
 
-use crate::states::Action;
+use crate::adopt::{self, Found};
+use crate::states::{self, Action};
 use crate::store::{Record, Store, timestamp};
-use crate::vmm::{self, Launch, Process, Watch};
+use crate::vmm::{self, Launch, PidFile, Process, Watch};
 
 /// How long the manager waits for a VMM. Nothing a VMM does, or fails to
 /// do, holds a VM's task for longer than these.
@@ -30,7 +31,8 @@ pub struct Limits {
     pub start: Duration,
     /// For a VMM to answer a request.
     pub answer: Duration,
-    /// For a VMM to end after it was asked to.
+    /// For a VMM to end after each way of asking it to: `shutdown` on its
+    /// socket, a `SIGTERM`, a second `SIGTERM`, and a `SIGKILL`.
     pub stop: Duration,
 }
 
@@ -80,15 +82,22 @@ pub struct Call {
 #[derive(Debug)]
 struct Running {
     process: Process,
-    /// `None` when the connection was lost and could not be made again.
-    /// The process is still waited for.
+    /// `None` when the connection was lost and could not be made again,
+    /// or was never had. The process is still waited for.
     watch: Option<Watch>,
+    /// The VMM speaks a protocol this manager does not know. It was found
+    /// running, and can be stopped and nothing else.
+    limited: bool,
 }
+
+/// What a VM whose VMM answers with another VM's id is told is wrong.
+const NOT_ITS_VMM: &str = "what answers on the VM's socket is not this VM's VMM";
 
 /// What a VMM did without being asked.
 enum Event {
-    /// Its process ended.
-    Ended(String),
+    /// Its process ended: how, if the manager started it. Of one that was
+    /// found running it is only known that it has gone.
+    Ended(Option<String>),
     /// It told of a change.
     Told(Box<Info>),
     /// Its connection closed or failed.
@@ -141,8 +150,95 @@ impl Task {
         Ok(self.vm())
     }
 
+    /// Find the VMM of a VM whose record says it had one, which is what a
+    /// manager that starts does with each: the last manager ended, and
+    /// its VMMs did not.
+    ///
+    /// One that answers with the VM's id is adopted. One that answers
+    /// with another id is left alone. One that is silent and running is
+    /// kept to be signalled. One that is gone leaves a stopped VM.
+    pub async fn take_up(&mut self) {
+        let was = self.record.state;
+        if !states::has_process(was) {
+            return;
+        }
+        let name = self.record.name.clone();
+        let paths = self.shared.store.paths();
+        let (socket, pid_file) = (paths.vmm_socket(&name), paths.vmm_pid(&name));
+        let limit = self.shared.limits.answer;
+        let state = |paused: bool| {
+            if paused {
+                State::Paused
+            } else {
+                State::Running
+            }
+        };
+        match adopt::find(&socket, &pid_file, &self.record.id, limit).await {
+            Found::Adopted {
+                process,
+                watch,
+                info,
+            } => {
+                let limited = !adopt::speaks_our_protocol(&info);
+                self.running = Some(Running {
+                    process,
+                    watch,
+                    limited,
+                });
+                if info.state == State::Stopped {
+                    // The guest halted while no manager was there.
+                    self.halted(&info).await;
+                } else if limited {
+                    let message = format!(
+                        "the VMM speaks protocol {}, which this naosd does not: \
+                         the VM can be stopped, and nothing else",
+                        info.protocol
+                    );
+                    eprintln!("naosd: {name}: {message}");
+                    self.record_noted(state(info.state == State::Paused), Status::Error, &message)
+                        .await;
+                } else {
+                    self.record_noted(state(info.state == State::Paused), Status::None, "")
+                        .await;
+                }
+            }
+            Found::Another(id) => {
+                let id = id.unwrap_or_else(|| "none".to_owned());
+                eprintln!("naosd: {name}: left alone: {NOT_ITS_VMM}: it says the id {id}");
+                self.record_noted(State::Stopped, Status::Error, NOT_ITS_VMM)
+                    .await;
+            }
+            Found::Silent(process) => {
+                let message = "the VMM is not answering";
+                eprintln!(
+                    "naosd: {name}: {message}: the process {} is running",
+                    process.pid()
+                );
+                self.running = Some(Running {
+                    process,
+                    watch: None,
+                    limited: false,
+                });
+                self.record_noted(state(was == State::Paused), Status::Error, message)
+                    .await;
+            }
+            Found::Gone => {
+                self.note(self.remove_run().await);
+                if was == State::Stopping {
+                    // It was being stopped, and is.
+                    self.record_noted(State::Stopped, Status::None, "").await;
+                } else {
+                    let message = "the VMM was gone when naosd started";
+                    self.record_noted(State::Stopped, Status::Error, message)
+                        .await;
+                }
+            }
+        }
+    }
+
     /// Serve the VM until it is deleted, or until `calls` is closed, which
-    /// is the manager ending: its VMM is then stopped.
+    /// is the manager ending. Its VMM is left as it is: a VM does not
+    /// depend on the manager, and the next one finds it again.
     pub async fn run(mut self, mut calls: mpsc::Receiver<Call>) {
         loop {
             tokio::select! {
@@ -160,11 +256,6 @@ impl Task {
                 }
                 Some(event) = next_event(self.running.as_mut()) => self.on_event(event).await,
             }
-        }
-        if self.running.is_some() {
-            self.record_noted(State::Stopping, Status::None, "").await;
-            self.end_process().await;
-            self.record_noted(State::Stopped, Status::None, "").await;
         }
     }
 
@@ -215,6 +306,15 @@ impl Task {
                 code: ErrorCode::WrongState,
                 message,
             })?;
+        let limited = self.running.as_ref().is_some_and(|running| running.limited);
+        if limited && matches!(action, Action::Pause | Action::Resume | Action::Reboot) {
+            return Err(ApiError {
+                code: ErrorCode::WrongState,
+                message: "the VM's VMM speaks a protocol this naosd does not, and can only be \
+                          stopped"
+                    .to_owned(),
+            });
+        }
         match action {
             Action::Start => self.start().await,
             Action::Stop => {
@@ -283,6 +383,19 @@ impl Task {
             log: &log,
             directory: &paths.vm(name),
         })?;
+        // At once, with nothing waited for in between: a manager that is
+        // killed from here on leaves a VMM that the next one can find
+        // even if it never answers.
+        //
+        // A VMM that has ended already has no start time to write. That
+        // is no failure of this step: it is found below, where what the
+        // VMM said as it went is the reason.
+        if let Some(named) = PidFile::of(process.pid())
+            && let Err(error) = named.write(&paths.vmm_pid(name))
+        {
+            process.kill().await;
+            return Err(error);
+        }
         // Only the waiting has a time limit. What follows it, ending a
         // process that did not answer, is always done.
         let heard = tokio::time::timeout(
@@ -295,6 +408,7 @@ impl Task {
                 let running = Running {
                     process,
                     watch: Some(watch),
+                    limited: false,
                 };
                 return Ok((running, told));
             }
@@ -324,21 +438,41 @@ impl Task {
         self.record_noted(State::Stopped, Status::None, "").await;
     }
 
-    /// End the VMM's process and clear what it left: `shutdown` on its
-    /// socket, and if it has not ended in time, a kill.
+    /// End the VMM's process and clear what it left.
+    ///
+    /// It is asked in steps, each with a time limit, and each for the VMM
+    /// that did not end at the one before: `shutdown` on its socket, which
+    /// a VMM in good order obeys; `SIGTERM`, for one whose socket is
+    /// silent; a second `SIGTERM`, which naos-linux takes as "die where
+    /// you stand"; and `SIGKILL`, which is not an asking.
     async fn end_process(&mut self) {
         let Some(mut running) = self.running.take() else {
             return;
         };
         let socket = self.shared.store.paths().vmm_socket(&self.record.name);
-        // Unanswered is one way a VMM that is ending answers.
         let limits = self.shared.limits;
-        let _ = vmm::ask(&socket, Request::Shutdown, limits.answer).await;
-        if tokio::time::timeout(limits.stop, running.process.wait())
-            .await
-            .is_err()
-        {
-            running.process.kill().await;
+        let asked = vmm::ask(&socket, Request::Shutdown, limits.answer).await;
+        // A VMM that did not take the request is not waited for to obey
+        // it. One that is already ending is not harmed by being told again.
+        let mut ended = asked.is_ok()
+            && tokio::time::timeout(limits.stop, running.process.wait())
+                .await
+                .is_ok();
+        for signal in [libc::SIGTERM, libc::SIGTERM, libc::SIGKILL] {
+            if ended {
+                break;
+            }
+            running.process.signal(signal);
+            ended = tokio::time::timeout(limits.stop, running.process.wait())
+                .await
+                .is_ok();
+        }
+        if !ended {
+            eprintln!(
+                "naosd: {}: the process {} did not end when it was killed",
+                self.record.name,
+                running.process.pid()
+            );
         }
         self.note(self.remove_run().await);
     }
@@ -445,7 +579,10 @@ impl Task {
             Event::Ended(how) => {
                 self.running = None;
                 self.note(self.remove_run().await);
-                let message = format!("the VMM ended by itself: {how}");
+                let message = how.map_or_else(
+                    || "the VMM is gone".to_owned(),
+                    |how| format!("the VMM ended by itself: {how}"),
+                );
                 self.record_noted(State::Stopped, Status::Error, &message)
                     .await;
             }
@@ -491,10 +628,10 @@ impl Task {
 async fn next_event(running: Option<&mut Running>) -> Option<Event> {
     let running = running?;
     let Some(watch) = running.watch.as_mut() else {
-        return Some(Event::Ended(ended(running.process.wait().await)));
+        return Some(Event::Ended(how_ended(running.process.wait().await)));
     };
     Some(tokio::select! {
-        status = running.process.wait() => Event::Ended(ended(status)),
+        status = running.process.wait() => Event::Ended(how_ended(status)),
         told = watch.next() => match told {
             Ok(Some(info)) => Event::Told(Box::new(info)),
             Ok(None) | Err(_) => Event::Lost,
@@ -502,12 +639,18 @@ async fn next_event(running: Option<&mut Running>) -> Option<Event> {
     })
 }
 
-/// How a process ended, in words.
-fn ended(status: Result<std::process::ExitStatus>) -> String {
+/// How a process ended, in words, if that is known: it is not for one
+/// that this manager did not start.
+fn how_ended(status: Result<Option<std::process::ExitStatus>>) -> Option<String> {
     match status {
-        Ok(status) => status.to_string(),
-        Err(error) => format!("{error:#}"),
+        Ok(status) => status.map(|status| status.to_string()),
+        Err(error) => Some(format!("{error:#}")),
     }
+}
+
+/// How a process that this manager started ended, in words.
+fn ended(status: Result<Option<std::process::ExitStatus>>) -> String {
+    how_ended(status).unwrap_or_else(|| "gone".to_owned())
 }
 
 /// Wait for the VMM that was just started to make its socket and say that
@@ -538,7 +681,7 @@ async fn hear_running(
             bail!("the VMM closed its socket before the guest ran");
         };
         if info.id.as_deref() != Some(id) {
-            bail!("what answers on the VM's socket is not this VM's VMM");
+            bail!(NOT_ITS_VMM);
         }
         match info.state {
             State::Stopped if info.status == Status::Error => {

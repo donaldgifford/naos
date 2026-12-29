@@ -156,6 +156,12 @@ impl Paths {
     pub fn vmm_socket(&self, name: &str) -> PathBuf {
         self.run(name).join("vmm.sock")
     }
+
+    /// The file that names the process of a VM's VMM.
+    #[must_use]
+    pub fn vmm_pid(&self, name: &str) -> PathBuf {
+        self.run(name).join("vmm.pid")
+    }
 }
 
 fn api_socket_in(runtime: &Path) -> PathBuf {
@@ -271,6 +277,7 @@ mod tests {
             paths.vmm_socket("web"),
             PathBuf::from("/r/vms/web/vmm.sock")
         );
+        assert_eq!(paths.vmm_pid("web"), PathBuf::from("/r/vms/web/vmm.pid"));
     }
 
     #[test]
