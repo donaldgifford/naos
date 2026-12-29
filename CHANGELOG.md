@@ -126,6 +126,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - SWIM for membership and Raft for consensus, in ADR-0012
 - Name the gossip and consensus the manager's design leaves room for
 - Approve the manager's design and accept ADR-0007
+- Plan the manager's implementation
 
 ### Testing
 
