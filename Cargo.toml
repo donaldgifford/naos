@@ -5,7 +5,12 @@
 
 [workspace]
 resolver = "2"
-members = ["crates/naos-api", "crates/naos-linux", "crates/naos-macos"]
+members = [
+  "crates/naos-api",
+  "crates/naos-linux",
+  "crates/naos-macos",
+  "crates/naos-manager",
+]
 
 [workspace.package]
 edition = "2024"

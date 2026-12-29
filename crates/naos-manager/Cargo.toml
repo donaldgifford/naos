@@ -1,0 +1,59 @@
+[package]
+name = "naos-manager"
+version = "0.1.0"
+description = "naosd, the manager that runs a host's naos VMs, and naos, its command-line client"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[[bin]]
+name = "naosd"
+path = "src/bin/naosd.rs"
+
+[[bin]]
+name = "naos"
+path = "src/bin/naos.rs"
+
+[dependencies]
+anyhow.workspace = true
+# axum: the manager's HTTP API. It serves the same routes on a Unix socket
+# and, later, on a TCP port (INV-0002).
+axum = { version = "0.8.9", default-features = false, features = [
+  "http1",
+  "json",
+  "tokio",
+] }
+clap = { version = "4.6.1", features = ["derive"] }
+# hyper, hyper-util and http-body-util: the client's side of HTTP over a
+# Unix socket, which no ready-made client speaks without more dependencies
+# than these three.
+http-body-util = "0.1.5"
+hyper = { version = "1.13.1", features = ["client", "http1"] }
+hyper-util = { version = "0.1.23", features = ["tokio"] }
+# libc: a new session for each VMM (`setsid`), and signals.
+libc = "0.2"
+naos-api = { path = "../naos-api", features = ["openapi"] }
+serde.workspace = true
+serde_json.workspace = true
+# tokio: the manager is I/O and waiting. The VMM stays synchronous.
+tokio = { version = "1.55.1", features = [
+  "io-util",
+  "macros",
+  "net",
+  "process",
+  "rt-multi-thread",
+  "signal",
+  "sync",
+  "time",
+] }
+# utoipa: the OpenAPI document, made from the handlers and the API's types.
+utoipa = { version = "6.0.0", features = ["preserve_order"] }
+
+[dev-dependencies]
+# libc: the tests send signals to the processes they start.
+libc = "0.2"
+
+[lints]
+workspace = true
