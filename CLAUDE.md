@@ -76,8 +76,12 @@ lints; crates live under `crates/`.
   id, and a tap made with ioctls when the VM starts, attached to the
   host's bridge, and removed when its VMM has ended. That needs
   `CAP_NET_ADMIN`, which a VMM is started without. `manager.rs` is every
-  VM by name, and gives out the addresses. `api.rs` is the HTTP API (`axum`) under `/v1` and the `OpenAPI`
-  document made from it, `daemon.rs` is `naosd` around it (the Unix socket
+  VM by name, and gives out the addresses. `api.rs` is the HTTP API
+  (`axum`) under `/v1` and the `OpenAPI` document made from it. Two of its
+  routes follow something and end only when their client goes, the VM is
+  deleted or `naosd` ends: a VM's console file, and `/v1/events`, every
+  change of a VM as server-sent events. A client that does not read is
+  dropped. `daemon.rs` is `naosd` around it (the Unix socket
   `naosd.sock`, the signals), and `client.rs` and `cli.rs` are `naos`. The
   types of the API are in `naos-api` (`manager.rs`). `openapi/naosd.json` is
   the committed document: a test fails when the code makes another, and
@@ -126,7 +130,8 @@ The manager's tests (`crates/naos-manager/tests/`) run `naos-linux`: the one
 built beside their own binaries, or `$NAOS_VMM`. They fail, and do not skip,
 when there is none, so `just test` builds this host's crates first.
 `tests/standin.rs` needs no KVM: a stand-in answers on the VMM's socket
-(`tests/common/mod.rs`). `tests/e2e.rs` runs `naosd` and `naos` with real
+(`tests/common/mod.rs`). Its tests of the console and the events serve the
+API on a socket of their own. `tests/e2e.rs` runs `naosd` and `naos` with real
 guests, and `tests/survive.rs` kills `naosd` under them, a hundred times a
 test. `tests/network.rs` gives guests network cards: each of its tests runs
 itself again under `unshare`, in a user and network namespace of its own

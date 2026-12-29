@@ -40,6 +40,6 @@ docz create impl "Your Implementation Title"
 | IMPL-0004 | Block storage via virtio-blk | Completed | 2026-07-06 | Donald Gifford | [0004-block-storage-via-virtio-blk.md](0004-block-storage-via-virtio-blk.md) |
 | IMPL-0005 | Guest networking and SSH | Completed | 2026-07-06 | Donald Gifford | [0005-guest-networking-and-ssh.md](0005-guest-networking-and-ssh.md) |
 | IMPL-0006 | VM definition and control socket | Completed | 2026-12-24 | Donald Gifford | [0006-vm-definition-and-control-socket.md](0006-vm-definition-and-control-socket.md) |
-| IMPL-0007 | naos manager | Draft | 2026-12-29 | Donald Gifford | [0007-naos-manager.md](0007-naos-manager.md) |
+| IMPL-0007 | naos manager | Completed | 2026-12-29 | Donald Gifford | [0007-naos-manager.md](0007-naos-manager.md) |
 <!-- markdownlint-restore -->
 <!-- END DOCZ AUTO-GENERATED -->

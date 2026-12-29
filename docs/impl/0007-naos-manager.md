@@ -1,7 +1,7 @@
 ---
 id: IMPL-0007
 title: "naos manager"
-status: Draft
+status: Completed
 author: Donald Gifford
 created: 2026-12-29
 ---
@@ -856,8 +856,8 @@ address.
 What was built, where a task leaves it open:
 
 - `naosd --config` names the file. Without it `/etc/naos/naosd.toml` is
-  read if it is there. The VMM is the flag's, then the file's, then as
-  before. `dist/naosd.toml` is an example, and a test reads it.
+  read if it is there. The VMM is the flag's, then `$NAOS_VMM`, then the
+  file's, then as before. `dist/naosd.toml` is an example, and a test reads it.
 - A tap's number is its address's place in the subnet: `naos-2` for
   `10.0.16.2`. So it is one no other VM has, with nothing more to give
   out, and it says which VM a tap is. The plan had only "a number".
@@ -933,28 +933,100 @@ The two routes that follow something, and the writing.
 <!--docz:tasks:start-->
 #### Tasks
 
-- [ ] `GET /v1/vms/{name}/console`: the file, and with `?follow=true`
+- [x] `GET /v1/vms/{name}/console`: the file, and with `?follow=true`
       what is added to it, until the client goes away
-- [ ] `GET /v1/events`: each change of a VM's state or status, as
+- [x] `GET /v1/events`: each change of a VM's state or status, as
       server-sent events. A client that connects gets no history
-- [ ] A slow reader of either is dropped and holds nothing up
-- [ ] `naos logs [-f] <NAME>`
-- [ ] Both routes in the OpenAPI document, as far as it can say them
-- [ ] Tests: the console of a guest that prints is read whole and
+- [x] A slow reader of either is dropped and holds nothing up
+- [x] `naos logs [-f] <NAME>`
+- [x] Both routes in the OpenAPI document, as far as it can say them
+- [x] Tests: the console of a guest that prints is read whole and
       followed; a follower sees what a restarted guest prints; events
       arrive in order for two VMs; a follower that stops reading is
       dropped
-- [ ] `DEVELOPMENT.md`: a section for the manager, with the commands, the
+- [x] `DEVELOPMENT.md`: a section for the manager, with the commands, the
       states, the files, how to run it as an ordinary user, and what a
       person in the `naos` group can do
-- [ ] `CLAUDE.md`: the crates, and how the tests are run
-- [ ] `ARCHITECTURE.md`: the manager among the crates
-- [ ] DESIGN-0007 marked Implemented, with a dated note of everything
+- [x] `CLAUDE.md`: the crates, and how the tests are run
+- [x] `ARCHITECTURE.md`: the manager among the crates
+- [x] DESIGN-0007 marked Implemented, with a dated note of everything
       that was built differently from what it says
-- [ ] This plan's notes: what the breakages did not catch, and what is
+- [x] This plan's notes: what the breakages did not catch, and what is
       left unverified
 
 <!--docz:tasks:end-->
+
+#### Notes
+
+What was built, where a task leaves it open:
+
+- A console that is followed is read again every 50 milliseconds, from
+  where the last read ended. A follower may be there before the file is.
+  Without `follow` the answer is the file as long as it was when it was
+  asked for. `follow` is `true` or `false`, and anything else is `400`.
+- An event is `event: vm` and the whole VM, as `GET /v1/vms/{name}` gives
+  it. Each VM's task sends on one channel that keeps 256, and each client
+  has a receiver. One that falls that far behind is dropped.
+- Each follower has a task that fills a queue of eight pieces, and the
+  answer's body empties it. A piece that is not taken within `Limits`'s
+  `reader`, 30 seconds, ends the task and with it the answer.
+- A follower ends when its client goes, when the VM is deleted, or one
+  of the same name is made in its place, and when `naosd` is told to end.
+  `naosd` does not wait for followers.
+- `naos logs` writes what it is sent as it comes, and a pipe that is
+  closed is an end and no error.
+- The OpenAPI document says both routes, the query, and that the answers
+  are `text/plain` and `text/event-stream`. It cannot say that an answer
+  does not end, or what an event holds, other than in words.
+- A reboot is no event. The manager's state is `running` before and
+  after, and a test says so.
+
+What the tests are:
+
+- Against the stand-in, with the API served on a socket of the test's: a
+  console read whole and followed, by a follower that was there before
+  the file; the `404` and the `400`; a follower that leaves, after which
+  `naosd` has the file open no more; a VM that is deleted; a manager that
+  ends. Thirteen events of two VMs in the order they were made, none from
+  before the client connected, and the same two events to two clients.
+  A client that reads nothing, of the console and of the events, beside
+  one that reads all of it.
+- With a guest: `naos logs`, and `naos logs -f` from before the start,
+  through a reboot and a stop and a start, and through the end of
+  `naosd`; and the four events of a start and a stop.
+- Broken on purpose, one at a time, and caught: no change told, a delete
+  not told, a slow reader waited for, a deleted VM still followed, the
+  console and the events not ended with the manager, a follower that
+  came early not fed, `follow` ignored, a follower that left still fed,
+  `naos logs -f` not following, the whole console cut short, any query
+  taken, `naosd` waiting for its followers.
+- One break was caught by nothing: telling of every write of a record,
+  changed or not. No write is made without a change, so the check that
+  kept such a write quiet could not be reached, and it is not there.
+
+After the review of Phase 5's modules, which is on that phase's branch:
+
+- A `naosd` that is root and may not take `CAP_NET_ADMIN` out of a VMM's
+  bounding set starts no VMM. A deleted VM takes a tap that was left. A
+  VM that could not be recorded as `created` leaves no directory. A VM
+  whose address is not the network's removes no tap. `naos-net.sh` gives
+  the bridge an address of its own. `$NAOS_VMM` is before the
+  configuration's `vmm`.
+
+What is left unverified:
+
+- A `naosd` that is root. No test runs one outside a namespace, where
+  root has every capability, so the refusal to start a VMM is read and
+  not run.
+- A record that cannot be written at `create`. Nothing makes a write
+  fail, so that its directory is removed is read and not run.
+- The steps of `DEVELOPMENT.md` for installing the unit were not run as
+  written on a clean host. `just test-unit` runs the unit's settings as
+  a user's unit, and `tests/network.rs` the bridge and two guests.
+- A console that is followed for days. The file is not rotated, and a
+  follower that connects sends all of it first.
+- More than a few followers at once. Each is a task that wakes twenty
+  times a second.
 
 <!--docz:criteria:start-->
 #### Success Criteria
@@ -1013,30 +1085,30 @@ the code shows what belongs together.
 <!--docz:testing:start-->
 ## Testing Plan
 
-- [ ] **Unit tests with no VMM and no KVM**: the state table walked in
+- [x] **Unit tests with no VMM and no KVM**: the state table walked in
       full, the spec-to-definition mapping, the allocator, the store.
       These run everywhere, CI's MSRV job included
-- [ ] **A stand-in VMM**: a listener that answers the line protocol from
+- [x] **A stand-in VMM**: a listener that answers the line protocol from
       a script. Used for everything about a VMM that a real one will not
       do on request: answering slowly, never answering, ignoring
       `shutdown`, giving a wrong id, dropping a `watch`
-- [ ] **End to end with real guests**, in the manner of the existing
+- [x] **End to end with real guests**, in the manner of the existing
       `*_e2e.rs` tests: the three binaries built and run, with state in a
       temporary directory, skipping themselves without `/dev/kvm` or the
       test kernel
-- [ ] **Kill tests**: `naosd` killed at chosen points and at random
+- [x] **Kill tests**: `naosd` killed at chosen points and at random
       points of a request, repeated, with the two invariants checked each
       time: no process without a record, no `running` record without a
       process
-- [ ] **Network tests in a user namespace**, where the test has
+- [x] **Network tests in a user namespace**, where the test has
       `CAP_NET_ADMIN` over a network of its own, so that nothing needs
       `sudo`
-- [ ] **The OpenAPI document** compared with the committed file
-- [ ] **Deliberate breakages** of each phase's code, each applied alone,
+- [x] **The OpenAPI document** compared with the committed file
+- [x] **Deliberate breakages** of each phase's code, each applied alone,
       and the ones not caught written down
-- [ ] **Repeated runs** of every test that has a wait in it, before a
+- [x] **Repeated runs** of every test that has a wait in it, before a
       phase is called done
-- [ ] **The systemd unit** (Phase 4): in CI if the runner allows it, and
+- [x] **The systemd unit** (Phase 4): in CI if the runner allows it, and
       by hand, once, if it does not
 
 <!--docz:testing:end-->

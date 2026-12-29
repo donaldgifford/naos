@@ -8,19 +8,35 @@
 //!
 //! A call waits. `start` is answered when the guest is running or the
 //! start has failed, and another client sees `starting` meanwhile.
+//!
+//! Two routes are not JSON and do not end by themselves: a console that
+//! is followed, and the events. Each is fed by a task of its own through
+//! a channel that holds a few pieces. A client that does not take what
+//! it is sent, for as long as [`crate::vm::Limits::reader`], is dropped:
+//! its task ends, and with it the connection. Nothing else waits for it.
 
+use std::convert::Infallible;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::Duration;
 
+use axum::body::{Body, Bytes};
 use axum::extract::connect_info::Connected;
 use axum::extract::rejection::JsonRejection;
-use axum::extract::{ConnectInfo, Path, State};
+use axum::extract::{ConnectInfo, Path, RawQuery, State};
 use axum::http::StatusCode;
+use axum::http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::serve::IncomingStream;
 use axum::{Json, Router};
+use hyper::body::Frame;
 use naos_api::manager::{ApiError, CreateVm, ErrorCode, Host, Vm};
+use tokio::fs::File;
+use tokio::io::AsyncReadExt;
 use tokio::net::UnixListener;
+use tokio::sync::mpsc;
 use utoipa::OpenApi;
 
 use crate::manager::Manager;
@@ -87,6 +103,8 @@ pub fn router(manager: Arc<Manager>) -> Router {
         .route("/v1/vms/{name}/reboot", post(reboot))
         .route("/v1/vms/{name}/pause", post(pause))
         .route("/v1/vms/{name}/resume", post(resume))
+        .route("/v1/vms/{name}/console", get(console))
+        .route("/v1/events", get(events))
         .fallback(no_route)
         .method_not_allowed_fallback(no_route)
         .with_state(manager)
@@ -259,14 +277,205 @@ action!(
     "The VM, running"
 );
 
+/// The most of a console that is sent at a time.
+const PIECE: usize = 64 * 1024;
+
+/// How many pieces wait for a client to take them before the task that
+/// feeds it waits too.
+const WAITING: usize = 8;
+
+/// How often a console that is followed is looked at for more.
+const LOOK_AGAIN: Duration = Duration::from_millis(50);
+
+/// The body of an answer that is fed through a channel, a piece at a
+/// time, and ends when the feeding does.
+struct Fed(mpsc::Receiver<Bytes>);
+
+impl hyper::body::Body for Fed {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+        self.0
+            .poll_recv(context)
+            .map(|piece| piece.map(|piece| Ok(Frame::data(piece))))
+    }
+}
+
+/// Send a piece to a client. `false` if the client has gone, or did not
+/// take it within `limit`: it is then not sent anything more.
+async fn feed(to: &mpsc::Sender<Bytes>, piece: Bytes, limit: Duration) -> bool {
+    to.send_timeout(piece, limit).await.is_ok()
+}
+
+/// What a guest has printed on its console, in every run: the file, as
+/// it is. With `?follow=true` the answer does not end there: what is
+/// added to the file is sent as it is added, until the client goes away,
+/// the VM is deleted or `naosd` ends. A VM that was never started has an
+/// empty console, and following it waits for its first start.
+#[utoipa::path(
+    get,
+    path = "/v1/vms/{name}/console",
+    params(
+        ("name" = String, Path, description = "The VM's name"),
+        ("follow" = Option<bool>, Query, description = "Go on sending what is added to the console"),
+    ),
+    responses(
+        (status = 200, description = "The console, as the guest printed it", body = String, content_type = "text/plain"),
+        (status = 400, description = "The query is not one", body = ApiError),
+        (status = 404, description = "There is no such VM", body = ApiError),
+        (status = 500, description = "The console cannot be read", body = ApiError),
+    )
+)]
+async fn console(
+    State(manager): State<Arc<Manager>>,
+    Path(name): Path<String>,
+    RawQuery(query): RawQuery,
+) -> Result<Response, Refused> {
+    let vm = manager.get(&name).map_err(Refused)?;
+    let follow = match query.as_deref() {
+        None | Some("" | "follow=false") => false,
+        Some("follow=true") => true,
+        Some(other) => {
+            return Err(Refused(ApiError {
+                code: ErrorCode::Invalid,
+                message: format!("the query {other:?} is not follow=true or follow=false"),
+            }));
+        }
+    };
+    let path = manager.console_path(&name);
+    let file = match File::open(&path).await {
+        Ok(file) => Some(file),
+        // No guest of this VM has run yet.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => {
+            return Err(Refused(ApiError {
+                code: ErrorCode::Failed,
+                message: format!("Failed to open {}: {error}", path.display()),
+            }));
+        }
+    };
+    let (to, body) = mpsc::channel(WAITING);
+    tokio::spawn(send_console(manager, vm, file, follow, to));
+    let kind = [(CONTENT_TYPE, "text/plain; charset=utf-8")];
+    Ok((kind, Body::new(Fed(body))).into_response())
+}
+
+/// Feed a client the console of `vm`: what `file` holds, and with
+/// `follow` what is added to it after.
+async fn send_console(
+    manager: Arc<Manager>,
+    vm: Vm,
+    mut file: Option<File>,
+    follow: bool,
+    to: mpsc::Sender<Bytes>,
+) {
+    let limit = manager.limits().reader;
+    let mut ending = manager.ending();
+    let path = manager.console_path(&vm.name);
+    // Without `follow`, what the file held when it was asked for and no
+    // more: a guest that prints without end would make an answer that
+    // has none.
+    let mut left = match (&file, follow) {
+        (_, true) => u64::MAX,
+        (Some(file), false) => file.metadata().await.map_or(0, |file| file.len()),
+        (None, false) => 0,
+    };
+    let mut piece = vec![0; PIECE];
+    loop {
+        if file.is_none() {
+            file = File::open(&path).await.ok();
+        }
+        let most = usize::try_from(left).map_or(PIECE, |left| left.min(PIECE));
+        let read = match &mut file {
+            Some(file) if most > 0 => match file.read(&mut piece[..most]).await {
+                Ok(read) => read,
+                Err(_) => return,
+            },
+            _ => 0,
+        };
+        if read > 0 {
+            left = left.saturating_sub(read as u64);
+            if !feed(&to, Bytes::copy_from_slice(&piece[..read]), limit).await {
+                return;
+            }
+            continue;
+        }
+        if !follow {
+            return;
+        }
+        // Nothing more for now. A VM that was deleted has printed its
+        // last, and one of the same name that was made since is another.
+        if manager.get(&vm.name).map_or(true, |now| now.id != vm.id) {
+            return;
+        }
+        tokio::select! {
+            () = to.closed() => return,
+            _ = ending.wait_for(|ending| *ending) => return,
+            () = tokio::time::sleep(LOOK_AGAIN) => {}
+        }
+    }
+}
+
+/// Each change of a VM's state or status, from now on, as server-sent
+/// events. An event is named `vm`, and its data is the VM as it then is,
+/// as `GET /v1/vms/{name}` would give it. A client that connects is told
+/// of nothing that happened before: what every VM is now is asked for
+/// with `GET /v1/vms`. It does not end until the client goes away or
+/// `naosd` ends. A client that falls too far behind is dropped, and so
+/// knows that it missed something.
+#[utoipa::path(
+    get,
+    path = "/v1/events",
+    responses(
+        (status = 200, description = "The events: `event: vm`, and `data:` a Vm as JSON", body = String, content_type = "text/event-stream"),
+    )
+)]
+async fn events(State(manager): State<Arc<Manager>>) -> Response {
+    // Before the answer begins: what changes after the client has the
+    // answer's first line is not missed.
+    let mut changes = manager.events();
+    let limit = manager.limits().reader;
+    let mut ending = manager.ending();
+    let (to, body) = mpsc::channel(WAITING);
+    tokio::spawn(async move {
+        loop {
+            let change = tokio::select! {
+                () = to.closed() => return,
+                _ = ending.wait_for(|ending| *ending) => return,
+                change = changes.recv() => change,
+            };
+            // An error is a client that is too far behind.
+            let Ok(vm) = change else { return };
+            let Ok(data) = serde_json::to_string(&vm) else {
+                return;
+            };
+            let event = format!("event: vm\ndata: {data}\n\n");
+            if !feed(&to, Bytes::from(event), limit).await {
+                return;
+            }
+        }
+    });
+    let kind = [
+        (CONTENT_TYPE, "text/event-stream"),
+        (CACHE_CONTROL, "no-cache"),
+    ];
+    (kind, Body::new(Fed(body))).into_response()
+}
+
 /// The API, for the `OpenAPI` document.
 #[derive(OpenApi)]
 #[openapi(
     info(
         title = "naosd",
-        description = "The manager of a host's naos VMs. Every route is under /v1, every body is JSON, and every refusal has the body ApiError."
+        description = "The manager of a host's naos VMs. Every route is under /v1, and every refusal has the body ApiError. Every other body is JSON, but a console, which is text, and the events, which are server-sent events."
     ),
-    paths(host, list, create, show, delete, start, stop, reboot, pause, resume)
+    paths(
+        host, list, create, show, delete, start, stop, reboot, pause, resume, console, events
+    )
 )]
 struct ApiDoc;
 
@@ -308,9 +517,11 @@ mod tests {
         assert_eq!(
             paths,
             [
+                "/v1/events",
                 "/v1/host",
                 "/v1/vms",
                 "/v1/vms/{name}",
+                "/v1/vms/{name}/console",
                 "/v1/vms/{name}/pause",
                 "/v1/vms/{name}/reboot",
                 "/v1/vms/{name}/resume",

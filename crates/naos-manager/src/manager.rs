@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use anyhow::{Context, Result};
 use naos_api::manager::{ApiError, CreateVm, ErrorCode, Host, Vm, check_name};
 use naos_api::protocol::State;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
 use crate::net::Network;
@@ -41,7 +41,13 @@ pub struct Manager {
     shared: Arc<Shared>,
     host_id: String,
     vms: Vms,
+    /// Whether the manager is ending, for whoever follows something.
+    ending: watch::Sender<bool>,
 }
+
+/// How many changes wait for the slowest follower of the events. One
+/// that is further behind than this has missed some, and is dropped.
+const EVENTS_KEPT: usize = 256;
 
 impl std::fmt::Debug for Manager {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -105,9 +111,11 @@ impl Manager {
                 vmm,
                 limits,
                 network,
+                events: broadcast::channel(EVENTS_KEPT).0,
             }),
             host_id,
             vms: Vms::default(),
+            ending: watch::channel(false).0,
         };
         // Each VM is looked for by itself: one silent VMM does not keep
         // the others waiting behind it.
@@ -300,6 +308,40 @@ impl Manager {
             .await
             .map_err(|_| no_such_vm(name))?;
         answer.await.unwrap_or_else(|_| Err(no_such_vm(name)))
+    }
+
+    /// Each change of a VM's state or status from now on, as the VM then
+    /// is. What happened before is not kept. A receiver that falls
+    /// behind is told so, and has missed changes.
+    #[must_use]
+    pub fn events(&self) -> broadcast::Receiver<Vm> {
+        self.shared.events.subscribe()
+    }
+
+    /// Where the console of the VM called `name` is written.
+    #[must_use]
+    pub fn console_path(&self, name: &str) -> PathBuf {
+        self.shared.store.paths().console(name)
+    }
+
+    /// How long things are waited for.
+    #[must_use]
+    pub fn limits(&self) -> Limits {
+        self.shared.limits
+    }
+
+    /// Whether the manager is ending: `true` once
+    /// [`Manager::end_following`] was called.
+    #[must_use]
+    pub fn ending(&self) -> watch::Receiver<bool> {
+        self.ending.subscribe()
+    }
+
+    /// Tell whoever follows a console or the events that it is over. A
+    /// connection that follows never ends by itself, and a server that
+    /// waits for its connections would wait for ever.
+    pub fn end_following(&self) {
+        self.ending.send_replace(true);
     }
 
     /// This host.

@@ -722,10 +722,26 @@ web   running  128 MiB
 ```
 
 The commands are `create`, `start`, `stop` (and `stop --all`), `reboot`,
-`pause`, `resume`, `rm`, `ls`, `info` and `host`. Each is one request, and waits for it: `naos start`
-returns when the guest is running or the start has failed. `--json` prints
-what the API answered. A request that is refused prints the reason and exits
-with 1.
+`pause`, `resume`, `rm`, `ls`, `info`, `logs` and `host`. Each is one
+request, and waits for it: `naos start` returns when the guest is running or
+the start has failed. `--json` prints what the API answered. A request that
+is refused prints the reason and exits with 1.
+
+A VM is in one state, and each command is allowed in some of them:
+
+| State | Means | Allowed |
+| --- | --- | --- |
+| `created` | Recorded, and never started, or its last start failed | `start`, `rm` |
+| `starting` | Its VMM is being started | |
+| `running` | The guest runs | `stop`, `reboot`, `pause` |
+| `paused` | The guest is held where it was | `stop`, `reboot`, `resume` |
+| `stopping` | Its VMM is being ended | |
+| `stopped` | It ran, and has no VMM now | `start`, `rm` |
+
+Beside the state is a status: nothing, or `error` with a message that says
+what went wrong, which `ls` shows in its last column. `creating`, `deleting`
+and `deleted` are states too, and last no longer than the request that
+makes them. `ls`, `info` and `logs` are always allowed.
 
 Things to know:
 
@@ -772,6 +788,38 @@ Things to know:
 - `vmm.pid` beside a VMM's socket holds its pid and its start time. It is for
   the VMM that does not answer, which cannot say who it is.
 - A second `naosd` on the same state directory refuses to start.
+
+### Following a VM
+
+`naos logs web` prints what the guest has printed, which is the file
+`console.log`: every run of the VM, one after the other. `naos logs -f web`
+goes on printing as the guest does, until it is interrupted, the VM is
+removed or `naosd` ends. It can be started before the VM is, and it goes on
+through a reboot and through a stop and a start.
+
+Every change of a VM's state or status is an event, and `/v1/events` sends
+them as they happen, as server-sent events:
+
+```bash
+curl -N --unix-socket "$XDG_RUNTIME_DIR/naos/naosd.sock" http://localhost/v1/events
+```
+
+```text
+event: vm
+data: {"id":"…","name":"web","state":"starting","status":"none",…}
+
+event: vm
+data: {"id":"…","name":"web","state":"running","status":"none",…}
+```
+
+Each is the whole VM, as `naos info --json` prints it. A client is sent
+what happens after it connects and nothing from before, so one that wants
+to miss nothing connects first and asks for the VMs after. A client of
+either that stops reading for thirty seconds is dropped: nothing in `naosd`
+waits for a reader. A client of the events that falls 256 events behind is
+dropped as well, and connects again.
+
+### The API
 
 The API is plain HTTP and JSON, so `curl` speaks it:
 
@@ -854,9 +902,52 @@ which is what CI does.
 `dist/naosd.service` is an example unit: `naosd` as its own user, with its
 state in `/var/lib/naos`, its sockets in `/run/naos`, and `CAP_NET_ADMIN`
 for the taps of VMs that have network cards. `dist/naosd.toml` is an
-example of its configuration, `/etc/naos/naosd.toml`. Two of the unit's
-settings
-are what lets a guest run through `systemctl restart naosd`:
+example of its configuration, `/etc/naos/naosd.toml`.
+
+From nothing to two VMs that reach each other, as root where it says
+`sudo`:
+
+```bash
+just build --release
+sudo install -m 0755 target/release/naosd target/release/naos \
+    target/release/naos-linux /usr/local/bin/
+sudo useradd --system --user-group --groups kvm --shell /usr/sbin/nologin naos
+sudo install -D -m 0644 dist/naosd.toml /etc/naos/naosd.toml
+sudo install -m 0644 dist/naosd.service /etc/systemd/system/
+sudo scripts/naos-net.sh bridge          # naos0, at 10.0.16.1/24
+sudo systemctl daemon-reload
+sudo systemctl enable --now naosd
+sudo usermod --append --groups naos "$USER"   # and log in again
+```
+
+The kernel and the initramfs must be where the user `naos` can read them,
+which a home directory often is not:
+
+```bash
+sudo install -D -m 0644 -t /srv/naos testdata/vmlinux testdata/initramfs.cpio.gz
+naos create a --kernel /srv/naos/vmlinux --initramfs /srv/naos/initramfs.cpio.gz --net
+naos create b --kernel /srv/naos/vmlinux --initramfs /srv/naos/initramfs.cpio.gz --net
+naos start a
+naos start b
+naos ls                                  # a at 10.0.16.2, b at 10.0.16.3
+ssh -i testdata/ssh-test-key root@10.0.16.2 ping -c 1 10.0.16.3
+```
+
+The bridge is not kept across a reboot of the host: make it again before
+`naosd` starts, or have the host's own network configuration make it.
+`naosd` does not start without the bridge its configuration names.
+
+**What a person in the group `naos` can do.** Everything the manager can:
+there are no credentials on the socket, and the group is the only gate.
+That is to create, start, stop and remove any VM, and to read any VM's
+console. A VM's kernel, initramfs and disk are opened by a VMM that runs as
+the user `naos`, so such a person can boot, and so read and write, any
+file that user can. They cannot become `naos` or root through the API: a
+VMM is given no capability, and `naosd` runs no command a request names.
+Treat membership as you would a login as the user `naos`.
+
+Two of the unit's settings are what lets a guest run through
+`systemctl restart naosd`:
 
 - `KillMode=process`. systemd otherwise kills everything a unit started when
   the unit stops, and that is every VMM.

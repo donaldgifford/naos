@@ -120,6 +120,18 @@ the milestone ladder of ADR-0002: an interactive serial console, a disk
 reached through by SSH. The designs and plans are under `docs/design/` and
 `docs/impl/`.
 
+As of 2026-12-29 there is a second layer above it, which this ladder did not
+name. A VMM is one VM in one process and needs nothing else (ADR-0011). The
+manager, `naosd` in `crates/naos-manager`, is for a host with several: it keeps
+a record of each VM, runs one `naos-linux` for each that is started, gives each
+its tap and address, and serves an HTTP and JSON API on a Unix socket, of which
+`naos` is the command-line client (DESIGN-0007). A VM does not depend on it:
+`naosd` can end, or be killed, and every guest goes on, and the next `naosd`
+finds each VMM again. What the VMM and the manager say to each other, and the
+types of the manager's API, are in a third crate, `naos-api`, which both use
+and from which the OpenAPI document is made. Joining hosts together is later
+work, and is the manager's (ADR-0012, proposed).
+
 **Stage 2: naos-macos.** A minimum viable hypervisor targeting macOS hosts with
 Hypervisor.framework and aarch64 guests (on Apple Silicon). Parallel to
 naos-linux in philosophy and scope — boots an aarch64 Linux kernel to dmesg and
@@ -154,17 +166,25 @@ naos/
 ├── Cargo.toml              # workspace manifest
 ├── ARCHITECTURE.md         # this document
 ├── DEVELOPMENT.md          # dev environment setup
-├── docs/decisions/         # design docs, ADRs, RFCs (managed via docz CLI)
+├── docs/                   # ADRs, designs, plans, investigations (docz CLI)
+├── openapi/naosd.json      # the manager's API, made from the Rust types
+├── dist/                   # an example systemd unit and configuration
 └── crates/
-    └── naos-linux/          # stage 1: KVM + x86_64 hypervisor (current focus)
-    # crates/naos-macos/     # stage 2: added when stage 1 is complete
+    ├── naos-api/            # what naos programs say to each other
+    ├── naos-linux/          # stage 1: the VMM, KVM + x86_64
+    ├── naos-manager/        # naosd, the manager of a host's VMs, and naos
+    └── naos-macos/          # stage 2: a placeholder until stage 1 is complete
     # crates/naos-vmm/       # stage 3: extracted from stages 1 and 2
 ```
 
-The `naos-macos` and `naos-vmm` crates are deliberately absent from the
-workspace until the work on them actually begins. Placeholder crates tend to
-accumulate speculative code and create the false impression that something
-exists when it does not.
+The dependencies go one way. `naos-api` depends on neither program. The VMM
+uses it for a VM's definition and for its control socket, and the manager for
+those and for its own API. The manager runs the VMM as a program and does not
+link it, so a VMM stays usable with no manager.
+
+The `naos-vmm` crate is deliberately absent from the workspace until the work
+on it actually begins. Placeholder crates tend to accumulate speculative code
+and create the false impression that something exists when it does not.
 
 ## Naming conventions
 
@@ -261,6 +281,10 @@ will eventually force. They are listed here so they are not forgotten.
 - **API surface.** Firecracker exposes an HTTP API over a Unix socket. Cloud
   Hypervisor has its own. naos has none yet. The right answer depends on how
   naos is used, which we do not know yet.
+  ADR-0007 and DESIGN-0007 give the answer, in two layers: a VMM has a
+  control socket that speaks JSON lines, and the manager has an HTTP and JSON
+  API whose types are written once in Rust, with the OpenAPI document made
+  from them.
 - **Jailer and sandboxing.** The MVP runs naos as a normal user process. A real
   platform needs a jailer (seccomp, namespaces, chroot) to run untrusted guest
   kernels safely. This is a real concern but not a foundational one — it gets
