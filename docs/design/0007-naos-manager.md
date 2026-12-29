@@ -569,6 +569,21 @@ can be added without changing what a single host does:
 A host owns its VMs and is the only place their records are kept. That
 does not change when it is joined to others.
 
+What joining will use is decided in
+[[0012-federated-hosts-before-a-replicated-cluster]] and built later.
+None of it is in this design's code, and all of it will be in `naosd`:
+
+| Stage | Adds | Mechanism |
+| --- | --- | --- |
+| One host (this design) | Nothing | Neither |
+| Hosts joined | Who is in, and who is alive | SWIM gossip, begun by a `join` with a token. Managers talk over TLS with certificates on both sides |
+| VMs that move (perhaps) | One agreed record of who owns each VM | Raft among three or five hosts, beside the gossip |
+
+What that asks of this design is small. The manager's parts are kept
+apart (the store, the VMM client, the API) so that a membership part can
+be added beside them. And nothing here assumes that the VMs a manager
+lists are all its own.
+
 <!--docz:detailed-design:end-->
 
 <!--docz:api-changes:start-->

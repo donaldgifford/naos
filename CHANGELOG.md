@@ -124,6 +124,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - The rest of the answers to the manager's design
 - Answers to ADR-0012, and that joining hosts is the manager's alone
 - SWIM for membership and Raft for consensus, in ADR-0012
+- Name the gossip and consensus the manager's design leaves room for
 
 ### Testing
 
