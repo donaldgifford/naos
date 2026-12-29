@@ -776,6 +776,14 @@ What the tests are:
   processors. The manager does not wait for an answer to `watch` when it
   adopts. The tests now wait for the request. One upper bound on a time
   was 250 ms from what it must exceed, and is now seconds from it.
+- CI's Coverage job also found a fault in the manager. A VMM that ends
+  at once can be gone before its start time is read for the pid file,
+  and the start then failed with "The VMM ended as it was started" in
+  place of what the VMM had said. A VMM with no start time is now left
+  to the next step, which finds that it has ended and gives its reason.
+  No test can make that happen every time. It was checked once by making
+  the manager wait 50 ms before the read: the test of a VMM that ends at
+  once then fails without the change and passes with it.
 - Two races were found in Phase 3's stand-in tests and fixed there. The
   stand-in made its socket again whenever it was missing, and could make
   one in a directory the manager was removing. And a test passed only if

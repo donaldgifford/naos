@@ -394,10 +394,13 @@ impl Task {
         // At once, with nothing waited for in between: a manager that is
         // killed from here on leaves a VMM that the next one can find
         // even if it never answers.
-        let written = PidFile::of(process.pid())
-            .context("The VMM ended as it was started")
-            .and_then(|named| named.write(&paths.vmm_pid(name)));
-        if let Err(error) = written {
+        //
+        // A VMM that has ended already has no start time to write. That
+        // is no failure of this step: it is found below, where what the
+        // VMM said as it went is the reason.
+        if let Some(named) = PidFile::of(process.pid())
+            && let Err(error) = named.write(&paths.vmm_pid(name))
+        {
             process.kill().await;
             return Err(error);
         }
