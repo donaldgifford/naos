@@ -700,6 +700,79 @@ finds when it comes back is right.
   written in this plan
 
 <!--docz:criteria:end-->
+
+#### Notes
+
+What was built, where a task leaves it open:
+
+- A VMM's process is a pidfd, and with it the child if this manager
+  started it. Waiting is the pidfd becoming readable, and a signal is
+  `pidfd_send_signal`: a pid is not used to signal anything.
+- `vmm.pid` is two numbers on a line, the pid and the start time, in the
+  VM's runtime directory. It is written straight after the process is
+  started, with nothing waited for in between.
+- That still leaves a moment in which a killed manager has started a VMM
+  and written nothing. The next manager closes it: a VM whose record says
+  it had a process, whose socket is silent and which has no pid file, is
+  looked for among the running processes by what its VMM was started
+  with, `--id` and `--api-socket`.
+- A VMM that is running and does not answer is asked again until the time
+  for an answer is up, 10 seconds, before it is called silent. One that
+  was started a moment before the last manager was killed has not made
+  its socket yet, and is adopted when it has.
+- Every VM is settled before the API's socket is made, each by itself, so
+  a client never sees a VM that is still being found. A silent VMM costs
+  the start of `naosd` those 10 seconds, once.
+- A silent VMM's VM keeps the state its record had, with status `error`
+  and "the VMM is not answering". `stop` ends it by signal. Nothing else
+  can be asked of it, and it is not asked to tell again.
+- What answers with another id leaves the VM `stopped` with status
+  `error`, and nothing of it is removed.
+- A VMM of another protocol is asked `info` once and never `watch`. Its
+  VM has status `error` and says which protocol, and `pause`, `resume`
+  and `reboot` are refused with `409`.
+- A VM whose record said `stopping` and whose VMM is gone is `stopped`
+  with status `none`: it was being stopped, and is.
+- The ladder gives each rung the same time, 10 seconds. A VMM that did
+  not take `shutdown` is not waited for to obey it: the first `SIGTERM`
+  follows at once.
+- `naos stop --all` is the client asking for each VM in turn. It tries
+  them all, and ends with an error if any could not be stopped.
+- `RuntimeDirectoryPreserve=yes` is in the unit beside `KillMode=process`.
+  Without it systemd removes `/run/naos` when the unit stops, and every
+  VMM's socket with it. The plan did not have it. The unit's test found
+  it.
+
+What the tests are:
+
+- `tests/survive.rs`, with real guests. Three of its tests kill `naosd`
+  a hundred times each inside one test: with `SIGKILL` under one guest,
+  with `SIGTERM` and `SIGINT` under two, and with `SIGKILL` in the middle
+  of a start, a little later each time. A guest's clock is read from its
+  console, so that a guest that was started again, or held up, shows.
+- "Within a second" for a guest that halts is counted from when its VMM
+  says the VM has stopped. A guest takes longer than that to halt after
+  it says it will, and that time is not the manager's.
+- Against the stand-in: the second, third and fourth rungs of the ladder
+  with a process that ignores the ones below, a silent VMM found by its
+  pid file and one found by its arguments, another id, another protocol,
+  a pid that is now another process, a guest that halted with no
+  manager.
+- Broken on purpose, one at a time, and caught: a VMM killed when its
+  handle is dropped, no pid file, any id adopted, any start time
+  believed, no search by arguments, a silent VMM not waited for, one
+  `SIGTERM`, no `SIGKILL`, no `shutdown`, waiting after a `shutdown` that
+  was not taken, `pause` allowed on another protocol, another protocol
+  watched, a gone VMM's files kept, an adopted VMM's end called known,
+  the stat line read from its first bracket, a zombie called alive, a
+  `stopping` VM with no VMM called an error, a paused VMM adopted as
+  running, another VM's VMM's files removed. And in the unit:
+  `KillMode=control-group`, and `RuntimeDirectoryPreserve=no`.
+- Two races were found in Phase 3's stand-in tests and fixed there. The
+  stand-in made its socket again whenever it was missing, and could make
+  one in a directory the manager was removing. And a test passed only if
+  one thread was faster than another, which CI's Coverage job showed.
+
 <!--docz:phase:end-->
 
 ---
