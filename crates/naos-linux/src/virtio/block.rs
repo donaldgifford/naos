@@ -41,6 +41,7 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
+pub use naos_api::{CacheMode, EngineKind};
 use virtio_bindings::virtio_blk::VIRTIO_BLK_F_FLUSH;
 use virtio_bindings::virtio_ids::VIRTIO_ID_BLOCK;
 use virtio_queue::{Queue, Reader, Writer};
@@ -70,52 +71,6 @@ struct Running {
     mem: Arc<GuestMemoryMmap>,
     queue: Queue,
     interrupt: Interrupt,
-}
-
-/// How a disk serves its requests.
-///
-/// A definition file spells these as the flag does: `uring` and `sync`.
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    Default,
-    PartialEq,
-    Eq,
-    clap::ValueEnum,
-    serde::Serialize,
-    serde::Deserialize,
-)]
-#[serde(rename_all = "lowercase")]
-pub enum EngineKind {
-    /// Through `io_uring`, without waiting for each request.
-    #[default]
-    Uring,
-    /// One request at a time, each one waited for.
-    Sync,
-}
-
-/// Whether the host keeps its own copy of the image's data in memory.
-///
-/// A definition file spells these as the flag does: `buffered` and `direct`.
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    Default,
-    PartialEq,
-    Eq,
-    clap::ValueEnum,
-    serde::Serialize,
-    serde::Deserialize,
-)]
-#[serde(rename_all = "lowercase")]
-pub enum CacheMode {
-    /// It does: reads and writes go through the host's page cache.
-    #[default]
-    Buffered,
-    /// It does not: they go straight to the storage (`O_DIRECT`).
-    Direct,
 }
 
 enum Engine {

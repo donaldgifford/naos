@@ -35,7 +35,7 @@ use vmm_sys_util::epoll::{ControlOperation, Epoll, EpollEvent, EventSet};
 use vmm_sys_util::eventfd::EventFd;
 
 use crate::api::{Api, Call, Report};
-use crate::config::VmConfig;
+use crate::config::{self, VmConfig};
 use crate::protocol::{self, Info, Request, RequestLine, Response, Rule, State, Status};
 use crate::signals;
 use crate::term::RawTermGuard;
@@ -297,7 +297,7 @@ impl Control {
         let Slot::Created(config) = &self.slot else {
             bail!("there is no VM to start");
         };
-        let mut devices = config.devices()?;
+        let mut devices = config::devices(config)?;
         if self.test_device {
             devices.push(Box::new(TestDevice::default()));
         }

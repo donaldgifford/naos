@@ -61,6 +61,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - *(naos-linux)* Run the vCPU on its own thread
 - Let a virtio device say how much of a request it wrote
 - Let a device watch any descriptor, edge-triggered
+- A VM's definition and the control protocol move to naos-api
 
 ### Documentation
 

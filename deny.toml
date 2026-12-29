@@ -25,6 +25,9 @@ ignore = true
 [bans]
 multiple-versions = "warn" # flag duplicate versions in the tree
 wildcards = "deny"         # no wildcard version specs
+# A crate of this workspace is named by its path, with no version. None of
+# them is published, which is what makes that allowed.
+allow-wildcard-paths = true
 highlight = "all"
 
 [sources]

@@ -147,6 +147,11 @@ impl State {
     /// One thing is not decided here: whether a one-shot VMM has already
     /// had its VM. That is a count and not a state, and the one function
     /// that creates a VM checks it (`Control::create`).
+    ///
+    /// # Errors
+    ///
+    /// The request is not allowed in this state under this rule. The
+    /// error is the reason, as a client is told it.
     pub fn after(self, request: Request, rule: Rule) -> Result<Self, &'static str> {
         const NO_VM: &str = "there is no VM";
         const NOT_STARTED: &str = "the VM has not been started";
@@ -201,6 +206,12 @@ impl State {
 ///
 /// A `create` comes back with a definition that has passed its own
 /// checks, and any other request with none.
+///
+/// # Errors
+///
+/// The line is not a request: not JSON, a request naos does not know, or
+/// a definition that is missing or not valid. The error is what the
+/// client is told.
 pub fn parse(line: &[u8]) -> Result<RequestLine, String> {
     // Through a map first: read straight into the struct, a JSON array of
     // the fields' values would be taken for one too.
@@ -221,6 +232,7 @@ pub fn parse(line: &[u8]) -> Result<RequestLine, String> {
 }
 
 /// A response as the line to send, with its newline.
+#[must_use]
 pub fn line(response: &Response) -> Vec<u8> {
     // Serializing these types cannot fail: every map key is a string.
     let mut line = serde_json::to_vec(response).unwrap_or_else(|_| b"{\"error\":\"\"}".to_vec());
@@ -229,6 +241,7 @@ pub fn line(response: &Response) -> Vec<u8> {
 }
 
 /// A request as the line to send, with its newline.
+#[must_use]
 pub fn request_line(request: &RequestLine) -> Vec<u8> {
     let mut line = serde_json::to_vec(request).unwrap_or_default();
     line.push(b'\n');
@@ -259,6 +272,11 @@ impl Lines {
     /// Fails when there is more than [`MAX_LINE`] with no newline in it,
     /// and again on every later call: what follows cannot be told from the
     /// rest of that line.
+    ///
+    /// # Errors
+    ///
+    /// [`TooLong`], when more than [`MAX_LINE`] bytes have come with no
+    /// end of line.
     pub fn next_line(&mut self) -> Result<Option<Vec<u8>>, TooLong> {
         let Some(end) = self.partial.iter().position(|byte| *byte == b'\n') else {
             return if self.partial.len() > MAX_LINE {

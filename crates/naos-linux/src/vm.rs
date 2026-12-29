@@ -21,7 +21,7 @@ use kvm_ioctls::{Kvm, VcpuFd, VmFd};
 use vm_memory::{Address, GuestMemoryMmap};
 use vmm_sys_util::eventfd::EventFd;
 
-use crate::config::VmConfig;
+use crate::config::{self, VmConfig};
 use crate::event_loop::{LoopControl, Subscriber};
 use crate::mmio::MmioBus;
 use crate::serial::SerialDevice;
@@ -159,8 +159,8 @@ impl Vm {
         boot::write_boot_params(&guest_mem, cmdline, mem_bytes, initramfs)?;
 
         // --- Step 8: Create the serial device ---
-        let serial_dev =
-            serial::create(config.console.open()?).context("Failed to create serial device")?;
+        let serial_dev = serial::create(config::open_console(&config.console)?)
+            .context("Failed to create serial device")?;
         serial::register_irq(&vm, &serial_dev)?;
 
         // --- Step 8b: Create the virtio devices ---
