@@ -9,8 +9,9 @@ repository.workspace = true
 publish = false
 
 [features]
-# clap: the two disk settings are also flags of the VMM, which turns this
-# on to have them parse as flags. Nothing else needs it.
+# clap: the disk settings and the names of the requests are also words on
+# the VMM's command line, and it turns this on to have them parse there.
+# Nothing else needs it.
 clap = ["dep:clap"]
 # openapi: the types can describe themselves for an OpenAPI document. The
 # manager turns this on. The VMM does not, and so gains no dependency.
@@ -24,6 +25,11 @@ serde_json.workspace = true
 # utoipa: makes an OpenAPI schema from a type. `preserve_order` keeps the
 # document the same from run to run, so that it can be compared with a file.
 utoipa = { version = "6.0.0", features = ["preserve_order"], optional = true }
+
+[dev-dependencies]
+# The tests go through the requests by their command-line names, with or
+# without the feature.
+clap = { version = "4.6.1", features = ["derive"] }
 
 [lints]
 workspace = true

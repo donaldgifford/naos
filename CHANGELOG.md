@@ -55,6 +55,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Naos-net.sh touches only taps, and a tap has one address
 - A private socket from its first moment, and a second signal kills
 - A VM that fails leaves a reusable naos with a stopped VM, not dead
+- Naos-api builds with no feature on
 
 ### Refactor
 

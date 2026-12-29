@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 ///
 /// A definition file spells these as the flag does: `uring` and `sync`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
+#[cfg_attr(any(test, feature = "clap"), derive(clap::ValueEnum))]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum EngineKind {
@@ -21,7 +21,7 @@ pub enum EngineKind {
 ///
 /// A definition file spells these as the flag does: `buffered` and `direct`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(feature = "clap", derive(clap::ValueEnum))]
+#[cfg_attr(any(test, feature = "clap"), derive(clap::ValueEnum))]
 #[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum CacheMode {

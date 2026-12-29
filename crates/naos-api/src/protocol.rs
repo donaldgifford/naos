@@ -19,7 +19,8 @@ use crate::config::VmConfig;
 pub const MAX_LINE: usize = 64 * 1024;
 
 /// What a client may ask for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(any(test, feature = "clap"), derive(clap::ValueEnum))]
 #[serde(rename_all = "lowercase")]
 pub enum Request {
     /// The VM's state and its definition.

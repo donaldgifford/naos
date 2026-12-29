@@ -59,10 +59,14 @@ fmt-check:
     cargo fmt --all -- --check
     RUST_LOG=warn taplo fmt --check
 
+# The second line is naos-api with no feature on, which is how nothing else
+# builds it: the VMM turns on `clap`, and the first line turns on all of them.
+
 # Lint with clippy, warnings as errors
 [group('lint')]
 clippy:
     cargo clippy {{ packages }} --all-features --all-targets -- -D warnings
+    cargo clippy -p naos-api --all-targets -- -D warnings
 
 # Check dependencies for advisories, licences, and sources
 [group('lint')]

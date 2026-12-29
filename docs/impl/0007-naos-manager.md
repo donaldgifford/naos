@@ -284,6 +284,12 @@ What was built, where it is not what a task says word for word:
   `#[must_use]` and an `# Errors` section on what is public. Those were
   added. Its errors are still `anyhow`, as they were in `naos-linux`:
   every one is text for a person, and nothing matches on them.
+- `Request` derives `clap::ValueEnum` too, for `ctl`, and so that derive
+  is behind the `clap` feature with the two the task names. It was first
+  left as it was, and `naos-api` then did not build with no feature on.
+  Nothing showed it, because every check turned every feature on. `just
+  clippy` now also builds `naos-api` with none, and was seen to fail with
+  the derive put back.
 - `cargo deny` refused a path dependency with no version. `deny.toml` now
   allows one between crates that are not published.
 
