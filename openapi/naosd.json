@@ -1,0 +1,795 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "naosd",
+    "description": "The manager of a host's naos VMs. Every route is under /v1, every body is JSON, and every refusal has the body ApiError.",
+    "license": {
+      "name": "Apache-2.0",
+      "identifier": "Apache-2.0"
+    },
+    "version": "0.1.0"
+  },
+  "paths": {
+    "/v1/host": {
+      "get": {
+        "tags": [],
+        "summary": "This host.",
+        "operationId": "host",
+        "responses": {
+          "200": {
+            "description": "The host",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Host"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/vms": {
+      "get": {
+        "tags": [],
+        "summary": "Every VM, in the order of their names.",
+        "operationId": "list",
+        "responses": {
+          "200": {
+            "description": "Every VM",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "$ref": "#/components/schemas/Vm"
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "post": {
+        "tags": [],
+        "summary": "Record a VM, from a name and a spec. It is `created`, and not started.",
+        "operationId": "create",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateVm"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "description": "The VM, created",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Vm"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The body, the name or the spec is not valid",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "A VM has the name",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/vms/{name}": {
+      "get": {
+        "tags": [],
+        "summary": "The VM called `name`.",
+        "operationId": "show",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "description": "The VM's name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The VM",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Vm"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "There is no such VM",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "delete": {
+        "tags": [],
+        "summary": "Forget a VM that is `created` or `stopped`. The answer is the VM,\n`deleted`.",
+        "operationId": "delete",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "description": "The VM's name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The VM, deleted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Vm"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "There is no such VM",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The VM's state does not allow it",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/vms/{name}/pause": {
+      "post": {
+        "tags": [],
+        "summary": "Stop the guest of a `running` VM where it is.",
+        "operationId": "pause",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "description": "The VM's name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The VM, paused",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Vm"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "There is no such VM",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The VM's state does not allow it",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "It was tried, and failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/vms/{name}/reboot": {
+      "post": {
+        "tags": [],
+        "summary": "Stop the guest and start it again, in the same VMM.",
+        "operationId": "reboot",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "description": "The VM's name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The VM, running again",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Vm"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "There is no such VM",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The VM's state does not allow it",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "It was tried, and failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/vms/{name}/resume": {
+      "post": {
+        "tags": [],
+        "summary": "Let the guest of a `paused` VM go on.",
+        "operationId": "resume",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "description": "The VM's name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The VM, running",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Vm"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "There is no such VM",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The VM's state does not allow it",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "It was tried, and failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/vms/{name}/start": {
+      "post": {
+        "tags": [],
+        "summary": "Start a VMM for a VM that is `created` or `stopped`. Answered when\nthe guest is running, or the start has failed.",
+        "operationId": "start",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "description": "The VM's name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The VM, running",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Vm"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "There is no such VM",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The VM's state does not allow it",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "It was tried, and failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/vms/{name}/stop": {
+      "post": {
+        "tags": [],
+        "summary": "End the VMM of a VM that is `running` or `paused`.",
+        "operationId": "stop",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "description": "The VM's name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The VM, stopped",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Vm"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "There is no such VM",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "The VM's state does not allow it",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "It was tried, and failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "ApiError": {
+        "type": "object",
+        "description": "Why a request was refused: the body of every answer that is not a\nsuccess.",
+        "required": [
+          "code",
+          "message"
+        ],
+        "properties": {
+          "code": {
+            "$ref": "#/components/schemas/ErrorCode",
+            "description": "Which kind of refusal, for a program to test."
+          },
+          "message": {
+            "type": "string",
+            "description": "The reason, for a person to read."
+          }
+        }
+      },
+      "CacheMode": {
+        "type": "string",
+        "description": "Whether the host keeps its own copy of the image's data in memory.\n\nA definition file spells these as the flag does: `buffered` and `direct`.",
+        "enum": [
+          "buffered",
+          "direct"
+        ]
+      },
+      "CreateVm": {
+        "type": "object",
+        "description": "The body of `POST /v1/vms`: a name for a new VM, and what it is.",
+        "required": [
+          "name",
+          "spec"
+        ],
+        "properties": {
+          "name": {
+            "type": "string",
+            "description": "What the VM is called: lower-case letters, digits and hyphens,\nforty characters at most. No other VM on the host has it, and it\ndoes not change."
+          },
+          "spec": {
+            "$ref": "#/components/schemas/VmSpec",
+            "description": "What the VM is."
+          }
+        },
+        "additionalProperties": false
+      },
+      "DriveConfig": {
+        "type": "object",
+        "description": "A disk: a raw image, and how its requests are served.",
+        "required": [
+          "path"
+        ],
+        "properties": {
+          "path": {
+            "type": "string",
+            "description": "Path to the raw disk image. The guest's writes go to it."
+          },
+          "engine": {
+            "$ref": "#/components/schemas/EngineKind",
+            "description": "How the disk's requests are served."
+          },
+          "cache": {
+            "$ref": "#/components/schemas/CacheMode",
+            "description": "Whether the host caches the disk's data."
+          }
+        },
+        "additionalProperties": false
+      },
+      "EngineKind": {
+        "type": "string",
+        "description": "How a disk serves its requests.\n\nA definition file spells these as the flag does: `uring` and `sync`.",
+        "enum": [
+          "uring",
+          "sync"
+        ]
+      },
+      "ErrorCode": {
+        "type": "string",
+        "description": "The kinds of refusal. Each goes with one HTTP status.",
+        "enum": [
+          "not_found",
+          "name_taken",
+          "wrong_state",
+          "invalid",
+          "failed"
+        ]
+      },
+      "Host": {
+        "type": "object",
+        "description": "The host a manager runs on.",
+        "required": [
+          "id",
+          "name",
+          "version",
+          "memory_mib",
+          "memory_given_mib",
+          "cpus",
+          "vms"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Made once, when the manager first ran on this host."
+          },
+          "name": {
+            "type": "string",
+            "description": "The host's name."
+          },
+          "version": {
+            "type": "string",
+            "description": "The manager's version."
+          },
+          "memory_mib": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The host's memory, in MiB.",
+            "minimum": 0
+          },
+          "memory_given_mib": {
+            "type": "integer",
+            "format": "int64",
+            "description": "The memory of every VM that has a process, in MiB. It may be more\nthan the host has: nothing is refused for it.",
+            "minimum": 0
+          },
+          "cpus": {
+            "type": "integer",
+            "format": "int32",
+            "description": "How many CPUs the host has.",
+            "minimum": 0
+          },
+          "vms": {
+            "type": "integer",
+            "format": "int32",
+            "description": "How many VMs there are, in any state.",
+            "minimum": 0
+          }
+        }
+      },
+      "NetworkSpec": {
+        "type": "object",
+        "description": "What a client may say about a VM's network card. The tap and the\naddress are the manager's to choose.",
+        "properties": {
+          "mac": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The card's MAC address. Without one the manager makes it.",
+            "example": "02:00:00:12:34:56"
+          }
+        },
+        "additionalProperties": false
+      },
+      "State": {
+        "type": "string",
+        "description": "What a VM is doing.\n\nThe states whose names end in `-ing` are a request under way, and each\nleads to the state named after it. The control thread does one thing at\na time, so only `info`, which the API thread answers, can see one.",
+        "enum": [
+          "empty",
+          "creating",
+          "created",
+          "starting",
+          "running",
+          "paused",
+          "stopping",
+          "stopped",
+          "deleting",
+          "deleted"
+        ]
+      },
+      "Status": {
+        "type": "string",
+        "description": "How the last thing asked of a VM went.",
+        "enum": [
+          "none",
+          "error"
+        ]
+      },
+      "Vm": {
+        "type": "object",
+        "description": "A VM, as the manager knows it.",
+        "required": [
+          "id",
+          "name",
+          "host",
+          "spec",
+          "state",
+          "status",
+          "status_message",
+          "created",
+          "state_changed"
+        ],
+        "properties": {
+          "id": {
+            "type": "string",
+            "description": "Made by the manager when the VM was created. It is shown, and\nnothing is asked for by it."
+          },
+          "name": {
+            "type": "string",
+            "description": "What the VM is called, and what every request takes."
+          },
+          "host": {
+            "type": "string",
+            "description": "The name of the host the VM is on."
+          },
+          "spec": {
+            "$ref": "#/components/schemas/VmSpec",
+            "description": "What the VM is."
+          },
+          "state": {
+            "$ref": "#/components/schemas/State",
+            "description": "What the VM is doing. A VM that is `created` or `stopped` has no\nprocess."
+          },
+          "status": {
+            "$ref": "#/components/schemas/Status",
+            "description": "Whether the last thing asked of the VM failed."
+          },
+          "status_message": {
+            "type": "string",
+            "description": "Why it failed, when it did, and nothing otherwise."
+          },
+          "address": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The guest's address and the length of its network's prefix, if the\nVM has a network card.",
+            "example": "10.0.16.4/24"
+          },
+          "mac": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The card's MAC address, if the VM has a network card.",
+            "example": "02:00:00:12:34:56"
+          },
+          "created": {
+            "type": "string",
+            "description": "When the VM was created: UTC, as `2026-12-26T12:00:00Z`."
+          },
+          "state_changed": {
+            "type": "string",
+            "description": "When the VM's state last changed."
+          }
+        }
+      },
+      "VmSpec": {
+        "type": "object",
+        "description": "What a client says a VM is.",
+        "required": [
+          "kernel"
+        ],
+        "properties": {
+          "kernel": {
+            "type": "string",
+            "description": "Path to a vmlinux ELF file, on the manager's host. It is the\nmanager's user that reads it."
+          },
+          "initramfs": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "Path to an initramfs: a cpio archive, optionally compressed."
+          },
+          "cmdline": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The kernel command line, in place of the default for this kind of\nboot."
+          },
+          "memory_mib": {
+            "type": "integer",
+            "format": "int64",
+            "description": "Guest RAM in MiB.",
+            "minimum": 0
+          },
+          "drive": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/DriveConfig",
+                "description": "The disk, which the guest sees as `/dev/vda`."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "network": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/NetworkSpec",
+                "description": "A network card, if the VM is to have one: `{}` asks for a card and\nleaves everything about it to the manager."
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "additionalProperties": false
+      }
+    }
+  }
+}
