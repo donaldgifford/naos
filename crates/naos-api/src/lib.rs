@@ -6,6 +6,8 @@
 //!   to. Building a VM from one is the VMM's work and is not here.
 //! - [`protocol`] is what is said on a VMM's control socket, and which
 //!   requests are allowed in which state.
+//! - [`manager`] is what is said to the manager, `naosd`: the types of its
+//!   HTTP API.
 //!
 //! The VMM (`naos-linux`) and the manager both use this crate, so that a
 //! definition and the protocol are each written once.
@@ -13,6 +15,7 @@
 pub mod config;
 mod disk;
 mod mac;
+pub mod manager;
 pub mod protocol;
 
 pub use config::{Cidr, ConsoleConfig, DriveConfig, NetConfig, VmConfig};

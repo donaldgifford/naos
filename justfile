@@ -8,11 +8,12 @@ set shell := ["bash", "-eu", "-o", "pipefail", "-c"]
 
 # naos-linux needs KVM and naos-macos needs Hypervisor.framework, so neither is
 # expected to build on the other's host. Recipes therefore act on the crates
-# for this host instead of `--workspace`: on Linux, naos-api and naos-linux.
+# for this host instead of `--workspace`: on Linux, naos-api, naos-linux and
+# naos-manager.
 # Name one to narrow a recipe to it, e.g. `just crate=naos-api test`.
 
 crate := ""
-host_crates := if os() == "macos" { "-p naos-macos" } else { "-p naos-api -p naos-linux" }
+host_crates := if os() == "macos" { "-p naos-macos" } else { "-p naos-api -p naos-linux -p naos-manager" }
 packages := if crate == "" { host_crates } else { "-p " + crate }
 
 # The VMM for this host, which is what `just run` runs.
@@ -31,6 +32,11 @@ build *args:
 [group('build')]
 doc:
     RUSTDOCFLAGS="-D warnings" cargo doc {{ packages }} --all-features --no-deps
+
+# Write the OpenAPI document of naosd's API, openapi/naosd.json
+[group('build')]
+openapi:
+    cargo run --quiet -p naos-manager --bin naosd -- openapi > openapi/naosd.json
 
 # Remove build artifacts
 [group('build')]
@@ -92,12 +98,17 @@ lint-md:
 [group('lint')]
 lint: clippy deny lint-yaml lint-actions lint-md
 
-# There is no doctest recipe: naos-linux is a binary crate, and naos-api,
-# which is a library, has no Rust examples in its docs.
+# There is no doctest recipe: naos-linux is a binary crate, and naos-api and
+# naos-manager, which are libraries, have no Rust examples in their docs.
+#
+# The build comes first for naos-manager's tests, which run naos-linux and
+# fail without it. It is built anyway when every crate is tested, and not
+# when the recipe is narrowed to one crate.
 
 # Run the test suite with nextest; extra args are passed through
 [group('test')]
 test *args:
+    cargo build {{ host_crates }}
     cargo nextest run {{ packages }} --all-features {{ args }}
 
 # KVM-gated tests only count when /dev/kvm is accessible; see DEVELOPMENT.md.

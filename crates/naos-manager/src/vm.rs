@@ -1,0 +1,617 @@
+//! One VM: the task that owns its record, its VMM's process, and the
+//! connection on which that VMM tells of its changes.
+//!
+//! Everything asked of a VM is a message to its task, and the task does
+//! one at a time, so that two clients cannot start the same VM twice. A
+//! client that goes away in the middle changes nothing: the work is the
+//! task's, and it finishes it.
+//!
+//! What the task knows of its VM it also publishes, so that a VM can be
+//! listed while its task is busy starting it.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime};
+
+use anyhow::{Context, Result, bail};
+use naos_api::manager::{ApiError, ErrorCode, Vm};
+use naos_api::protocol::{Info, Request, State, Status};
+use tokio::sync::{mpsc, oneshot, watch};
+
+use crate::states::Action;
+use crate::store::{Record, Store, timestamp};
+use crate::vmm::{self, Launch, Process, Watch};
+
+/// How long the manager waits for a VMM. Nothing a VMM does, or fails to
+/// do, holds a VM's task for longer than these.
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    /// For a VMM to say that its guest is running.
+    pub start: Duration,
+    /// For a VMM to answer a request.
+    pub answer: Duration,
+    /// For a VMM to end after it was asked to.
+    pub stop: Duration,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Self {
+            start: Duration::from_secs(30),
+            answer: vmm::ANSWER_LIMIT,
+            stop: Duration::from_secs(10),
+        }
+    }
+}
+
+/// How long a VMM that is failing has to say why before it is ended.
+const LAST_WORD: Duration = Duration::from_secs(2);
+
+/// How long to leave a socket that is not there yet.
+const CONNECT_RETRY: Duration = Duration::from_millis(10);
+
+/// What every VM's task is given.
+#[derive(Debug)]
+pub struct Shared {
+    /// The state directory.
+    pub store: Arc<Store>,
+    /// This host's name, which every VM says it is on.
+    pub host: String,
+    /// The VMM's binary.
+    pub vmm: PathBuf,
+    /// How long a VMM is waited for.
+    pub limits: Limits,
+}
+
+/// The answer to something asked of a VM.
+pub type Answer = Result<Vm, ApiError>;
+
+/// One thing asked of a VM, and where the answer goes.
+#[derive(Debug)]
+pub struct Call {
+    /// What is asked.
+    pub action: Action,
+    /// Where the answer goes. Whoever asked may have gone, which changes
+    /// nothing for the VM.
+    pub reply: oneshot::Sender<Answer>,
+}
+
+/// A VMM that is running, as its task holds it.
+#[derive(Debug)]
+struct Running {
+    process: Process,
+    /// `None` when the connection was lost and could not be made again.
+    /// The process is still waited for.
+    watch: Option<Watch>,
+}
+
+/// What a VMM did without being asked.
+enum Event {
+    /// Its process ended.
+    Ended(String),
+    /// It told of a change.
+    Told(Box<Info>),
+    /// Its connection closed or failed.
+    Lost,
+}
+
+/// The task of one VM.
+#[derive(Debug)]
+pub struct Task {
+    record: Record,
+    shared: Arc<Shared>,
+    published: watch::Sender<Vm>,
+    running: Option<Running>,
+}
+
+fn failed(message: impl Into<String>) -> ApiError {
+    ApiError {
+        code: ErrorCode::Failed,
+        message: message.into(),
+    }
+}
+
+impl Task {
+    /// A task for the VM of `record`, which publishes to `published`.
+    #[must_use]
+    pub const fn new(record: Record, shared: Arc<Shared>, published: watch::Sender<Vm>) -> Self {
+        Self {
+            record,
+            shared,
+            published,
+            running: None,
+        }
+    }
+
+    /// Make a new VM's directory and its record: `creating`, and then
+    /// `created`.
+    ///
+    /// # Errors
+    ///
+    /// The directory or the record cannot be written.
+    pub async fn create(&mut self) -> Answer {
+        let (store, record) = (Arc::clone(&self.shared.store), self.record.clone());
+        tokio::task::spawn_blocking(move || store.create(&record))
+            .await
+            .map_err(|error| failed(error.to_string()))?
+            .map_err(|error| failed(format!("{error:#}")))?;
+        self.set(State::Created, Status::None, "")
+            .await
+            .map_err(|error| failed(format!("{error:#}")))?;
+        Ok(self.vm())
+    }
+
+    /// Serve the VM until it is deleted, or until `calls` is closed, which
+    /// is the manager ending: its VMM is then stopped.
+    pub async fn run(mut self, mut calls: mpsc::Receiver<Call>) {
+        loop {
+            tokio::select! {
+                call = calls.recv() => {
+                    let Some(Call { action, reply }) = call else {
+                        break;
+                    };
+                    let answer = self.act(action).await;
+                    let deleted = self.record.state == State::Deleted;
+                    // Whoever asked may have gone.
+                    let _ = reply.send(answer);
+                    if deleted {
+                        return;
+                    }
+                }
+                Some(event) = next_event(self.running.as_mut()) => self.on_event(event).await,
+            }
+        }
+        if self.running.is_some() {
+            self.record_noted(State::Stopping, Status::None, "").await;
+            self.end_process().await;
+            self.record_noted(State::Stopped, Status::None, "").await;
+        }
+    }
+
+    /// The VM as the API gives it.
+    fn vm(&self) -> Vm {
+        self.record.vm(&self.shared.host)
+    }
+
+    /// Say on the manager's own output that something went wrong which
+    /// nobody is waiting to be told.
+    fn note(&self, done: Result<()>) {
+        if let Err(error) = done {
+            eprintln!("naosd: {}: {error:#}", self.record.name);
+        }
+    }
+
+    /// Record the VM's state and status, and then publish them. In that
+    /// order: what is published has been written.
+    async fn set(&mut self, state: State, status: Status, message: &str) -> Result<()> {
+        if self.record.state != state {
+            self.record.state_changed = timestamp(SystemTime::now());
+        }
+        self.record.state = state;
+        self.record.status = status;
+        message.clone_into(&mut self.record.status_message);
+        let (store, record) = (Arc::clone(&self.shared.store), self.record.clone());
+        let written = tokio::task::spawn_blocking(move || store.write_record(&record))
+            .await
+            .context("The write of a record was cut off")
+            .and_then(|written| written);
+        self.published.send_replace(self.vm());
+        written
+    }
+
+    /// The same, for a change nobody is waiting to be told failed: a
+    /// record that could not be written is said on the manager's own
+    /// output, and the VM goes on.
+    async fn record_noted(&mut self, state: State, status: Status, message: &str) {
+        let written = self.set(state, status, message).await;
+        self.note(written);
+    }
+
+    /// Do one thing that was asked, if the VM's state allows it.
+    async fn act(&mut self, action: Action) -> Answer {
+        action
+            .check(self.record.state)
+            .map_err(|message| ApiError {
+                code: ErrorCode::WrongState,
+                message,
+            })?;
+        match action {
+            Action::Start => self.start().await,
+            Action::Stop => {
+                self.stop().await;
+                Ok(self.vm())
+            }
+            Action::Pause => self.pass_on(Request::Pause, State::Paused).await,
+            Action::Resume => self.pass_on(Request::Resume, State::Running).await,
+            Action::Reboot => self.pass_on(Request::Reboot, State::Running).await,
+            Action::Delete => self.delete().await,
+        }
+    }
+
+    /// Start a VMM for the VM. If that fails nothing of it is left, and
+    /// the VM is what it was, with the reason.
+    async fn start(&mut self) -> Answer {
+        let before = self.record.state;
+        // Before the step it names: a manager that dies in the middle
+        // leaves a record that says a process may exist.
+        self.set(State::Starting, Status::None, "")
+            .await
+            .map_err(|error| failed(format!("{error:#}")))?;
+        match self.launch().await {
+            Ok((running, told)) => {
+                self.running = Some(running);
+                self.record_noted(State::Running, Status::None, "").await;
+                // A guest can have halted by the time the VMM is heard
+                // from. It was started, and has stopped.
+                if told.state == State::Stopped {
+                    self.halted(&told).await;
+                }
+                Ok(self.vm())
+            }
+            Err(error) => {
+                let message = format!("{error:#}");
+                self.note(self.remove_run().await);
+                self.record_noted(before, Status::Error, &message).await;
+                Err(failed(message))
+            }
+        }
+    }
+
+    /// Write the definition, start the process, and wait for it to say
+    /// that the guest is running. On an error the process has been ended.
+    async fn launch(&self) -> Result<(Running, Info)> {
+        let name = &self.record.name;
+        let paths = self.shared.store.paths();
+        let definition = self.record.spec.definition(paths.console(name), None);
+        let store = Arc::clone(&self.shared.store);
+        let fresh = name.clone();
+        tokio::task::spawn_blocking(move || {
+            store.write_definition(&fresh, &definition)?;
+            store.fresh_run(&fresh)
+        })
+        .await
+        .context("Getting ready to start was cut off")??;
+
+        let (log, socket) = (paths.vmm_log(name), paths.vmm_socket(name));
+        // What the VMM prints from here on is this run's.
+        let logged = std::fs::metadata(&log).map_or(0, |log| log.len());
+        let mut process = Process::spawn(Launch {
+            vmm: &self.shared.vmm,
+            id: &self.record.id,
+            definition: &paths.definition(name),
+            socket: &socket,
+            log: &log,
+            directory: &paths.vm(name),
+        })?;
+        // Only the waiting has a time limit. What follows it, ending a
+        // process that did not answer, is always done.
+        let heard = tokio::time::timeout(
+            self.shared.limits.start,
+            hear_running(&mut process, &socket, &self.record.id),
+        )
+        .await;
+        let error = match heard {
+            Ok(Ok((watch, told))) => {
+                let running = Running {
+                    process,
+                    watch: Some(watch),
+                };
+                return Ok((running, told));
+            }
+            Ok(Err(error)) => {
+                // A VMM that is failing closes its socket and then says
+                // why. It is given a moment to finish saying it.
+                let _ = tokio::time::timeout(LAST_WORD, process.wait()).await;
+                error
+            }
+            Err(_) => anyhow::anyhow!(
+                "the VMM did not say that the guest was running within {:?}",
+                self.shared.limits.start
+            ),
+        };
+        process.kill().await;
+        // The VMM's own last word is the reason, when it has one.
+        match last_word(&log, logged) {
+            Some(said) => Err(error.context(said)),
+            None => Err(error),
+        }
+    }
+
+    /// End the VM's VMM, which was asked for.
+    async fn stop(&mut self) {
+        self.record_noted(State::Stopping, Status::None, "").await;
+        self.end_process().await;
+        self.record_noted(State::Stopped, Status::None, "").await;
+    }
+
+    /// End the VMM's process and clear what it left: `shutdown` on its
+    /// socket, and if it has not ended in time, a kill.
+    async fn end_process(&mut self) {
+        let Some(mut running) = self.running.take() else {
+            return;
+        };
+        let socket = self.shared.store.paths().vmm_socket(&self.record.name);
+        // Unanswered is one way a VMM that is ending answers.
+        let limits = self.shared.limits;
+        let _ = vmm::ask(&socket, Request::Shutdown, limits.answer).await;
+        if tokio::time::timeout(limits.stop, running.process.wait())
+            .await
+            .is_err()
+        {
+            running.process.kill().await;
+        }
+        self.note(self.remove_run().await);
+    }
+
+    async fn remove_run(&self) -> Result<()> {
+        let (store, name) = (Arc::clone(&self.shared.store), self.record.name.clone());
+        tokio::task::spawn_blocking(move || store.remove_run(&name))
+            .await
+            .context("Clearing up after a VMM was cut off")?
+    }
+
+    /// Pass a request on to the VMM, and follow what it tells until it
+    /// says the VM is in the state the request leads to.
+    async fn pass_on(&mut self, request: Request, leads_to: State) -> Answer {
+        let socket = self.shared.store.paths().vmm_socket(&self.record.name);
+        let limit = self.shared.limits.answer;
+        let asked = vmm::ask(&socket, request, limit).await;
+        // Whatever the answer, the VMM has told of what it did, and that
+        // is read before anything else it tells: the lines of a pause are
+        // not left to be taken for news after a resume.
+        let told = tokio::time::timeout(limit, self.follow(leads_to)).await;
+        match (asked, told) {
+            (Err(error), _) => Err(failed(format!("{error:#}"))),
+            (Ok(_), Ok(true)) => Ok(self.vm()),
+            (Ok(_), _) if self.record.state == State::Stopped => Err(failed(format!(
+                "the VM stopped: {}",
+                self.record.status_message
+            ))),
+            // The VMM did it and has not been heard to say so.
+            (Ok(_), _) => {
+                self.record_noted(leads_to, Status::None, "").await;
+                Ok(self.vm())
+            }
+        }
+    }
+
+    /// Take what the VMM tells until it says the VM is in `state`. Whether
+    /// it did: not if the VM stopped, or the VMM went away, first.
+    async fn follow(&mut self, state: State) -> bool {
+        loop {
+            match next_event(self.running.as_mut()).await {
+                Some(Event::Told(info)) => {
+                    let told = info.state;
+                    self.on_event(Event::Told(info)).await;
+                    if told == state {
+                        return true;
+                    }
+                    if self.running.is_none() {
+                        return false;
+                    }
+                }
+                Some(event) => {
+                    self.on_event(event).await;
+                    if self
+                        .running
+                        .as_ref()
+                        .is_none_or(|running| running.watch.is_none())
+                    {
+                        return false;
+                    }
+                }
+                None => return false,
+            }
+        }
+    }
+
+    /// Forget the VM: its directories are removed, and the task ends.
+    async fn delete(&mut self) -> Answer {
+        let before = (self.record.state, self.record.status);
+        let message = self.record.status_message.clone();
+        self.set(State::Deleting, before.1, &message)
+            .await
+            .map_err(|error| failed(format!("{error:#}")))?;
+        let (store, name) = (Arc::clone(&self.shared.store), self.record.name.clone());
+        let removed = tokio::task::spawn_blocking(move || store.remove(&name))
+            .await
+            .context("Removing the VM's directory was cut off")
+            .and_then(|removed| removed);
+        if let Err(error) = removed {
+            let why = format!("{error:#}");
+            self.record_noted(before.0, Status::Error, &why).await;
+            return Err(failed(why));
+        }
+        // Not written: there is nowhere to write it.
+        self.record.state = State::Deleted;
+        self.record.status = Status::None;
+        self.record.status_message.clear();
+        self.published.send_replace(self.vm());
+        Ok(self.vm())
+    }
+
+    /// Take in something the VMM did by itself.
+    async fn on_event(&mut self, event: Event) {
+        match event {
+            Event::Told(info) => match info.state {
+                State::Running | State::Paused if self.record.state != info.state => {
+                    self.record_noted(info.state, Status::None, "").await;
+                }
+                State::Stopped => self.halted(&info).await,
+                // A guest that resets goes round `stopping` and `starting`
+                // inside its VMM. To the manager it is running throughout.
+                _ => {}
+            },
+            Event::Ended(how) => {
+                self.running = None;
+                self.note(self.remove_run().await);
+                let message = format!("the VMM ended by itself: {how}");
+                self.record_noted(State::Stopped, Status::Error, &message)
+                    .await;
+            }
+            Event::Lost => self.watch_again().await,
+        }
+    }
+
+    /// The guest halted, or the VM failed: the VMM holds a stopped VM. Its
+    /// status and reason are kept, and its process is ended.
+    async fn halted(&mut self, told: &Info) {
+        let message = told.error.clone().unwrap_or_default();
+        self.record_noted(State::Stopping, told.status, &message)
+            .await;
+        self.end_process().await;
+        self.record_noted(State::Stopped, told.status, &message)
+            .await;
+    }
+
+    /// The connection on which the VMM tells was lost while its process
+    /// lives. Connect again: the first line is the state as it now is, so
+    /// nothing that happened in between is needed.
+    async fn watch_again(&mut self) {
+        let socket = self.shared.store.paths().vmm_socket(&self.record.name);
+        let Some(running) = self.running.as_mut() else {
+            return;
+        };
+        running.watch = None;
+        for _ in 0..10 {
+            if let Ok(watch) = Watch::open(&socket).await {
+                running.watch = Some(watch);
+                return;
+            }
+            tokio::time::sleep(CONNECT_RETRY).await;
+        }
+        eprintln!(
+            "naosd: {}: the VMM no longer tells of its changes, and is still running",
+            self.record.name
+        );
+    }
+}
+
+/// The next thing a running VMM does by itself. Never, if there is none.
+async fn next_event(running: Option<&mut Running>) -> Option<Event> {
+    let running = running?;
+    let Some(watch) = running.watch.as_mut() else {
+        return Some(Event::Ended(ended(running.process.wait().await)));
+    };
+    Some(tokio::select! {
+        status = running.process.wait() => Event::Ended(ended(status)),
+        told = watch.next() => match told {
+            Ok(Some(info)) => Event::Told(Box::new(info)),
+            Ok(None) | Err(_) => Event::Lost,
+        },
+    })
+}
+
+/// How a process ended, in words.
+fn ended(status: Result<std::process::ExitStatus>) -> String {
+    match status {
+        Ok(status) => status.to_string(),
+        Err(error) => format!("{error:#}"),
+    }
+}
+
+/// Wait for the VMM that was just started to make its socket and say that
+/// the guest is running, or has already stopped.
+///
+/// What answers must be this VM's VMM: it says the VM's id.
+async fn hear_running(
+    process: &mut Process,
+    socket: &std::path::Path,
+    id: &str,
+) -> Result<(Watch, Info)> {
+    let mut watch = loop {
+        tokio::select! {
+            status = process.wait() => bail!("the VMM ended before it answered: {}", ended(status)),
+            opened = Watch::open(socket) => match opened {
+                Ok(watch) => break watch,
+                // Not there yet.
+                Err(_) => tokio::time::sleep(CONNECT_RETRY).await,
+            },
+        }
+    };
+    loop {
+        let told = tokio::select! {
+            status = process.wait() => bail!("the VMM ended before the guest ran: {}", ended(status)),
+            told = watch.next() => told?,
+        };
+        let Some(info) = told else {
+            bail!("the VMM closed its socket before the guest ran");
+        };
+        if info.id.as_deref() != Some(id) {
+            bail!("what answers on the VM's socket is not this VM's VMM");
+        }
+        match info.state {
+            State::Stopped if info.status == Status::Error => {
+                bail!("{}", info.error.unwrap_or_default());
+            }
+            // A guest can have halted by now, with nothing wrong.
+            State::Running | State::Paused | State::Stopped => return Ok((watch, info)),
+            _ => {}
+        }
+    }
+}
+
+/// The error a VMM ended with, if it printed one to `log` after the first
+/// `from` bytes: its last `Error:`, with what caused it, on one line.
+fn last_word(log: &std::path::Path, from: u64) -> Option<String> {
+    let bytes = std::fs::read(log).ok()?;
+    let from = usize::try_from(from).ok()?;
+    let text = String::from_utf8_lossy(bytes.get(from..)?).into_owned();
+    let lines: Vec<&str> = text.lines().collect();
+    let at = lines.iter().rposition(|line| line.starts_with("Error: "))?;
+    let mut said = vec![lines[at].strip_prefix("Error: ")?.trim()];
+    // Below it, each cause on a line of its own, indented, and numbered
+    // when there are several.
+    for cause in lines[at + 1..].iter().filter(|line| line.starts_with(' ')) {
+        let cause = cause.trim();
+        let numbered = cause
+            .split_once(": ")
+            .filter(|(number, _)| number.parse::<u32>().is_ok());
+        said.push(numbered.map_or(cause, |(_, cause)| cause));
+    }
+    said.retain(|part| !part.is_empty());
+    (!said.is_empty()).then(|| said.join(": "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::last_word;
+
+    #[test]
+    fn the_reason_is_the_error_this_run_ended_with() {
+        let log = std::env::temp_dir().join(format!("naos-vm-log-{}", std::process::id()));
+        std::fs::write(&log, "Error: an older run's\n").unwrap();
+        let from = std::fs::metadata(&log).unwrap().len();
+        assert_eq!(last_word(&log, from), None);
+        assert_eq!(last_word(&log, 0).as_deref(), Some("an older run's"));
+
+        let append = |more: &str| {
+            let mut text = std::fs::read_to_string(&log).unwrap();
+            text.push_str(more);
+            std::fs::write(&log, text).unwrap();
+        };
+        // An error with what caused it, as the VMM prints one.
+        append(
+            "naos: something\nError: Failed to open kernel file /k\n\nCaused by:\n    \
+             No such file or directory (os error 2)\n",
+        );
+        assert_eq!(
+            last_word(&log, from).as_deref(),
+            Some("Failed to open kernel file /k: No such file or directory (os error 2)")
+        );
+        // The last error is the one, and several causes are numbered.
+        append("Error: the VM failed\n\nCaused by:\n    0: first\n    1: second: detail\n");
+        assert_eq!(
+            last_word(&log, from).as_deref(),
+            Some("the VM failed: first: second: detail")
+        );
+        // What is not an error is not a reason, and neither is one that
+        // was cut off before it said anything.
+        std::fs::write(&log, "naos: the guest halted\nError: ").unwrap();
+        assert_eq!(last_word(&log, 0), None);
+        // A log that got shorter, or is gone, has nothing to say.
+        assert_eq!(last_word(&log, 10_000), None);
+        std::fs::remove_file(&log).unwrap();
+        assert_eq!(last_word(&log, 0), None);
+    }
+}

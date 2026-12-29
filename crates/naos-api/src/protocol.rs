@@ -101,6 +101,7 @@ pub enum Response {
 
 /// How the last thing asked of a VM went.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum Status {
     /// Nothing is wrong.
@@ -140,6 +141,7 @@ pub struct Info {
 /// leads to the state named after it. The control thread does one thing at
 /// a time, so only `info`, which the API thread answers, can see one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "openapi", derive(utoipa::ToSchema))]
 #[serde(rename_all = "lowercase")]
 pub enum State {
     /// There is no VM, and there has not been one.

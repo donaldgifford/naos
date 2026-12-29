@@ -440,85 +440,85 @@ keeping it apart keeps this phase to one hard thing, the API.
 
 The crate and its types:
 
-- [ ] Create `crates/naos-manager` with the binaries `naosd` and `naos`
-- [ ] In `naos-api`: `Vm`, `VmSpec`, `Host`, and the error body, with the
+- [x] Create `crates/naos-manager` with the binaries `naosd` and `naos`
+- [x] In `naos-api`: `Vm`, `VmSpec`, `Host`, and the error body, with the
       OpenAPI derives. A spec is a definition without a tap, an address
       or a console
-- [ ] The spec-to-definition mapping, as a function with no I/O in it
+- [x] The spec-to-definition mapping, as a function with no I/O in it
 
 The store:
 
-- [ ] The directories of the design's data model, under `/var/lib/naos`
+- [x] The directories of the design's data model, under `/var/lib/naos`
       and `/run/naos`, or under `$XDG_STATE_HOME` and `$XDG_RUNTIME_DIR`
       for an ordinary user
-- [ ] A write is: a temporary file beside the target, `fsync`, `rename`,
+- [x] A write is: a temporary file beside the target, `fsync`, `rename`,
       `fsync` of the directory
-- [ ] `vm.json` with a `version`, and a refusal to read a version it does
+- [x] `vm.json` with a `version`, and a refusal to read a version it does
       not know
-- [ ] At startup, a directory whose record is missing or does not parse
+- [x] At startup, a directory whose record is missing or does not parse
       is reported and left alone, and a leftover temporary file is
       removed
-- [ ] `host.json`: an id made once
-- [ ] `naosd.lock`, so that a second `naosd` on the same state refuses to
+- [x] `host.json`: an id made once
+- [x] `naosd.lock`, so that a second `naosd` on the same state refuses to
       start
 
 Running a VMM:
 
-- [ ] A client for the VMM's socket: one request and its answer with a
+- [x] A client for the VMM's socket: one request and its answer with a
       time limit, and a `watch` connection
-- [ ] `start`: write `starting`, write `definition.json`, spawn
+- [x] `start`: write `starting`, write `definition.json`, spawn
       `naos-linux --reusable --id … --config … --api-socket …` in a new
       session with stdin from `/dev/null` and stdout and stderr appended
       to `vmm.log`, wait for the socket to answer with the right id,
       write `running`
-- [ ] A start that fails leaves no process, and the VM as it was with
+- [x] A start that fails leaves no process, and the VM as it was with
       status `error` and the reason
-- [ ] `stop`, in this phase: `shutdown` on the socket, and wait for the
+- [x] `stop`, in this phase: `shutdown` on the socket, and wait for the
       process to end
-- [ ] `pause`, `resume`, `reboot`, passed on
-- [ ] A task for each VM that owns its record and does one request at a
+- [x] `pause`, `resume`, `reboot`, passed on
+- [x] A task for each VM that owns its record and does one request at a
       time
-- [ ] The state table, shared with nothing: which request is allowed in
+- [x] The state table, shared with nothing: which request is allowed in
       which state, as data that a test walks
 
 The API:
 
-- [ ] The routes of the design under `/v1`, but the console and the
+- [x] The routes of the design under `/v1`, but the console and the
       events, on the Unix socket `naosd.sock`, mode `0660`
-- [ ] `404`, `409` and `400` with the error body, for no such VM, a wrong
+- [x] `404`, `409` and `400` with the error body, for no such VM, a wrong
       state or a taken name, and a spec that is not valid
-- [ ] `GET /v1/host`: id, name, version, memory, memory given to VMs,
+- [x] `GET /v1/host`: id, name, version, memory, memory given to VMs,
       CPUs, number of VMs
-- [ ] The peer's uid in the log line of each request that changes
+- [x] The peer's uid in the log line of each request that changes
       something
-- [ ] `naosd openapi` prints the document, which is put together in
+- [x] `naosd openapi` prints the document, which is put together in
       `naos-manager` from the handlers' paths and `naos-api`'s schemas.
       It is OpenAPI 3.1. `openapi/naosd.json` is committed, and a test
       fails when the two differ
-- [ ] A body that does not parse is answered `400` with the error body,
+- [x] A body that does not parse is answered `400` with the error body,
       and not with `axum`'s own `422` and plain text
-- [ ] `SIGTERM` and `SIGINT` close the socket and end `naosd`. In this
+- [x] `SIGTERM` and `SIGINT` close the socket and end `naosd`. In this
       phase its VMMs are stopped first, and Phase 4 changes that
 
 The client:
 
-- [ ] `naos create|start|stop|reboot|pause|resume|rm|ls|info|host`, with
+- [x] `naos create|start|stop|reboot|pause|resume|rm|ls|info|host`, with
       `--socket` and a default. The connection is `hyper` over a
       `UnixStream`, as in the spike
-- [ ] `naos ls` as a table, and `--json` on every command that prints
-- [ ] An error from the API is printed as its message, with a non-zero
+- [x] `naos ls` as a table, and `--json` on every command that prints
+- [x] An error from the API is printed as its message, with a non-zero
       exit
 
 Tests:
 
-- [ ] Unit: the state table, the mapping, the store (a write is whole or
+- [x] Unit: the state table, the mapping, the store (a write is whole or
       absent; what is reported and what is removed at startup)
-- [ ] A stand-in VMM that answers the line protocol from a script, for
+- [x] A stand-in VMM that answers the line protocol from a script, for
       the client and for a start that never answers (open question 4)
-- [ ] End to end with real guests: create, start, list, pause, resume,
+- [x] End to end with real guests: create, start, list, pause, resume,
       reboot, stop, delete; two VMs at once; every refusal of the state
       table that a guest can reach
-- [ ] How the manager's tests find `naos-linux` (open question 3)
+- [x] How the manager's tests find `naos-linux` (open question 3)
 
 <!--docz:tasks:end-->
 
@@ -539,6 +539,85 @@ Tests:
   either the old one or the new one
 
 <!--docz:criteria:end-->
+
+#### Notes
+
+What was built, where a task leaves it open:
+
+- The files are not the first cut of the table below. `paths.rs` is where
+  things are kept and `store.rs` the records, `states.rs` is the state
+  table, `vm.rs` one VM's task, `manager.rs` every VM by name, `api.rs`
+  the routes and the document, `daemon.rs` is `naosd` around them, and
+  `client.rs` and `cli.rs` are `naos`. The binaries are two lines each,
+  so that everything is in the library, where the tests reach it.
+- A VM's task owns its record and is the only writer of it. It waits on
+  two things at once: a request, and what its VMM does by itself, which
+  is a line on the `watch` connection or the process ending. A request
+  that a client stops waiting for is finished all the same.
+- How long a VMM is waited for is a value, `Limits`: 30 seconds for a
+  start, 10 for an answer and for a process to end. The tests shorten
+  them. A VMM that does not end when asked is killed.
+- A start that fails takes its reason from the VMM: what it said on the
+  socket, or else the last `Error:` it printed to `vmm.log` in this run,
+  with its causes, on one line. A VMM that is failing closes its socket
+  before it prints, so it is given two seconds to finish.
+- A guest that has already halted when the VMM first answers is a start
+  that worked: the VM is `stopped` with status `none`.
+- A VM whose VMM ends by itself is `stopped` with status `error` and how
+  the process ended. A `watch` connection that is lost while the process
+  lives is made again, and its first line is what is so now.
+- At startup a record that says the VM had a process is settled as
+  `stopped` with status `error` and "naosd ended while the VM was …".
+  Its VMM, if `naosd` was killed, is still running and is not taken up.
+  That is Phase 4.
+- `spec.network` is refused with `400` until Phase 5.
+- A refusal that is none of the design's three is `500` with the code
+  `failed`: the request was allowed and tried, and the VMM or the host
+  did not do it. A route that does not exist and a method a route does
+  not have are both `404` with the error body.
+- A created VM is answered `201`. A deleted one is answered `200` with
+  the VM in the state `deleted`, so that every request that changes a VM
+  answers with it.
+- `naos create` makes its paths absolute before it sends them, and the
+  API refuses a relative one: `naosd` does not know where the client
+  was run.
+- `naosd --vmm`, then `$NAOS_VMM`, then the `naos-linux` beside `naosd`,
+  then the one on the `PATH`.
+- The lock is taken on `naosd.lock` in the runtime directory and on the
+  state directory itself, so that two managers with the same state and
+  different runtime directories are also refused.
+- Errors are `anyhow`, as in the rest of the repository, and a refusal
+  that a client sees is the type `ApiError` of `naos-api`.
+
+What was found on the way:
+
+- The VMM reported `stopped` for a moment while a guest reset, which a
+  manager takes for a halt. It now goes `stopping`, `starting`,
+  `running`, and a reset that fails is one `stopped` line with the
+  reason. This is a change to Phase 2's work, in a commit of its own.
+- `each_rebuilt_vm_finds_what_the_last_one_wrote_to_the_disk`, a test of
+  the VMM from IMPL-0006, failed `just ci` here and then every time it
+  was run alone. It counted a line the guest was still printing. It now
+  reads whole lines only, and passed 40 runs in a row. The VMM was not
+  wrong.
+
+What the tests are:
+
+- 39 tests in `naos-manager`. Of those, 10 run the manager against a
+  stand-in VMM and need no KVM, and 6 run `naosd` and `naos` as
+  processes, 2 of them with real guests.
+- Broken on purpose, one at a time, and caught: no check of the id, no
+  new session, no lock, `start` allowed when running, a record written
+  in place, any version read, a temporary file kept, a failed start that
+  keeps its process, a halt that keeps its process, no kill when a VMM
+  will not end, no `404` body for a missing route or a wrong method, the
+  socket's mode, the socket left behind, VMs left running when `naosd`
+  ends, a changed API type without a changed document, `200` for a
+  create, and a changed refusal message.
+- The tasks are not one commit each. The crate's parts were written
+  together and are committed as the store, the manager, the API and the
+  client, and the tests.
+
 <!--docz:phase:end-->
 
 ---

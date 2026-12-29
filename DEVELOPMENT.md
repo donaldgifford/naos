@@ -698,6 +698,74 @@ things follow from the connection being held open:
   what it has not read fills the socket's buffer, and has to connect again:
   its first line is then what is so now.
 
+## Running the manager
+
+`naos-linux` is one VM in one process, and needs nothing else. `naosd` is for
+a host with several: it keeps a record of each VM, starts a `naos-linux` for
+each one that runs, and serves an HTTP API on a Unix socket. `naos` is the
+client of that API. Both are in `crates/naos-manager`.
+
+```bash
+just build
+target/debug/naosd &
+target/debug/naos create web --kernel testdata/vmlinux \
+    --initramfs testdata/initramfs.cpio.gz --mem 128
+target/debug/naos start web
+target/debug/naos ls
+target/debug/naos stop web
+target/debug/naos rm web
+```
+
+```text
+NAME  STATE    MEMORY   STATUS
+web   running  128 MiB
+```
+
+The commands are `create`, `start`, `stop`, `reboot`, `pause`, `resume`, `rm`,
+`ls`, `info` and `host`. Each is one request, and waits for it: `naos start`
+returns when the guest is running or the start has failed. `--json` prints
+what the API answered. A request that is refused prints the reason and exits
+with 1.
+
+Things to know:
+
+- A VM is `created` first and `started` after. A VM that is `stopped` keeps
+  its record and its console, and starts again. `rm` forgets it; its disk
+  image is not touched.
+- As an ordinary user `naosd` keeps its state under `$XDG_STATE_HOME/naos`
+  (`~/.local/state/naos`) and its sockets under `$XDG_RUNTIME_DIR/naos`, and
+  `naos` finds it there. As a service it uses `/var/lib/naos` and `/run/naos`.
+  `--state-dir` and `--runtime-dir` choose others, and `naos --socket` the
+  socket to speak to.
+- Each VM has a directory under `vms/` in the state directory: `vm.json` is
+  its record, `definition.json` is what its VMM was last started with,
+  `console.log` is the guest's serial output and `vmm.log` is what the VMM
+  itself printed. When a start fails, the reason `naos` prints is the last
+  error in `vmm.log`.
+- `naosd` runs the `naos-linux` beside its own binary. `--vmm` or `$NAOS_VMM`
+  names another.
+- The paths in `naos create` are made absolute before they are sent, and
+  `naosd` reads the files as its own user. The API refuses a relative path.
+- The socket is `naosd.sock`, mode `0660`: who is in its group may use the
+  manager. There are no credentials on it.
+- A VM made here has no network card yet. `naos create --net` is refused
+  until the manager can make taps.
+- `SIGTERM` and `SIGINT` stop every VM and end `naosd`. A `naosd` that is
+  killed leaves its VMMs running, and the next one does not yet take them
+  up: it records their VMs as `stopped`, with the reason, and the processes
+  have to be ended by hand.
+- A second `naosd` on the same state directory refuses to start.
+
+The API is plain HTTP and JSON, so `curl` speaks it:
+
+```bash
+curl --unix-socket "$XDG_RUNTIME_DIR/naos/naosd.sock" http://localhost/v1/vms
+```
+
+`openapi/naosd.json` describes it. The document is made from the Rust types
+and handlers, and a test fails when the committed one is not what the code
+makes. After a change to the API run `just openapi` and commit the result.
+
 ## When it doesn't work
 
 The failure modes cluster into a few categories. Diagnose in this order:

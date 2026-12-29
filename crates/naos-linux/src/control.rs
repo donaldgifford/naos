@@ -345,6 +345,18 @@ impl Control {
     /// decide: it ends a one-shot VMM, and a reusable one keeps it for
     /// `info`.
     fn stop_vm(&mut self) -> Result<Ended> {
+        let ended = self.join_vm();
+        self.publish();
+        ended
+    }
+
+    /// The same, without yet reporting that the VM is stopped: `info`
+    /// goes on saying `stopping`, and the caller reports what comes next.
+    ///
+    /// This is for a VM that is to be started again at once. To whoever
+    /// watches, a VM that is reported `stopped` has ended and is waiting
+    /// to be dealt with, and a VM that is being booted again is not that.
+    fn join_vm(&mut self) -> Result<Ended> {
         let live = match std::mem::replace(&mut self.slot, Slot::Empty) {
             Slot::Live(live) => *live,
             other => {
@@ -369,12 +381,13 @@ impl Control {
             );
         }
         self.slot = Slot::Stopped(config);
-        self.during(State::Stopping, |_| {
-            // The threads are joined, and then the terminal is put back.
-            let ended = vm.join();
-            drop(raw_term);
-            ended
-        })
+        self.doing = Some(State::Stopping);
+        self.publish();
+        // The threads are joined, and then the terminal is put back.
+        let ended = vm.join();
+        drop(raw_term);
+        self.doing = None;
+        ended
     }
 
     /// The guest has stopped by itself, or one of the VM's threads has
@@ -388,7 +401,7 @@ impl Control {
         // Joining says how the guest ended, and whether a thread failed. A
         // one-shot VMM ends with that error, as it ends with its VM. A
         // reusable one is left with a stopped VM, and `info` says why.
-        let ended = match self.stop_vm() {
+        let ended = match self.join_vm() {
             Ok(ended) => ended,
             Err(error) if self.rule == Rule::Reusable => {
                 let error = error.context("the VM failed");
@@ -397,12 +410,18 @@ impl Control {
                 self.publish();
                 return Ok(Next::Continue);
             }
-            Err(error) => return Err(error),
+            Err(error) => {
+                self.publish();
+                return Err(error);
+            }
         };
         match (self.rule, ended) {
             // One-shot: the process ends with its VM, whichever way the
             // VM ended.
-            (Rule::OneShot, _) => Ok(Next::End),
+            (Rule::OneShot, _) => {
+                self.publish();
+                Ok(Next::End)
+            }
             (Rule::Reusable, Ended::Reset) => {
                 // The guest asked for a reboot, and gets one: a new VM
                 // from the same definition. If that cannot be built, the
@@ -415,7 +434,10 @@ impl Control {
                 }
                 Ok(Next::Continue)
             }
-            (Rule::Reusable, Ended::Halted | Ended::Stopped) => Ok(Next::Continue),
+            (Rule::Reusable, Ended::Halted | Ended::Stopped) => {
+                self.publish();
+                Ok(Next::Continue)
+            }
         }
     }
 
@@ -430,19 +452,19 @@ impl Control {
             }
         };
         self.slot = Slot::Created(config);
-        let started = self.during(State::Starting, |control| {
-            let started = control.build_and_start();
-            if started.is_err() {
-                // It was a stopped VM, and is one still.
-                if let Slot::Created(config) = std::mem::replace(&mut control.slot, Slot::Empty) {
-                    control.slot = Slot::Stopped(config);
-                }
-            }
-            started
-        });
+        self.doing = Some(State::Starting);
+        self.publish();
+        let started = self.build_and_start();
+        self.doing = None;
         if started.is_ok() {
             self.error = None;
             self.publish();
+        } else if let Slot::Created(config) = std::mem::replace(&mut self.slot, Slot::Empty) {
+            // It was a stopped VM, and is one still. That it is stopped
+            // is reported by the caller, with the reason, in one report:
+            // a watcher is not told of a stopped VM with nothing wrong
+            // and then of what was wrong.
+            self.slot = Slot::Stopped(config);
         }
         started
     }
@@ -504,7 +526,7 @@ impl Control {
                 control.during(State::Deleting, |control| control.slot = Slot::Deleted);
                 Ok(())
             }),
-            Request::Reboot => match self.stop_vm() {
+            Request::Reboot => match self.join_vm() {
                 // Unlike the other requests, this one can fail half done.
                 Ok(_) => self.changed(|control| {
                     control
@@ -847,7 +869,13 @@ mod tests {
         // A stopped VM that cannot be started again says so.
         reusable.slot = Slot::Stopped(definition("/nonexistent/naos/kernel"));
         assert!(reusable.start_again().is_err());
-        assert_eq!(reusable.report.get().state, State::Stopped);
+        assert_eq!(reusable.state(), State::Stopped);
+        // That it is stopped is its caller's to report, with the reason,
+        // so that the two are one report.
+        assert_eq!(reusable.report.get().state, State::Starting);
+        reusable.error = Some("why".to_owned());
+        reusable.publish();
+        assert_eq!(reported(&reusable), (State::Stopped, Status::Error));
     }
 
     // While something is being done to the VM, `info` names it.
