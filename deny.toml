@@ -19,15 +19,15 @@ allow = [
 ]
 
 [licenses.private]
-# Workspace crates marked `publish = false` do not need a license expression.
+# A workspace crate marked `publish = false` needs no license expression.
+# That is naos-macos, a placeholder. The others are published and have one.
 ignore = true
 
 [bans]
 multiple-versions = "warn" # flag duplicate versions in the tree
 wildcards = "deny"         # no wildcard version specs
-# A crate of this workspace is named by its path, with no version. None of
-# them is published, which is what makes that allowed.
-allow-wildcard-paths = true
+# A crate of this workspace is named by its path and its version, which a
+# published crate must give for the crates it depends on.
 highlight = "all"
 
 [sources]
