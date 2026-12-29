@@ -172,6 +172,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - The manager against a stand-in VMM, and against real guests
 - Two races in the manager's stand-in VMM tests
 - Naosd is killed a hundred times under running guests
+- The adoption test waits for the request it looks for
 
 ### Miscellaneous Tasks
 

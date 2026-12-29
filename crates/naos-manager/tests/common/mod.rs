@@ -195,6 +195,20 @@ impl StandIn {
         self.inner.requests.lock().unwrap().clone()
     }
 
+    /// The same, once there are `count` of them. For a request whose
+    /// answer the manager does not wait for: it has been sent by the time
+    /// the manager goes on, and is read here a moment after.
+    pub fn requests_once(&self, count: usize) -> Vec<Request> {
+        let end = Instant::now() + Duration::from_secs(10);
+        loop {
+            let requests = self.requests();
+            if requests.len() >= count || Instant::now() >= end {
+                return requests;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     /// The pid of the process the manager started, once it has written
     /// it.
     pub fn pid(&self) -> Option<u32> {

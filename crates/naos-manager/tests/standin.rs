@@ -856,8 +856,9 @@ async fn a_vmm_that_answers_with_the_vms_id_is_adopted() {
     let found = next.get("web").unwrap();
     assert_eq!((found.state, found.status), (State::Paused, Status::None));
     assert_eq!(found.id, vm.id);
+    // Its answer to the second is not waited for.
     assert_eq!(
-        vmm.requests()[2..],
+        vmm.requests_once(4)[2..],
         [Request::Info, Request::Watch],
         "it is asked who it is, and then to tell"
     );
