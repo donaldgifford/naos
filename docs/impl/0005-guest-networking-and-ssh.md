@@ -14,6 +14,8 @@ created: 2026-07-06
 **Date:** 2026-07-06
 
 <!--toc:start-->
+<!-- markdownlint-capture -->
+<!-- markdownlint-disable MD013 -->
 - [Objective](#objective)
 - [Scope](#scope)
   - [In Scope](#in-scope)
@@ -23,18 +25,23 @@ created: 2026-07-06
 - [Implementation Phases](#implementation-phases)
   - [Phase 1: The virtio-net device, against a fake tap](#phase-1-the-virtio-net-device-against-a-fake-tap)
     - [Tasks](#tasks)
+    - [Notes](#notes)
     - [Success Criteria](#success-criteria)
   - [Phase 2: The tap and the data path](#phase-2-the-tap-and-the-data-path)
     - [Tasks](#tasks-1)
+    - [Notes](#notes-1)
     - [Success Criteria](#success-criteria-1)
   - [Phase 3: Host setup and guest addressing](#phase-3-host-setup-and-guest-addressing)
     - [Tasks](#tasks-2)
+    - [Notes](#notes-2)
     - [Success Criteria](#success-criteria-2)
   - [Phase 4: A guest image with an SSH server](#phase-4-a-guest-image-with-an-ssh-server)
     - [Tasks](#tasks-3)
+    - [Notes](#notes-3)
     - [Success Criteria](#success-criteria-3)
   - [Phase 5: The SSH test and the documentation](#phase-5-the-ssh-test-and-the-documentation)
     - [Tasks](#tasks-4)
+    - [Notes](#notes-4)
     - [Success Criteria](#success-criteria-4)
 - [Open Questions](#open-questions)
   - [1. Tap open and attach semantics](#1-tap-open-and-attach-semantics)
@@ -46,6 +53,7 @@ created: 2026-07-06
 - [File Changes](#file-changes)
 - [Testing Plan](#testing-plan)
 - [References](#references)
+<!-- markdownlint-restore -->
 <!--toc:end-->
 
 ## Objective

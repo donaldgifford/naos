@@ -111,6 +111,24 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - What a VM owns and what gives it back
 - The two rules, the states, and what Phase 4 found
 - What a failed VM leads to under each rule
+- Design the naos manager
+- Both a socket and a port for the manager's API, and its style
+- Record the answers to questions 14 and 18 of DESIGN-0007
+- The manager's API is HTTP and JSON, and hosts are federated
+- The VMM stays a program of its own, apart from the manager
+- Bring ADR-0007 into line with the manager's design
+- Say what Firecracker and Cloud Hypervisor do, under each question
+- Answers to questions 4, 5 and 7 of the manager's design
+- A VMM is known by an id it reports, in the manager's design
+- Answers to questions 1, 2, 3 and 10 of the manager's design
+- The rest of the answers to the manager's design
+- Answers to ADR-0012, and that joining hosts is the manager's alone
+- SWIM for membership and Raft for consensus, in ADR-0012
+- Name the gossip and consensus the manager's design leaves room for
+- Approve the manager's design and accept ADR-0007
+- Plan the manager's implementation
+- Answers to the questions of the manager's plan
+- One pull request for each phase of the manager's plan
 
 ### Testing
 

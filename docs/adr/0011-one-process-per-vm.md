@@ -10,6 +10,8 @@ created: 2026-12-24
 # 0011. One VM per VMM process
 
 <!--toc:start-->
+<!-- markdownlint-capture -->
+<!-- markdownlint-disable MD013 -->
 - [Status](#status)
 - [Context](#context)
 - [Decision](#decision)
@@ -19,6 +21,7 @@ created: 2026-12-24
   - [Neutral](#neutral)
 - [Alternatives Considered](#alternatives-considered)
 - [References](#references)
+<!-- markdownlint-restore -->
 <!--toc:end-->
 
 ## Status

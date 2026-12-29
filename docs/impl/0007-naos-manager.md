@@ -1,0 +1,866 @@
+---
+id: IMPL-0007
+title: "naos manager"
+status: Draft
+author: Donald Gifford
+created: 2026-12-29
+---
+
+<!-- markdownlint-disable-file MD024 MD025 MD041 -->
+
+# IMPL-0007: naos manager
+
+<!--toc:start-->
+<!-- markdownlint-capture -->
+<!-- markdownlint-disable MD013 -->
+- [Objective](#objective)
+- [Scope](#scope)
+  - [In Scope](#in-scope)
+  - [Out of Scope](#out-of-scope)
+- [Implementation Phases](#implementation-phases)
+  - [Phase 0: A spike, thrown away](#phase-0-a-spike-thrown-away)
+  - [Phase 1: The shared crate](#phase-1-the-shared-crate)
+  - [Phase 2: What the VMM gains](#phase-2-what-the-vmm-gains)
+  - [Phase 3: The manager, without networks](#phase-3-the-manager-without-networks)
+  - [Phase 4: Surviving the manager](#phase-4-surviving-the-manager)
+  - [Phase 5: Networks](#phase-5-networks)
+  - [Phase 6: Console, events, and the documents](#phase-6-console-events-and-the-documents)
+- [File Changes](#file-changes)
+- [Testing Plan](#testing-plan)
+- [Dependencies](#dependencies)
+- [Open Questions](#open-questions)
+- [References](#references)
+<!-- markdownlint-restore -->
+<!--toc:end-->
+
+<!--docz:objective:start-->
+## Objective
+
+Build `naosd`, the manager that runs many VMs on one Linux host, and
+`naos`, its command-line client, as DESIGN-0007 sets them out. Along the
+way, move the types the manager shares with the VMM into a crate of their
+own, and give the VMM the three things the manager needs from it: an id,
+a protocol version, and a way to be told of a change without asking.
+
+When this plan is done, a person can create, start, stop and delete VMs by
+name through one API, several VMs with network cards run at once without
+anyone choosing a tap or an address, and killing the manager stops no
+guest.
+
+**Implements:** DESIGN-0007 (`docs/design/0007-naos-manager.md`), under
+[[0007-management-and-control-api]]
+
+<!--docz:objective:end-->
+
+<!--docz:scope:start-->
+## Scope
+
+<!--docz:in-scope:start-->
+### In Scope
+
+- A new library crate, `naos-api`: the VM definition, the VMM's line
+  protocol, the manager's API types, and the OpenAPI document made from
+  them.
+- A new crate, `naos-manager`, with two binaries: `naosd` and `naos`.
+- In `naos-linux`: `--id`, the id, pid and a protocol version in `info`,
+  and a `watch` request.
+- The manager's HTTP and JSON API on a Unix socket, as the design lists
+  it, with `openapi/naosd.json` kept in the repository and checked.
+- Starting a VMM so that it outlives the manager, finding it again, and
+  ending it.
+- State as files in a directory for each VM.
+- One network of the kind `bridge`: a tap for each VM, attached to a
+  bridge the host made, and an address from its subnet.
+- A VM's console as a file, read and followed through the API.
+- An example systemd unit, the guide, and `CLAUDE.md`.
+
+<!--docz:in-scope:end-->
+
+<!--docz:out-of-scope:start-->
+### Out of Scope
+
+Each of these is a decision of DESIGN-0007 or of an ADR, and not an
+omission of this plan.
+
+- **The TCP listener**, its token and TLS. The design's question 14 puts
+  it after the socket. The server is written so that a second listener
+  serves the same routes.
+- **Joining hosts**: gossip, certificates, passing requests on, choosing a
+  host ([[0012-federated-hosts-before-a-replicated-cluster]], Proposed).
+  What a single host leaves room for is in scope: the host's id, its
+  capacity, and a host's name on every VM.
+- **Generated clients** in Go or TypeScript. The document they would be
+  made from is in scope.
+- **The jailer** ([[0010-guest-isolation-jailer]]): a user for each VM, a
+  root directory, a system-call filter. VMMs run as the manager's user.
+- **Metrics** ([[0008-observability-and-metrics-via-rondo]]).
+- **A second kind of network** (a routed tap with a `/30`), and making
+  bridges, routes or NAT.
+- **An interactive console**, `autostart`, and restarting a VM whose VMM
+  died.
+- **A control group for each VMM.** They share the manager's.
+- **Rotating** `console.log` and `vmm.log`.
+- **macOS.**
+
+<!--docz:out-of-scope:end-->
+<!--docz:scope:end-->
+
+## Implementation Phases
+
+Each phase builds on the previous one. A phase is complete when all its tasks
+are checked off and its success criteria are met.
+
+Three rules hold in every phase and are not repeated in each:
+
+- A phase is one pull request (open question 7), or two for Phases 3 and
+  4 if they grow past what can be read in a sitting. `just ci` passes
+  before it is opened.
+- The guest tests are read in the CI log as run, and not skipped.
+- The new code is deliberately broken, one change at a time, and each
+  breakage is seen to fail a test. What is not caught is written in the
+  phase's notes.
+
+A task that only a person can do is marked **human required**.
+
+---
+
+<!--docz:phase:start-->
+### Phase 0: A spike, thrown away
+
+DESIGN-0007 rests on a stack nobody here has run. This phase runs it, in
+a branch that is not merged, and writes down what it found. Nothing in a
+later phase is started until this one's findings are in, because three of
+them can change the plan.
+
+<!--docz:tasks:start-->
+#### Tasks
+
+- [ ] Serve two routes with `axum` on a Unix socket and on a TCP port at
+      the same time, from one router
+- [ ] Read the peer's uid on the Unix socket (`SO_PEERCRED`) and make it
+      available to a handler
+- [ ] Generate an OpenAPI document from `VmConfig` **as it is today**,
+      with its `serde` attributes: `deny_unknown_fields`, the defaults,
+      the skipped `Option`s, and `ConsoleConfig`, which is a string or an
+      object. Try `utoipa` first. Record what had to change in the types,
+      if anything
+- [ ] Check that the document is the same on every run, so that a test
+      can compare it with a file
+- [ ] Call a route from Rust over the Unix socket, and follow a response
+      that is streamed (server-sent events, and a body that grows)
+- [ ] Call the same routes with `curl --unix-socket`
+- [ ] Generate a Go client and a TypeScript client from the document with
+      a stock generator, and call one route with each. This is the only
+      time the plan does so: it shows the document is good enough
+- [ ] Measure what the stack costs: the number of crates added to the
+      lock file, the build time from clean, the size of the binary
+- [ ] Run `cargo deny check` on the spike's lock file, and note any
+      licence or advisory that the policy refuses
+- [ ] Check that every new dependency builds on the minimum Rust version
+- [ ] Write the findings as a docz investigation, and bring this plan and
+      DESIGN-0007 into line with them
+
+<!--docz:tasks:end-->
+
+<!--docz:criteria:start-->
+#### Success Criteria
+
+- An investigation document records, for each task, what was run and
+  what happened
+- Each of these has an answer of yes, or a named replacement:
+  - one router on a Unix socket and a TCP port at once
+  - an OpenAPI document from the existing types, stable between runs
+  - a streamed response followed over the Unix socket from Rust
+- The dependencies pass `cargo deny check` and build on Rust 1.92, or the
+  plan says what is done about the ones that do not
+- No code from the spike is merged
+
+<!--docz:criteria:end-->
+<!--docz:phase:end-->
+
+---
+
+<!--docz:phase:start-->
+### Phase 1: The shared crate
+
+`config.rs` and `protocol.rs` leave `naos-linux` for a library crate that
+the manager can use. Nothing behaves differently when this phase is done:
+it is a move, and its test is that every existing test still passes
+untouched.
+
+The move is not a plain one. `config.rs` today both describes a VM and
+builds its devices: it uses `crate::virtio` for `Block`, `Net`, `Tap`,
+`Mac`, `CacheMode` and `EngineKind`. The description moves. The building
+stays.
+
+<!--docz:tasks:start-->
+#### Tasks
+
+- [ ] Create `crates/naos-api`, a library, with `[lints] workspace =
+      true`, and add it to the workspace
+- [ ] Move the definition's types to it: `VmConfig`, `DriveConfig`,
+      `NetConfig`, `ConsoleConfig`, `Cidr`, and with them `Mac`,
+      `CacheMode` and `EngineKind`, which the device code then takes from
+      `naos-api`
+- [ ] Move what belongs to the description: parsing, defaults,
+      `validate`, reading a definition file, and the command line a
+      definition produces
+- [ ] Keep in `naos-linux` what builds a VM from a description (opening
+      the disk, attaching to the tap, making the devices), as functions
+      that take a `&VmConfig`
+- [ ] Move `protocol.rs` whole: `Request`, `Response`, `Info`, `State`,
+      `Status`, `Rule`, `State::after`, and the parsing of a line
+- [ ] Move the tests with the code they test
+- [ ] Declare `serde`, `serde_json` and `anyhow` in
+      `[workspace.dependencies]`, now that two crates use them
+- [ ] Put the OpenAPI derives behind a feature, `openapi`, that
+      `naos-linux` does not turn on, and check with `cargo tree` that the
+      VMM gained no dependency
+- [ ] Make the `just` recipes and CI act on every crate of the host, and
+      not on one (open question 6)
+- [ ] Update `CLAUDE.md`'s architecture section
+
+<!--docz:tasks:end-->
+
+<!--docz:criteria:start-->
+#### Success Criteria
+
+- `naos-linux` has no `config.rs` types or protocol types of its own
+- No test was changed except for its `use` lines, and all of them pass:
+  the count in the CI log is the count on `main`, with none skipped
+- `cargo tree -p naos-linux` lists no crate that it did not list before,
+  other than `naos-api`
+- `just ci` covers `naos-api`
+
+<!--docz:criteria:end-->
+<!--docz:phase:end-->
+
+---
+
+<!--docz:phase:start-->
+### Phase 2: What the VMM gains
+
+Four additions to `naos-linux`, each small, each tested in the VMM's own
+tests before any manager exists. This phase changes DESIGN-0006's
+protocol, and that design gets a dated note.
+
+<!--docz:tasks:start-->
+#### Tasks
+
+- [ ] `--id <TEXT>`: a string the VMM is given and repeats. Refuse an
+      empty one and one with a control character
+- [ ] `info` gains `id` (absent without `--id`), `pid`, and
+      `protocol`, an integer that starts at 1
+- [ ] A `watch` request. The connection that sends it is answered with
+      what `info` says, and then with one line for each change of state,
+      status or error, until it closes
+- [ ] In `api.rs`: a list of watching connections, written to when the
+      control thread publishes. A watcher that does not read is dropped
+      when its buffer is full, and the VM is not held up by it
+- [ ] A watcher sends nothing more: a line from it after `watch` closes
+      the connection with an error
+- [ ] `ctl watch`, which prints each line until interrupted
+- [ ] Unit tests: the request parses; a watcher gets the first line and
+      each change in order; two watchers both get them; a slow watcher is
+      dropped and the others are not; `info` still answers at once while
+      a watcher is attached
+- [ ] Guest tests: a watcher sees `running`, then `paused`, `running`,
+      and, when the guest halts, `stopped`; under `--reusable` a guest
+      that resets is seen to stop and start
+- [ ] A dated note in DESIGN-0006, and the new request and fields in
+      `DEVELOPMENT.md`
+
+<!--docz:tasks:end-->
+
+<!--docz:criteria:start-->
+#### Success Criteria
+
+- `naos-linux ctl <socket> watch` on a running VM prints its state, and a
+  new line within a tenth of a second of each change
+- A guest that lives for two seconds has `starting`, `running` and
+  `stopped` all seen by a watcher attached before it started
+- A watcher that never reads does not delay `stop`, and does not delay
+  another watcher
+- `info` from a VMM started with `--id web` says `"id": "web"`, its own
+  pid, and `"protocol": 1`
+- Everything that passed before this phase passes unchanged: the
+  additions break no client of the socket as it was
+
+<!--docz:criteria:end-->
+<!--docz:phase:end-->
+
+---
+
+<!--docz:phase:start-->
+### Phase 3: The manager, without networks
+
+`naosd` and `naos` exist and run VMs that have no network card. The
+manager in this phase is the simple case: it starts VMMs and stops them,
+and it is not yet expected to survive being killed. That is Phase 4, and
+keeping it apart keeps this phase to one hard thing, the API.
+
+<!--docz:tasks:start-->
+#### Tasks
+
+The crate and its types:
+
+- [ ] Create `crates/naos-manager` with the binaries `naosd` and `naos`
+- [ ] In `naos-api`: `Vm`, `VmSpec`, `Host`, and the error body, with the
+      OpenAPI derives. A spec is a definition without a tap, an address
+      or a console
+- [ ] The spec-to-definition mapping, as a function with no I/O in it
+
+The store:
+
+- [ ] The directories of the design's data model, under `/var/lib/naos`
+      and `/run/naos`, or under `$XDG_STATE_HOME` and `$XDG_RUNTIME_DIR`
+      for an ordinary user
+- [ ] A write is: a temporary file beside the target, `fsync`, `rename`,
+      `fsync` of the directory
+- [ ] `vm.json` with a `version`, and a refusal to read a version it does
+      not know
+- [ ] At startup, a directory whose record is missing or does not parse
+      is reported and left alone, and a leftover temporary file is
+      removed
+- [ ] `host.json`: an id made once
+- [ ] `naosd.lock`, so that a second `naosd` on the same state refuses to
+      start
+
+Running a VMM:
+
+- [ ] A client for the VMM's socket: one request and its answer with a
+      time limit, and a `watch` connection
+- [ ] `start`: write `starting`, write `definition.json`, spawn
+      `naos-linux --reusable --id … --config … --api-socket …` in a new
+      session with stdin from `/dev/null` and stdout and stderr appended
+      to `vmm.log`, wait for the socket to answer with the right id,
+      write `running`
+- [ ] A start that fails leaves no process, and the VM as it was with
+      status `error` and the reason
+- [ ] `stop`, in this phase: `shutdown` on the socket, and wait for the
+      process to end
+- [ ] `pause`, `resume`, `reboot`, passed on
+- [ ] A task for each VM that owns its record and does one request at a
+      time
+- [ ] The state table, shared with nothing: which request is allowed in
+      which state, as data that a test walks
+
+The API:
+
+- [ ] The routes of the design under `/v1`, but the console and the
+      events, on the Unix socket `naosd.sock`, mode `0660`
+- [ ] `404`, `409` and `400` with the error body, for no such VM, a wrong
+      state or a taken name, and a spec that is not valid
+- [ ] `GET /v1/host`: id, name, version, memory, memory given to VMs,
+      CPUs, number of VMs
+- [ ] The peer's uid in the log line of each request that changes
+      something
+- [ ] `naosd openapi` prints the document. `openapi/naosd.json` is
+      committed, and a test fails when the two differ
+- [ ] `SIGTERM` and `SIGINT` close the socket and end `naosd`. In this
+      phase its VMMs are stopped first, and Phase 4 changes that
+
+The client:
+
+- [ ] `naos create|start|stop|reboot|pause|resume|rm|ls|info|host`, with
+      `--socket` and a default
+- [ ] `naos ls` as a table, and `--json` on every command that prints
+- [ ] An error from the API is printed as its message, with a non-zero
+      exit
+
+Tests:
+
+- [ ] Unit: the state table, the mapping, the store (a write is whole or
+      absent; what is reported and what is removed at startup)
+- [ ] A stand-in VMM that answers the line protocol from a script, for
+      the client and for a start that never answers (open question 4)
+- [ ] End to end with real guests: create, start, list, pause, resume,
+      reboot, stop, delete; two VMs at once; every refusal of the state
+      table that a guest can reach
+- [ ] How the manager's tests find `naos-linux` (open question 3)
+
+<!--docz:tasks:end-->
+
+<!--docz:criteria:start-->
+#### Success Criteria
+
+- From a clean state: `naos create a --kernel …`, `naos start a`, `naos
+  ls` shows it `running`, the guest's output is in its `console.log`,
+  `naos stop a` and `naos rm a` leave no file of it and no process
+- Two VMs run at once and each is stopped without touching the other
+- Every request is refused in every state the design refuses it in, with
+  the status and the body the design gives
+- `curl --unix-socket … http://localhost/v1/vms` returns the list
+- A change to an API type that is not also made to `openapi/naosd.json`
+  fails `just ci`
+- A second `naosd` on the same state directory refuses to start
+- A record written while the process is killed is, on the next start,
+  either the old one or the new one
+
+<!--docz:criteria:end-->
+<!--docz:phase:end-->
+
+---
+
+<!--docz:phase:start-->
+### Phase 4: Surviving the manager
+
+The property the manager is built around: a VM does not depend on it.
+After this phase the manager can be killed at any moment, and what it
+finds when it comes back is right.
+
+<!--docz:tasks:start-->
+#### Tasks
+
+- [ ] `SIGTERM` and `SIGINT` to `naosd` end it and stop **no** VMM
+- [ ] `naos stop --all`
+- [ ] `vmm.pid`, written when a VMM is started: its pid and its start
+      time from `/proc/<pid>/stat`, read from after the last `)`
+- [ ] A pidfd for each VMM, which is what the manager watches and signals
+- [ ] Adoption at startup, as the design's diagram has it: a VMM that
+      answers with the VM's id is adopted; one that answers with another
+      id is left alone and reported; one that is silent and alive is
+      reported; one that is gone leaves a `stopped` VM with status
+      `error`
+- [ ] A VMM whose `protocol` the manager does not know is adopted for
+      `info` and `stop` only, and reported
+- [ ] The `watch` connection for each running VMM. On `stopped`: record
+      the VMM's status and reason, send `shutdown`
+- [ ] A lost `watch` connection is made again, and the first line is
+      taken as the state
+- [ ] The process ending: the exit status if it is the manager's child,
+      and only "gone" if it was adopted
+- [ ] The stop ladder, each step with a time limit: `shutdown` on the
+      socket, `SIGTERM`, a second `SIGTERM`, `SIGKILL`
+- [ ] An example unit, `dist/naosd.service`, with `KillMode=process`,
+      the user, `AmbientCapabilities`, and the state and runtime
+      directories
+- [ ] Tests against the stand-in VMM: each rung of the ladder, with a VMM
+      that ignores the rungs below it; a silent VMM; a wrong id; a lost
+      `watch`
+- [ ] End to end, with a guest that prints a counter:
+  - [ ] `naosd` is killed with `SIGKILL`. The counter goes on. `naosd`
+        starts again, lists the VM as `running`, and stops it
+  - [ ] The same with `SIGTERM`, and with two VMs
+  - [ ] `naosd` is killed in the middle of a `start`. On return the VM
+        is `running` or is not, and there is no process that no record
+        knows
+  - [ ] A VMM is killed behind the manager's back: `stopped`, status
+        `error`
+  - [ ] The runtime directory is emptied with `naosd` down, as a reboot
+        would: every VM is `stopped`
+  - [ ] The guest halts by itself: `stopped`, and the process ends
+- [ ] Each kill-and-adopt test repeated a hundred times
+- [ ] Try the unit in CI: run `naosd` from it with `systemd-run --user`
+      on the runner, start a VM, restart the unit, and see the guest keep
+      running and be listed (open question 5). If the runner allows it,
+      keep the test and drop the next task
+- [ ] **Human required**, unless the task above made it a test: install
+      the unit on a host with systemd, start a VM, run `systemctl restart
+      naosd`, and see the guest keep running and be listed. Then
+      `systemctl stop naosd`, and the same
+
+<!--docz:tasks:end-->
+
+<!--docz:criteria:start-->
+#### Success Criteria
+
+- A guest's counter does not miss a beat across a `SIGKILL` of `naosd`,
+  and the restarted `naosd` lists it `running` and can stop it
+- After any kill of `naosd`, at any point of any request, there is no
+  running `naos-linux` that `naos ls` does not show, and no VM shown
+  `running` that has no process
+- A guest that halts is shown `stopped` within a second, with no request
+  from anyone, and its process is gone
+- A VMM that ignores `shutdown` and `SIGTERM` is gone when `naos stop`
+  returns
+- The kill-and-adopt tests pass a hundred times in a row
+- A restart of the systemd unit is shown to leave guests running, by a
+  test in CI or, failing that, by a person, and which of the two is
+  written in this plan
+
+<!--docz:criteria:end-->
+<!--docz:phase:end-->
+
+---
+
+<!--docz:phase:start-->
+### Phase 5: Networks
+
+A VM that asks for a card gets one, with nobody naming a tap or an
+address.
+
+<!--docz:tasks:start-->
+#### Tasks
+
+- [ ] `naosd.toml`: `vmm`, and `[network]` with `kind = "bridge"`,
+      `bridge`, `subnet` and `gateway`. An unknown key is an error that
+      names it
+- [ ] At startup: the bridge exists, the gateway is in the subnet. With
+      no `[network]`, a spec that asks for a card is refused with the
+      reason
+- [ ] Make a tap: persistent, owned by the manager's user, named `naos-`
+      and a number, and attached to the bridge (open question 2)
+- [ ] Remove a tap
+- [ ] The allocator: the lowest free address of the subnet, never the
+      network's, the broadcast's or the gateway's, and a refusal when
+      none is left
+- [ ] An address is kept from `create` to `rm`, across stops and starts.
+      The allocator is rebuilt from the records at startup
+- [ ] A MAC derived from the VM's id, or the one in the spec
+- [ ] A tap is made at `start` and removed when the VM stops, however it
+      stops. At startup, a tap of a VM that is not running is removed
+- [ ] `CAP_NET_ADMIN` is taken out of what a child inherits before a VMM
+      is started, and a test reads a running VMM's capabilities and finds
+      none
+- [ ] Without `CAP_NET_ADMIN`, `naosd` starts, and refuses a spec that
+      asks for a card
+- [ ] `scripts/naos-net.sh bridge`, and `just net-bridge`
+- [ ] `naos create --net`, and the address in `naos ls` and `naos info`
+- [ ] Unit: the allocator (lowest free, exhausted, rebuilt, nothing given
+      twice, a subnet with no room)
+- [ ] End to end, in a user namespace with a bridge made there, so that
+      no `sudo` is needed: two VMs reach each other and the host; a VM
+      keeps its address across a stop and a start; a deleted VM's address
+      is given to the next; no tap is left after a stop, a kill of the
+      VMM, or a kill of `naosd` followed by its return
+- [ ] CI runs these, and the log shows them run
+
+<!--docz:tasks:end-->
+
+<!--docz:criteria:start-->
+#### Success Criteria
+
+- `naos create a --net …` and `naos create b --net …`, both started: each
+  guest pings the other and the gateway, and `naos ls` shows the two
+  addresses
+- No tap named `naos-*` exists that does not belong to a running VM,
+  after every test, including the ones that kill things
+- A VMM started by a manager that holds `CAP_NET_ADMIN` holds none
+- The same VM has the same address after `naos stop` and `naos start`
+- The network tests run in CI without `sudo` and are not skipped
+
+<!--docz:criteria:end-->
+<!--docz:phase:end-->
+
+---
+
+<!--docz:phase:start-->
+### Phase 6: Console, events, and the documents
+
+The two routes that follow something, and the writing.
+
+<!--docz:tasks:start-->
+#### Tasks
+
+- [ ] `GET /v1/vms/{name}/console`: the file, and with `?follow=true`
+      what is added to it, until the client goes away
+- [ ] `GET /v1/events`: each change of a VM's state or status, as
+      server-sent events. A client that connects gets no history
+- [ ] A slow reader of either is dropped and holds nothing up
+- [ ] `naos logs [-f] <NAME>`
+- [ ] Both routes in the OpenAPI document, as far as it can say them
+- [ ] Tests: the console of a guest that prints is read whole and
+      followed; a follower sees what a restarted guest prints; events
+      arrive in order for two VMs; a follower that stops reading is
+      dropped
+- [ ] `DEVELOPMENT.md`: a section for the manager, with the commands, the
+      states, the files, how to run it as an ordinary user, and what a
+      person in the `naos` group can do
+- [ ] `CLAUDE.md`: the crates, and how the tests are run
+- [ ] `ARCHITECTURE.md`: the manager among the crates
+- [ ] DESIGN-0007 marked Implemented, with a dated note of everything
+      that was built differently from what it says
+- [ ] This plan's notes: what the breakages did not catch, and what is
+      left unverified
+
+<!--docz:tasks:end-->
+
+<!--docz:criteria:start-->
+#### Success Criteria
+
+- `naos logs -f a` prints a guest's boot as it happens, and goes on
+  across a `naos reboot a`
+- A client of `/v1/events` sees `starting`, `running`, `stopping` and
+  `stopped` for a VM that is started and stopped, in that order
+- A person who has read only `DEVELOPMENT.md` can install the unit, make
+  a bridge, and run two VMs that reach each other
+- DESIGN-0007 says Implemented, and every place the code differs from it
+  is noted in it
+
+<!--docz:criteria:end-->
+<!--docz:phase:end-->
+
+---
+
+<!--docz:file-changes:start-->
+## File Changes
+
+| File | Action | Description |
+| ---- | ------ | ----------- |
+| `Cargo.toml` | Modify | Two new members, and `[workspace.dependencies]` for what two crates share |
+| `crates/naos-api/` | Create | The definition, the line protocol, the manager's API types, the OpenAPI document |
+| `crates/naos-linux/src/config.rs` | Modify | Keeps what builds devices from a definition; the types leave |
+| `crates/naos-linux/src/protocol.rs` | Delete | Moved to `naos-api` |
+| `crates/naos-linux/src/api.rs` | Modify | Watching connections |
+| `crates/naos-linux/src/control.rs` | Modify | The id and pid in what is published |
+| `crates/naos-linux/src/main.rs` | Modify | `--id`, `ctl watch` |
+| `crates/naos-linux/tests/control_e2e.rs` | Modify | Tests of `watch` and of the new fields |
+| `crates/naos-manager/src/bin/naosd.rs` | Create | The daemon's entry |
+| `crates/naos-manager/src/bin/naos.rs` | Create | The client |
+| `crates/naos-manager/src/store.rs` | Create | The state directory, and the only code that writes it |
+| `crates/naos-manager/src/vm.rs` | Create | A VM's task, and the state table |
+| `crates/naos-manager/src/vmm.rs` | Create | Starting a VMM, the client for its socket, the stop ladder |
+| `crates/naos-manager/src/adopt.rs` | Create | What is done with each VM at startup |
+| `crates/naos-manager/src/net.rs` | Create | Taps and the allocator |
+| `crates/naos-manager/src/http.rs` | Create | The routes |
+| `crates/naos-manager/tests/` | Create | The stand-in VMM, and the end-to-end tests |
+| `openapi/naosd.json` | Create | The API's document, generated and checked |
+| `dist/naosd.service` | Create | An example unit |
+| `scripts/naos-net.sh` | Modify | A `bridge` command |
+| `justfile` | Modify | Recipes for every crate of the host; `net-bridge` |
+| `.github/workflows/ci.yml` | Modify | The new crates, and a bridge for the network tests |
+| `.config/nextest.toml` | Modify | Time limits for the manager's guest tests |
+| `deny.toml` | Modify | Only if a new dependency's licence asks for it |
+| `DEVELOPMENT.md`, `CLAUDE.md`, `ARCHITECTURE.md` | Modify | The manager |
+| `docs/design/0006-…md`, `docs/design/0007-…md` | Modify | Dated notes |
+
+The files of `naos-manager` are a first cut, and are split or joined as
+the code shows what belongs together.
+
+<!--docz:file-changes:end-->
+
+<!--docz:testing:start-->
+## Testing Plan
+
+- [ ] **Unit tests with no VMM and no KVM**: the state table walked in
+      full, the spec-to-definition mapping, the allocator, the store.
+      These run everywhere, CI's MSRV job included
+- [ ] **A stand-in VMM**: a listener that answers the line protocol from
+      a script. Used for everything about a VMM that a real one will not
+      do on request: answering slowly, never answering, ignoring
+      `shutdown`, giving a wrong id, dropping a `watch`
+- [ ] **End to end with real guests**, in the manner of the existing
+      `*_e2e.rs` tests: the three binaries built and run, with state in a
+      temporary directory, skipping themselves without `/dev/kvm` or the
+      test kernel
+- [ ] **Kill tests**: `naosd` killed at chosen points and at random
+      points of a request, repeated, with the two invariants checked each
+      time: no process without a record, no `running` record without a
+      process
+- [ ] **Network tests in a user namespace**, where the test has
+      `CAP_NET_ADMIN` over a network of its own, so that nothing needs
+      `sudo`
+- [ ] **The OpenAPI document** compared with the committed file
+- [ ] **Deliberate breakages** of each phase's code, each applied alone,
+      and the ones not caught written down
+- [ ] **Repeated runs** of every test that has a wait in it, before a
+      phase is called done
+- [ ] **The systemd unit** (Phase 4): in CI if the runner allows it, and
+      by hand, once, if it does not
+
+<!--docz:testing:end-->
+
+<!--docz:dependencies:start-->
+## Dependencies
+
+**New crates**, all for `naos-manager` unless said. The versions are
+what crates.io had on 2026-12-29, and none has been built here yet:
+Phase 0 does that.
+
+| Crate | Version | For |
+| --- | --- | --- |
+| `tokio` | 1.55 | The runtime |
+| `axum` | 0.8 | The routes, on a Unix socket and later a port |
+| `utoipa` | 6.0 | The OpenAPI document, in `naos-api` behind a feature. The candidate, until Phase 0 says so |
+| `hyper-util` | 0.1 | The client's connection to a Unix socket |
+| `toml` | 1.2 | `naosd.toml` |
+| `uuid` | 1.30 | Ids for hosts and VMs |
+| `libc` | 0.2 | Taps, pidfds, capabilities |
+
+`naos-linux` gains `naos-api` and nothing else.
+
+Before this plan starts:
+
+- DESIGN-0007 is Approved, and [[0007-management-and-control-api]] is
+  Accepted (both on 2026-12-29).
+- IMPL-0006 is complete: the per-VM socket, `--reusable`, and a VM that
+  fails leaving a stopped VM are all on `main`.
+
+On the host:
+
+- Linux 5.3 or later, for pidfds.
+- For Phase 5: `CAP_NET_ADMIN` for the manager, and a bridge.
+- For the human check of Phase 4: a host with systemd.
+
+Risks:
+
+- **The OpenAPI document from the existing types.** `ConsoleConfig` is a
+  string or an object, and `VmConfig` refuses unknown fields. If the
+  generator cannot say these, either the types change, which changes the
+  definition file's format, or the document is written by hand for them.
+  Phase 0 finds out before anything depends on it.
+- **The size of the dependency tree.** The VMM has a few dozen crates.
+  The manager will have several times that. It is kept out of the VMM by
+  the feature of Phase 1, and Phase 0 counts it.
+- **Tests that kill processes are the kind that fail one time in fifty.**
+  The repeated runs are in the plan for that reason and are not to be
+  cut.
+
+<!--docz:dependencies:end-->
+
+## Open Questions
+
+Each question has lettered options. **a** is the recommendation, the
+others are alternatives, and **other** is for an answer not listed.
+All eight were answered on 2026-12-29.
+Under each is what Firecracker and Cloud Hypervisor do, where they do
+anything comparable. What is said of them here is from knowledge and was
+not read again for this plan, except where a file is named.
+
+### 1. What becomes of the spike
+
+- **a.** Its findings are a docz investigation, and its code stays on a
+  branch that is never merged. The plan and the design are corrected from
+  the investigation before Phase 1.
+- **b.** Its findings are notes in this plan, under Phase 0.
+- **c.** Its code is kept, as an `examples/` program.
+- **other:**
+
+**Firecracker and Cloud Hypervisor:** does not apply.
+
+**Decision:** a, on 2026-12-29.
+
+### 2. How taps are made and attached
+
+- **a.** The ioctls, through `libc`, in the manager's own code: on
+  `/dev/net/tun` to make the tap, persist it and set its owner, and on a
+  socket to bring it up and add it to the bridge. A few dozen lines, the
+  same way `naos-linux` attaches to a tap today, and no dependency.
+- **b.** Netlink, through a crate (`rtnetlink`). The modern interface,
+  and it can do everything a network will ever need. A large dependency,
+  and asynchronous.
+- **c.** Run `ip`. Nothing to write, a program that must be installed,
+  and errors that are text.
+- **other:**
+
+**Firecracker and Cloud Hypervisor:** a is Cloud Hypervisor's way: it
+makes and configures its own tap with ioctls, in its `net_util` crate.
+Firecracker opens a tap that something else made and makes none.
+
+**Decision:** a, on 2026-12-29.
+
+### 3. How the manager's tests find `naos-linux`
+
+Cargo gives a test the path of its own package's binaries and of no
+other's.
+
+- **a.** They look beside their own binary in the target directory, and
+  `NAOS_VMM` overrides it. `just test` builds the whole workspace first.
+  A test that does not find it fails with what to run, and does not skip.
+- **b.** `NAOS_VMM` is required, and the tests skip without it.
+- **c.** The end-to-end tests go in a crate of their own that depends on
+  both.
+- **other:**
+
+**Firecracker and Cloud Hypervisor:** a is Cloud Hypervisor's: its
+integration tests run the binary from a path in the target directory.
+Firecracker's are in Python and are given the built binaries.
+
+**Decision:** a, on 2026-12-29.
+
+### 4. Where the stand-in VMM lives
+
+- **a.** In `naos-manager`'s tests, written with `naos-api`'s types. It
+  is a test's tool and ships in nothing.
+- **b.** A hidden mode of `naos-linux`, as `--virtio-test-device` is.
+  One protocol implementation, and test code in the VMM's binary.
+- **other:**
+
+**Firecracker and Cloud Hypervisor:** neither has a stand-in for itself.
+Kata's tests of its hypervisor layer use a mock hypervisor in the test
+code, which is a.
+
+**Decision:** a, on 2026-12-29.
+
+### 5. How the systemd unit is tested
+
+`KillMode=process` is what keeps guests alive across a restart of the
+unit, and the automated tests kill `naosd` directly, which does not
+exercise it.
+
+- **a.** By a person, once, as Phase 4 lists, and the result written
+  down. The unit is an example and small.
+- **b.** In CI, with `systemd-run --user` on the runner. It tests the
+  thing itself, and depends on what the runner's user session allows.
+- **c.** Not tested. The unit is documentation.
+- **other:**
+
+**Firecracker and Cloud Hypervisor:** neither ships a unit.
+
+**Decision:** a for this plan, on 2026-12-29, with b as what is wanted.
+Phase 4 tries the unit in CI. If the runner allows it, that test is kept
+and the check by a person is dropped. If it does not, the check by a
+person stands and the reason is written down.
+
+### 6. What `just` and CI act on
+
+`CLAUDE.md` says the recipes act on the crate for the current host. On
+Linux there will be three.
+
+- **a.** On every crate of the host: `naos-api`, `naos-linux` and
+  `naos-manager` on Linux, `naos-macos` on macOS. One `just ci`, and
+  `just crate=<name> test` still narrows it.
+- **b.** The whole workspace, always. `naos-macos` is a placeholder that
+  builds anywhere today, and that will stop being true.
+- **c.** One crate at a time, as now, with CI running each.
+- **other:**
+
+**Firecracker and Cloud Hypervisor:** both test the whole workspace at
+once, which is b. Neither has a crate for another host.
+
+**Decision:** a, on 2026-12-29.
+
+### 7. One pull request for each phase
+
+- **a.** Yes, as IMPL-0006 did, each on a branch from `main` with the
+  `dont-release` label. Phases 3 and 4 may each be two if they grow past
+  what can be read in a sitting.
+- **b.** One for each task group.
+- **other:**
+
+**Firecracker and Cloud Hypervisor:** does not apply.
+
+**Decision:** a, on 2026-12-29: one pull request for each phase, so that
+there are fewer of them. (b was recorded first, by mistake about which
+of the two meant fewer, and corrected the same day.)
+
+### 8. Whether a release is made along the way
+
+Every pull request so far has carried `dont-release`.
+
+- **a.** No release until Phase 6 is done. The manager is not usable
+  before then.
+- **b.** A release after Phase 2, of the VMM with `watch` and `--id`.
+- **other:**
+
+**Firecracker and Cloud Hypervisor:** does not apply.
+
+**Decision:** a, on 2026-12-29.
+
+<!--docz:references:start-->
+## References
+
+- DESIGN-0007, `docs/design/0007-naos-manager.md`: what is built
+- [[0007-management-and-control-api]]: the layers
+- [[0011-one-process-per-vm]]: one VM for each VMM process
+- [[0012-federated-hosts-before-a-replicated-cluster]]: what is left room
+  for
+- [[0010-guest-isolation-jailer]], [[0008-observability-and-metrics-via-rondo]]:
+  what is left out
+- DESIGN-0006 and IMPL-0006, `0006-vm-definition-and-control-socket.md`:
+  the VMM's definition and socket, and how the last plan was run
+- `crates/naos-linux/src/config.rs`, `protocol.rs`, `api.rs`,
+  `control.rs`: what moves and what changes
+
+<!--docz:references:end-->

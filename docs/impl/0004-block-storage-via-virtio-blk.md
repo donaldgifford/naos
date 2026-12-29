@@ -14,6 +14,8 @@ created: 2026-07-06
 **Date:** 2026-07-06
 
 <!--toc:start-->
+<!-- markdownlint-capture -->
+<!-- markdownlint-disable MD013 -->
 - [Objective](#objective)
 - [Scope](#scope)
   - [In Scope](#in-scope)
@@ -46,6 +48,7 @@ created: 2026-07-06
 - [File Changes](#file-changes)
 - [Testing Plan](#testing-plan)
 - [References](#references)
+<!-- markdownlint-restore -->
 <!--toc:end-->
 
 ## Objective

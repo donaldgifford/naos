@@ -14,6 +14,8 @@ created: 2026-07-05
 **Date:** 2026-07-05
 
 <!--toc:start-->
+<!-- markdownlint-capture -->
+<!-- markdownlint-disable MD013 -->
 - [Overview](#overview)
 - [Goals and Non-Goals](#goals-and-non-goals)
   - [Goals](#goals)
@@ -41,6 +43,7 @@ created: 2026-07-05
   - [6. Where connectivity setup lives](#6-where-connectivity-setup-lives)
   - [7. CI capability for the SSH test](#7-ci-capability-for-the-ssh-test)
 - [References](#references)
+<!-- markdownlint-restore -->
 <!--toc:end-->
 
 ## Overview

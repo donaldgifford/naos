@@ -14,6 +14,8 @@ created: 2026-07-05
 **Date:** 2026-07-05
 
 <!--toc:start-->
+<!-- markdownlint-capture -->
+<!-- markdownlint-disable MD013 -->
 - [Overview](#overview)
 - [Goals and Non-Goals](#goals-and-non-goals)
   - [Goals](#goals)
@@ -36,6 +38,7 @@ created: 2026-07-05
   - [3. Transport locking granularity](#3-transport-locking-granularity)
   - [4. Device-slot table shape](#4-device-slot-table-shape)
 - [References](#references)
+<!-- markdownlint-restore -->
 <!--toc:end-->
 
 ## Overview

@@ -1,7 +1,7 @@
 ---
 id: ADR-0007
 title: "Management and control API"
-status: Proposed
+status: Accepted
 author: Donald Gifford
 created: 2026-07-05
 ---
@@ -10,6 +10,8 @@ created: 2026-07-05
 # 0007. Management and control API
 
 <!--toc:start-->
+<!-- markdownlint-capture -->
+<!-- markdownlint-disable MD013 -->
 - [Status](#status)
 - [Context](#context)
 - [Decision](#decision)
@@ -19,19 +21,34 @@ created: 2026-07-05
   - [Neutral](#neutral)
 - [Alternatives Considered](#alternatives-considered)
 - [Open Questions](#open-questions)
+  - [1. What to do with this record](#1-what-to-do-with-this-record)
+  - [2. The manager's API protocol](#2-the-managers-api-protocol)
+  - [3. What the manager speaks to a VMM](#3-what-the-manager-speaks-to-a-vmm)
+  - [4. The manager's language](#4-the-managers-language)
+  - [5. How VMMs outlive the manager](#5-how-vmms-outlive-the-manager)
+  - [6. Crate names](#6-crate-names)
+  - [7. When the manager is designed](#7-when-the-manager-is-designed)
 - [References](#references)
+<!-- markdownlint-restore -->
 <!--toc:end-->
 
 ## Status
 
-Proposed
+Accepted (2026-12-29)
 
 > **Reviewed on 2026-12-24.** This record was written on 2026-07-05 to keep
 > a known need from being forgotten, and was not to be accepted until a VM
 > booted through M4 and the process model was decided. Both are now true
 > (IMPL-0005 is complete; [[0011-one-process-per-vm]] is accepted). The
-> text below is the proposal as it stands after that review. It stays
-> Proposed, by choice, until the manager is closer to being built.
+> text below is the proposal as it stands after that review. It stayed
+> Proposed, by choice, until the manager was designed.
+>
+> **Changed on 2026-12-27**, while the manager was being designed
+> (DESIGN-0007, `docs/design/0007-naos-manager.md`). The manager's API is
+> HTTP and JSON and not ConnectRPC, there is a third layer, and the text
+> below was rewritten to say so. Question 2 keeps both answers.
+>
+> **Accepted on 2026-12-29**, with DESIGN-0007.
 
 ## Context
 
@@ -52,9 +69,13 @@ Since this record was first written:
 - The author set out where the project is going: naos is the project, made
   of several crates. The VMMs are `naos-linux` and `naos-macos`, one for
   each host. A **manager** runs and supervises the
-  VMM processes and offers an API over **ConnectRPC**. A command-line
-  client talks to the manager directly, and later an API service and a web
-  interface do.
+  VMM processes and offers an API. A command-line client talks to the
+  manager directly, and later other services and a web interface do. The
+  API was to be ConnectRPC, and on 2026-12-27 became HTTP and JSON
+  (question 2).
+- On 2026-12-27 the author added a third layer: hosts joined together, so
+  that any host's API shows every host. It is a mode of the same manager,
+  and services built on the API are separate programs above it.
 
 So the need this record tracks has split into two layers, and only the
 first is designed.
@@ -86,8 +107,9 @@ first is designed.
 ```mermaid
 flowchart TB
     cli["CLI client"] --> mgr
-    api["API service, web UI<br/>(later)"] --> mgr
-    mgr["naos manager<br/>ConnectRPC API"]
+    api["other services, web UI<br/>(later)"] --> mgr
+    peers["managers on other hosts<br/>(later, ADR-0012)"] <--> mgr
+    mgr["naos manager, one for each host<br/>HTTP and JSON API"]
     mgr -- "per-VM socket<br/>(DESIGN-0006)" --> vmm1["VMM process<br/>one VM"]
     mgr -- "per-VM socket" --> vmm2["VMM process<br/>one VM"]
     mgr -- "per-VM socket" --> vmm3["VMM process<br/>one VM"]
@@ -95,7 +117,7 @@ flowchart TB
 
 ## Decision
 
-naos is controlled in two layers.
+naos is controlled in layers. Two are decided here, and a third is named.
 
 1. **Each VMM is controlled through its own definition and socket.** This
    is DESIGN-0006, and it is decided.
@@ -105,6 +127,18 @@ naos is controlled in two layers.
    tap, address and disk, knows what is running, and offers an API that
    clients use. It talks to each VMM through the socket of layer 1 and by
    no other way.
+
+3. **Hosts can be joined together**, so that one host's API answers for
+   all of them. This is a mode of the manager and not another program.
+   How is [[0012-federated-hosts-before-a-replicated-cluster]], which is
+   a proposal.
+
+The manager's API is HTTP and JSON. Its types are written once, in Rust.
+An OpenAPI document is generated from them, and clients in other
+languages are generated from the document.
+
+The VMM does not need the manager. It stays a program that runs and
+controls one VM by itself.
 
 Three properties of the manager are part of this decision, because they
 shape what is built under it:
@@ -136,8 +170,8 @@ after the per-VM socket exists.
 
 - Until the manager exists, running several VMs is done by hand: a tap, an
   address, a definition and a command for each.
-- Two protocols: lines of JSON to a VMM, ConnectRPC to the manager. The
-  manager translates.
+- Two protocols: lines of JSON to a VMM, HTTP and JSON to the manager.
+  The manager translates.
 - The manager needs privilege, or a helper that has it, to make taps. The
   VMM does not.
 
@@ -157,18 +191,27 @@ after the per-VM socket exists.
   socket. Rejected as the end state: it cannot allocate addresses or taps,
   has no API for a client or a web interface, and running many VMs
   manageably is a goal of naos.
-- **One protocol, with VMMs speaking ConnectRPC too.** See open
-  question 3.
-- **HTTP with JSON and no schema, for the manager's API.** Simple to call
-  by hand. Rejected in favour of an API defined in one schema that
-  generates the server, the CLI's client and a browser's client.
+- **One protocol, with VMMs speaking the manager's protocol too.** See
+  open question 3.
+- **ConnectRPC for the manager's API.** The first choice, with a protobuf
+  schema that generates the server and its clients. Set aside on
+  2026-12-27: its Rust crate is pre-1.0 and changes often, the build
+  would need `protoc`, and a VM's definition, already a Rust type, would
+  be written again as a protobuf message.
+- **HTTP with JSON and no schema.** Simple to call by hand, and every
+  client written by hand. Rejected in favour of an OpenAPI document
+  generated from the Rust types.
+- **One binary for the VMM and the manager**, with a role chosen when it
+  starts. Considered on 2026-12-27 and rejected: the VMM is to stay small
+  and usable alone, as Firecracker and Cloud Hypervisor are.
 
 ## Open Questions
 
 Each question has lettered options. **a** is the recommendation, the
 others are alternatives, and **other** is for an answer not listed.
-The answers below were given on 2026-12-24. They say where things stand,
-and they are not final while this record is Proposed.
+The answers below were given on 2026-12-24, and changed where a later
+date says so. They became final when this record was accepted, on
+2026-12-29.
 
 ### 1. What to do with this record
 
@@ -181,6 +224,8 @@ and they are not final while this record is Proposed.
 - **other:**
 
 **Decision:** c, on 2026-12-24. It stays Proposed until we are ready to accept it.
+
+**Accepted on 2026-12-29**, when the manager's design was.
 
 ### 2. The manager's API protocol
 
@@ -203,13 +248,18 @@ from the same handlers.
 
 **Decision:** a for now, on 2026-12-24. Not final: this record is not accepted.
 
+**Changed on 2026-12-27:** other. HTTP and JSON, with the types written in
+Rust, an OpenAPI document generated from them, and clients generated from
+the document. The reasons and the options weighed are in DESIGN-0007,
+question 18.
+
 ### 3. What the manager speaks to a VMM
 
 - **a.** The per-VM socket as DESIGN-0006 defines it: one JSON object per
   line. The VMM stays small, synchronous, and free of protobuf, an HTTP
   stack and an async runtime.
-- **b.** ConnectRPC on the per-VM socket too, so there is one protocol and
-  one schema. This would reopen DESIGN-0006's question 2 and put an HTTP
+- **b.** The manager's protocol on the per-VM socket too, so there is one
+  protocol and one schema. This would reopen DESIGN-0006's question 2 and put an HTTP
   stack and an async runtime in the VMM.
 - **other:**
 
@@ -225,6 +275,10 @@ from the same handlers.
 - **other:**
 
 **Decision:** a, on 2026-12-24. Rust by preference. If ConnectRPC turns out not to suit Rust, the protocol is what gets looked at again, later.
+
+**On 2026-12-27:** still Rust, confirmed when the protocol changed
+(question 2). Programs above the API can be in any language, through a
+generated client.
 
 ### 5. How VMMs outlive the manager
 
@@ -281,6 +335,9 @@ once a macOS backend exists.
 - [[0008-observability-and-metrics-via-rondo]]
 - [[0009-naos-vmm-hypervisor-abstraction-layer]]
 - [[0010-guest-isolation-jailer]]
-- `connectrpc/connect-rust`, the Rust implementation of ConnectRPC
+- DESIGN-0007, `docs/design/0007-naos-manager.md`: the manager
+- [[0012-federated-hosts-before-a-replicated-cluster]]: hosts joined
+- `connectrpc/connect-rust`, the Rust implementation of ConnectRPC, for
+  the protocol not taken
 - `ARCHITECTURE.md` — "Open architectural questions" (process model, API
   surface)

@@ -14,6 +14,8 @@ created: 2026-07-05
 **Date:** 2026-07-05
 
 <!--toc:start-->
+<!-- markdownlint-capture -->
+<!-- markdownlint-disable MD013 -->
 - [Overview](#overview)
 - [Goals and Non-Goals](#goals-and-non-goals)
   - [Goals](#goals)
@@ -37,6 +39,7 @@ created: 2026-07-05
   - [3. Host escape hatch with ISIG off](#3-host-escape-hatch-with-isig-off)
   - [4. busybox provenance](#4-busybox-provenance)
 - [References](#references)
+<!-- markdownlint-restore -->
 <!--toc:end-->
 
 ## Overview
