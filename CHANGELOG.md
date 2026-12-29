@@ -183,6 +183,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - The adoption test waits for the request it looks for
 - A second assertion waits for its request, and a time has more room
 - Guests with network cards, in a namespace with a bridge of its own
+- Two waits that a slow runner showed were missing
 
 ### Miscellaneous Tasks
 

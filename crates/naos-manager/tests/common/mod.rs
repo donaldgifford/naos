@@ -446,9 +446,12 @@ impl Daemon {
         // A killed one leaves its socket. The new one's is waited for.
         let _ = std::fs::remove_file(self.socket());
         self.child = Some(self.spawn());
+        // Until it answers, and not until the file is there: a socket
+        // is a file from when it is bound, and takes connections from
+        // when it is listened on, which is a moment later.
         let end = Instant::now() + Duration::from_secs(30);
-        while !self.socket().exists() {
-            assert!(Instant::now() < end, "naosd never made its socket");
+        while std::os::unix::net::UnixStream::connect(self.socket()).is_err() {
+            assert!(Instant::now() < end, "naosd never served its socket");
             std::thread::sleep(Duration::from_millis(2));
         }
     }

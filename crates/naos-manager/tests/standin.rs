@@ -1561,14 +1561,13 @@ async fn events_come_in_order_for_two_vms_and_with_no_history() {
     manager.act("b", Action::Stop).await.unwrap();
     manager.act("a", Action::Resume).await.unwrap();
     manager.act("b", Action::Delete).await.unwrap();
-    // What a VMM does by itself is a change too, and so is its end.
+    // What a VMM does by itself is a change too.
     vmm_a.tell(State::Paused, None);
-    vmm_a.kill_process();
 
     let none = Status::None;
     let of = |name: &str, state: State, status: Status| (name.to_owned(), state, status);
     assert_eq!(
-        next_events(&mut events, 13).await,
+        next_events(&mut events, 12).await,
         [
             of("a", State::Starting, none),
             of("a", State::Running, none),
@@ -1582,8 +1581,14 @@ async fn events_come_in_order_for_two_vms_and_with_no_history() {
             of("b", State::Deleting, none),
             of("b", State::Deleted, none),
             of("a", State::Paused, none),
-            of("a", State::Stopped, Status::Error),
         ]
+    );
+    // And so is its end. Not before the manager has heard the last: a
+    // VMM that ends at once after it speaks may be found ended first.
+    vmm_a.kill_process();
+    assert_eq!(
+        next_events(&mut events, 1).await,
+        [of("a", State::Stopped, Status::Error)]
     );
 
     // A second client hears what happens from now on, and the first
