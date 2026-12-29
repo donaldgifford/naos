@@ -479,6 +479,7 @@ $naos ctl --api-socket /tmp/naos.sock stop
 | Request         | What it does                                                    |
 | --------------- | --------------------------------------------------------------- |
 | `info`          | Prints the VM's state and status, naos's rule, the definition   |
+| `watch`         | Prints what `info` does on one line, and again at every change  |
 | `pause`         | Stops the guest where it is                                     |
 | `resume`        | Lets a paused guest go on                                       |
 | `stop`          | Ends the VM, as pulling its plug would                          |
@@ -646,6 +647,56 @@ $ naos-linux ctl --api-socket /tmp/naos.sock info
   does not start it again.
 - The status goes back to `none` when something asked of the VM succeeds. A
   request that was refused for the state the VM is in does not change it.
+
+`info` also says who is answering: the `pid` of the naos process, the
+`protocol` it speaks, which is `1`, and, if naos was started with `--id`, that
+name as `id`. naos makes nothing of the name. It is for whoever starts several
+to tell that what answers on a socket is the one they started:
+
+```console
+$ naos-linux --api-socket /tmp/web.sock --reusable --id web &
+$ naos-linux ctl --api-socket /tmp/web.sock info
+{
+  "state": "empty",
+  ...
+  "id": "web",
+  "pid": 41873,
+  "protocol": 1
+}
+```
+
+An id is any text on one line. An empty one, or one with a control character
+in it, is refused when naos is started.
+
+### Watching a VM
+
+`watch` is `info` that goes on. It prints what `info` says as one line, and
+then one more line each time any of it changes, until it is interrupted or
+naos ends:
+
+```console
+$ naos-linux ctl --api-socket /tmp/web.sock watch
+{"state":"empty","status":"none","error":null,"rule":"reusable","config":null,"id":"web","pid":41873,"protocol":1}
+{"state":"creating","status":"none","error":null,"rule":"reusable","config":null,...}
+{"state":"created","status":"none","error":null,"rule":"reusable","config":{"kernel":"vmlinux",...},...}
+{"state":"starting",...}
+{"state":"running",...}
+```
+
+Every change is a line, in the order it happened, including the states in the
+middle column that `info` can only catch by asking at the right moment. A
+guest that halts by itself is seen to go through `stopping` to `stopped`, and
+under `--reusable` one that resets is seen to stop and start again.
+
+On the socket, `watch` is `{"request": "watch"}`, answered with `{"ok":
+{...}}` as `info` is, and then with a line of that shape for each change. Two
+things follow from the connection being held open:
+
+- A connection that has sent `watch` may send nothing more. If it does, it is
+  told so and closed. Use another connection for requests.
+- naos does not wait for a watcher. One that stops reading is dropped when
+  what it has not read fills the socket's buffer, and has to connect again:
+  its first line is then what is so now.
 
 ## When it doesn't work
 

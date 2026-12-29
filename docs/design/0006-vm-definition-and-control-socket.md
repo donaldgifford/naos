@@ -222,6 +222,25 @@ sequenceDiagram
     T-->>C: {"error": "the VM is already running"}
 ```
 
+> **Added on 2026-12-29, for the manager (DESIGN-0007, IMPL-0007 Phase
+> 2).** The protocol gained one request and three fields. Nothing it had
+> was changed, and a client written before them is not wrong about
+> anything.
+>
+> - `watch` is answered as `info` is, and then again, with a line of the
+>   same shape, at every change of what `info` says, for as long as the
+>   connection is open. It is the one request that is answered more than
+>   once, so a connection that has sent it may send nothing more. A
+>   watcher that does not read is dropped when its socket's buffer is
+>   full. The API thread serves watchers, as it answers `info`: the
+>   control thread leaves each change for it and waits for nobody.
+> - `info` says who is answering, after what it says of the VM: `id`,
+>   which is the text naos was started with as `--id` and is absent
+>   without it, `pid`, and `protocol`, an integer that is `1`. The number
+>   goes up when a client written for the one before would be wrong about
+>   what a VMM says or does. A request or a field that is only new, like
+>   these, does not raise it.
+
 ### Requests and states
 
 ```mermaid

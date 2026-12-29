@@ -134,6 +134,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - One pull request for each phase of the manager's plan
 - The manager's stack works as designed (INV-0002)
 - The shared crate, and IMPL-0007 Phase 1 done
+- Watch, --id, and IMPL-0007 Phase 2 done
 
 ### Testing
 

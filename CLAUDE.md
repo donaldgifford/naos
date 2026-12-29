@@ -39,8 +39,9 @@ lints; crates live under `crates/`.
   to stop, a signal or a request, and decides what the process does under its
   rule: one-shot, one VM and the process ends with it, or `--reusable`, the
   process outlives its VMs. `api.rs` is the thread that serves the
-  control socket (`--api-socket`), speaking the protocol in `naos-api`,
-  `signals.rs` turns `SIGTERM` and
+  control socket (`--api-socket`), speaking the protocol in `naos-api`: it
+  answers `info` itself and tells each connection that sent `watch` of every
+  change the control thread reports. `signals.rs` turns `SIGTERM` and
   `SIGINT` into an orderly end, and the `ctl` subcommand is the client.
   `stdin.rs` forwards stdin to the guest's serial port from the event loop,
   and `term.rs` puts the terminal into raw mode for the length of a run.

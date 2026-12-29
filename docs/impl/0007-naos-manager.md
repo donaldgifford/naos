@@ -329,27 +329,27 @@ protocol, and that design gets a dated note.
 <!--docz:tasks:start-->
 #### Tasks
 
-- [ ] `--id <TEXT>`: a string the VMM is given and repeats. Refuse an
+- [x] `--id <TEXT>`: a string the VMM is given and repeats. Refuse an
       empty one and one with a control character
-- [ ] `info` gains `id` (absent without `--id`), `pid`, and
+- [x] `info` gains `id` (absent without `--id`), `pid`, and
       `protocol`, an integer that starts at 1
-- [ ] A `watch` request. The connection that sends it is answered with
+- [x] A `watch` request. The connection that sends it is answered with
       what `info` says, and then with one line for each change of state,
       status or error, until it closes
-- [ ] In `api.rs`: a list of watching connections, written to when the
+- [x] In `api.rs`: a list of watching connections, written to when the
       control thread publishes. A watcher that does not read is dropped
       when its buffer is full, and the VM is not held up by it
-- [ ] A watcher sends nothing more: a line from it after `watch` closes
+- [x] A watcher sends nothing more: a line from it after `watch` closes
       the connection with an error
-- [ ] `ctl watch`, which prints each line until interrupted
-- [ ] Unit tests: the request parses; a watcher gets the first line and
+- [x] `ctl watch`, which prints each line until interrupted
+- [x] Unit tests: the request parses; a watcher gets the first line and
       each change in order; two watchers both get them; a slow watcher is
       dropped and the others are not; `info` still answers at once while
       a watcher is attached
-- [ ] Guest tests: a watcher sees `running`, then `paused`, `running`,
+- [x] Guest tests: a watcher sees `running`, then `paused`, `running`,
       and, when the guest halts, `stopped`; under `--reusable` a guest
       that resets is seen to stop and start
-- [ ] A dated note in DESIGN-0006, and the new request and fields in
+- [x] A dated note in DESIGN-0006, and the new request and fields in
       `DEVELOPMENT.md`
 
 <!--docz:tasks:end-->
@@ -369,6 +369,60 @@ protocol, and that design gets a dated note.
   additions break no client of the socket as it was
 
 <!--docz:criteria:end-->
+
+#### Notes
+
+What was built, where a task leaves it open:
+
+- A change is whatever makes `info` say something else. The control
+  thread reports after everything it does, and reporting the same thing
+  again is not a change, so a watcher gets no line twice.
+- The changes are kept in the report, numbered, until the API thread
+  takes them. A watcher remembers the number it was last told, which is
+  what keeps a watcher that has just come from being told of a change
+  twice, or of one older than its first line. Without a socket nothing is
+  kept.
+- A watcher's buffer is its socket's. The write that does not fit fails,
+  and that watcher is dropped.
+- `id`, `pid` and `protocol` come last in `info`, so that a line starts
+  as it did. `protocol::VERSION` is the number, and `protocol::check_id`
+  the rule for an id, both in `naos-api` for the manager to use.
+- `ctl watch` prints each line as it comes, not indented, so that a line
+  is a change. It ends with status 0 when naos closes the connection.
+- When naos ends, the API thread writes what is left to the watchers
+  before it goes, so that the last line of a one-shot VMM's watcher is
+  `stopped`.
+
+Against the success criteria:
+
+- A watcher's line came within a tenth of a second of the request being
+  answered, for `start`, `pause`, `resume` and a guest's halt, in every
+  one of 30 runs of the guest tests one after another and in each run of
+  the whole suite. The tests fail if one does not.
+- A guest that lives for two seconds: its watcher saw `creating`,
+  `created`, `starting`, `running`, `stopping`, `stopped` and then the end
+  of the connection, with nothing else between.
+- A watcher that reads nothing: 400 changes of 32 KiB each reached
+  another watcher in order, the slowest in well under a second, and
+  `pause` and `info` were answered meanwhile. The one that did not read
+  had been dropped.
+- `info` from a VMM started with `--id "web 1"` says that id, the pid of
+  the process, and `"protocol": 1`. Without `--id` there is no `id`.
+- 421 tests run and pass, none skipped: the 409 of Phase 1 and 12 new
+  ones. Existing tests changed only where they build an `Info` by hand,
+  which has three more fields, where they list every request, which has
+  one more, and in one line that compares a whole `info` as text.
+
+Broken on purpose, and seen to fail a test: the same report told twice
+(2 tests), a watcher that does not read kept (1), more lines from a
+watcher let through (1), control characters allowed in an id (1), the id
+left out of `info` (2), and only the last change kept (2).
+
+One was not caught: with the API thread's last write to its watchers
+taken out, every test still passes. The write is for a wake-up that
+brings the end of the thread before the change that came first, and
+`epoll` has not been seen to do that. It stays, because nothing promises
+that order, and it has no test.
 <!--docz:phase:end-->
 
 ---
