@@ -55,12 +55,14 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Naos-net.sh touches only taps, and a tap has one address
 - A private socket from its first moment, and a second signal kills
 - A VM that fails leaves a reusable naos with a stopped VM, not dead
+- Naos-api builds with no feature on
 
 ### Refactor
 
 - *(naos-linux)* Run the vCPU on its own thread
 - Let a virtio device say how much of a request it wrote
 - Let a device watch any descriptor, edge-triggered
+- A VM's definition and the control protocol move to naos-api
 
 ### Documentation
 
@@ -130,6 +132,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Answers to the questions of the manager's plan
 - One pull request for each phase of the manager's plan
 - The manager's stack works as designed (INV-0002)
+- The shared crate, and IMPL-0007 Phase 1 done
 
 ### Testing
 
@@ -164,4 +167,5 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Build the docs in the lint job
 - Add an ext4 disk image to boot from
 - Copy the guest test files into new worktrees
+- Just and CI act on every crate of the host
 

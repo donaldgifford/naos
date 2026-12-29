@@ -21,7 +21,6 @@ mod event_loop;
 mod kernel;
 mod memory;
 mod mmio;
-mod protocol;
 mod serial;
 mod signals;
 mod stdin;
@@ -31,7 +30,7 @@ mod virtio;
 mod vm;
 
 use config::{Cidr, ConsoleConfig, DriveConfig, NetConfig, VmConfig};
-use protocol::{Request, Rule};
+use naos_api::protocol::{self, Request, Rule};
 use virtio::block::{CacheMode, EngineKind};
 use virtio::net::Mac;
 

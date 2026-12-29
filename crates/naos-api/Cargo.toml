@@ -1,0 +1,35 @@
+[package]
+name = "naos-api"
+version = "0.1.0"
+description = "What naos programs say to each other: a VM's definition, the VMM's control protocol, and the manager's API types"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish = false
+
+[features]
+# clap: the disk settings and the names of the requests are also words on
+# the VMM's command line, and it turns this on to have them parse there.
+# Nothing else needs it.
+clap = ["dep:clap"]
+# openapi: the types can describe themselves for an OpenAPI document. The
+# manager turns this on. The VMM does not, and so gains no dependency.
+openapi = ["dep:utoipa"]
+
+[dependencies]
+anyhow.workspace = true
+clap = { version = "4.6.1", features = ["derive"], optional = true }
+serde.workspace = true
+serde_json.workspace = true
+# utoipa: makes an OpenAPI schema from a type. `preserve_order` keeps the
+# document the same from run to run, so that it can be compared with a file.
+utoipa = { version = "6.0.0", features = ["preserve_order"], optional = true }
+
+[dev-dependencies]
+# The tests go through the requests by their command-line names, with or
+# without the feature.
+clap = { version = "4.6.1", features = ["derive"] }
+
+[lints]
+workspace = true

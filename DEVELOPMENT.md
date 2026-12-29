@@ -792,18 +792,19 @@ installs `just`; run it with no arguments to see all recipes.
 ```bash
 just check              # pre-commit gate: format check, clippy, tests
 just ci                 # everything CI runs, plus the repo linters and docs
-just build              # build this host's crate (add --release if needed)
-just test               # run its tests with nextest
-just run --kernel testdata/vmlinux --mem 256   # run it with args
+just build              # build this host's crates (add --release if needed)
+just test               # run their tests with nextest
+just run --kernel testdata/vmlinux --mem 256   # run the VMM with args
 just strace             # boot the test kernel and trace KVM ioctls
 just fmt                # format Rust and TOML
 ```
 
-Recipes act on the crate for the current host. To target the other one, override
-the `crate` variable, which must come before the recipe name:
+Recipes act on the crates for the current host: on Linux, `naos-api` and
+`naos-linux`. To narrow a recipe to one crate, set the `crate` variable, which
+must come before the recipe name:
 
 ```bash
-just crate=naos-macos build
+just crate=naos-api test
 ```
 
 Once `naos-macos` depends on Hypervisor.framework, building it on Linux will

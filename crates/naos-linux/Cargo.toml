@@ -19,7 +19,7 @@ categories = ["virtualization"]
 
 
 [dependencies]
-anyhow = "1.0.102"
+anyhow.workspace = true
 clap = { version = "4.6.1", features = ["derive"] }
 event-manager = "0.4.2"
 # io-uring: the kernel's asynchronous I/O interface, which the disk uses so
@@ -41,11 +41,11 @@ virtio-bindings = "0.2.7"
 virtio-queue = "0.17.0"
 vm-superio = "0.8.1"
 vmm-sys-util = "0.15.0"
-# serde and serde_json: a VM's definition is read from a JSON file
-# (`config.rs`), and the control socket speaks JSON. They are the only
-# dependencies that are not about virtualization or the command line.
-serde = { version = "1.0.230", features = ["derive"] }
-serde_json = "1.0.157"
+# naos-api: a VM's definition and the control socket's protocol, which the
+# manager shares. `clap` makes the two disk settings parse as flags.
+naos-api = { path = "../naos-api", features = ["clap"] }
+serde.workspace = true
+serde_json.workspace = true
 # Planned MVP dependencies (see DESIGN-naos-linux "Crate dependencies"):
 #   kvm-ioctls, kvm-bindings  — KVM API wrappers
 #   vm-memory                 — guest memory abstraction

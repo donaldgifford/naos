@@ -5,7 +5,7 @@
 
 [workspace]
 resolver = "2"
-members = ["crates/naos-linux", "crates/naos-macos"]
+members = ["crates/naos-api", "crates/naos-linux", "crates/naos-macos"]
 
 [workspace.package]
 edition = "2024"
@@ -16,10 +16,13 @@ license = "Apache-2.0"
 repository = "https://github.com/donaldgifford/naos"
 
 [workspace.dependencies]
-# Shared crate versions will be declared here as they are introduced by
-# concrete code. Deliberately empty for now — no dependency is "shared"
-# until two crates actually need it, and no crate is using any dependency
-# yet. See DESIGN-naos-linux for the planned dependency list.
+# A dependency is declared here once a second crate needs it, and in the
+# crate that uses it until then.
+anyhow = "1.0.102"
+# serde and serde_json: a VM's definition is read from a JSON file, and the
+# control socket speaks JSON.
+serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 
 # Workspace-wide lint configuration. These lints only apply to crates that opt
 # in with `[lints] workspace = true`; a member without that table is not linted.
