@@ -17,7 +17,7 @@ use anyhow::{Context, Result, bail};
 use naos_api::config::NetConfig;
 use naos_api::manager::{ApiError, ErrorCode, Vm};
 use naos_api::protocol::{Info, Request, State, Status};
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 
 use crate::adopt::{self, Found};
 use crate::net::{self, Network};
@@ -36,6 +36,9 @@ pub struct Limits {
     /// For a VMM to end after each way of asking it to: `shutdown` on its
     /// socket, a `SIGTERM`, a second `SIGTERM`, and a `SIGKILL`.
     pub stop: Duration,
+    /// For a client that follows a console or the events to take what it
+    /// is sent. One that does not is dropped.
+    pub reader: Duration,
 }
 
 impl Default for Limits {
@@ -44,6 +47,7 @@ impl Default for Limits {
             start: Duration::from_secs(30),
             answer: vmm::ANSWER_LIMIT,
             stop: Duration::from_secs(10),
+            reader: Duration::from_secs(30),
         }
     }
 }
@@ -67,6 +71,9 @@ pub struct Shared {
     pub limits: Limits,
     /// The network a VM's card is on, or why no VM can have a card.
     pub network: Result<Network, String>,
+    /// Where each change of a VM's state or status is told, to whoever
+    /// follows the events.
+    pub events: broadcast::Sender<Vm>,
 }
 
 /// The answer to something asked of a VM.
@@ -299,7 +306,14 @@ impl Task {
             .context("The write of a record was cut off")
             .and_then(|written| written);
         self.published.send_replace(self.vm());
+        self.tell();
         written
+    }
+
+    /// Tell whoever follows the events what the VM now is. That nobody
+    /// does is no failure.
+    fn tell(&self) {
+        let _ = self.shared.events.send(self.vm());
     }
 
     /// The same, for a change nobody is waiting to be told failed: a
@@ -626,6 +640,7 @@ impl Task {
         self.record.status = Status::None;
         self.record.status_message.clear();
         self.published.send_replace(self.vm());
+        self.tell();
         Ok(self.vm())
     }
 

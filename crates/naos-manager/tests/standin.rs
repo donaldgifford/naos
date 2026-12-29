@@ -6,11 +6,14 @@ mod common;
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use common::{Mode, SLEEPING_VMM, SLOW_TO_END_VMM, STUBBORN_VMM, StandIn, alive, scratch};
 use naos_api::manager::{ApiError, CreateVm, ErrorCode, NetworkSpec, Vm, VmSpec};
 use naos_api::protocol::{Request, State, Status};
+use naos_manager::api::{self, Peer};
+use naos_manager::client::{Client, Followed};
 use naos_manager::config::{NetworkConfig, NetworkKind};
 use naos_manager::manager::Manager;
 use naos_manager::net::{self, Network};
@@ -34,6 +37,7 @@ fn short() -> Limits {
         start: Duration::from_secs(10),
         answer: Duration::from_secs(10),
         stop: Duration::from_secs(10),
+        reader: Duration::from_secs(10),
     }
 }
 
@@ -754,6 +758,7 @@ fn quick() -> Limits {
         start: Duration::from_secs(10),
         answer: Duration::from_millis(300),
         stop: Duration::from_millis(300),
+        reader: Duration::from_secs(10),
     }
 }
 
@@ -1316,6 +1321,380 @@ async fn a_start_that_cannot_make_the_tap_fails_and_leaves_nothing() {
          changed since the VM was created"
     );
     assert_eq!(address(&manager.get("web").unwrap()), "10.0.16.2/24");
+    manager.shutdown().await;
+    let _ = std::fs::remove_dir_all(paths.state.parent().unwrap());
+}
+
+/// The API of a manager, served on a socket of its own, and a client of
+/// it. The serving ends with the test's runtime.
+fn served(paths: &Paths, manager: Manager) -> (Arc<Manager>, Client) {
+    let manager = Arc::new(manager);
+    let socket = paths.state.parent().unwrap().join("api.sock");
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    let app = api::router(Arc::clone(&manager));
+    tokio::spawn(async move {
+        axum::serve(listener, app.into_make_service_with_connect_info::<Peer>())
+            .await
+            .unwrap();
+    });
+    (manager, Client::new(&socket))
+}
+
+/// Read what is followed until it holds `wanted`, and return all of it.
+async fn until_sent(followed: &mut Followed, mut had: String, wanted: &str) -> String {
+    while !had.contains(wanted) {
+        let piece = tokio::time::timeout(Duration::from_secs(10), followed.next())
+            .await
+            .unwrap_or_else(|_| panic!("{wanted:?} was never sent; this was: {had:?}"))
+            .unwrap()
+            .unwrap_or_else(|| panic!("it ended before {wanted:?}; this was: {had:?}"));
+        had.push_str(&String::from_utf8_lossy(&piece));
+    }
+    had
+}
+
+/// Read what is followed to its end, and return how much there was.
+async fn to_the_end(followed: &mut Followed) -> usize {
+    let mut length = 0;
+    loop {
+        let piece = tokio::time::timeout(Duration::from_secs(10), followed.next())
+            .await
+            .expect("it did not end")
+            .unwrap();
+        match piece {
+            Some(piece) => length += piece.len(),
+            None => return length,
+        }
+    }
+}
+
+fn append(path: &std::path::Path, text: &str) {
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(path)
+        .unwrap();
+    file.write_all(text.as_bytes()).unwrap();
+}
+
+/// How many files this process has open on `path`.
+fn open_on(path: &std::path::Path) -> usize {
+    std::fs::read_dir("/proc/self/fd")
+        .unwrap()
+        .filter_map(|entry| std::fs::read_link(entry.ok()?.path()).ok())
+        .filter(|target| target == path)
+        .count()
+}
+
+/// The whole of an answer that ends.
+async fn whole(client: &Client, path: &str) -> String {
+    let (status, body) = client.send(hyper::Method::GET, path, None).await.unwrap();
+    assert_eq!(status, 200, "{path}");
+    String::from_utf8(body).unwrap()
+}
+
+// A console is the file a guest's output goes to. It is read whole, and
+// followed: what is added is sent as it is added, to a follower that was
+// there before the file was, until the follower goes or the VM is
+// deleted.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_console_is_read_whole_and_followed() {
+    let Host {
+        manager,
+        paths,
+        vmm: _,
+    } = Host::new("console", SLEEPING_VMM, short()).await;
+    let (manager, client) = served(&paths, manager);
+    let spec = || VmSpec::new(PathBuf::from("/k"));
+    for name in ["web", "late"] {
+        let new = CreateVm {
+            name: name.to_owned(),
+            spec: spec(),
+        };
+        manager.create(new).await.unwrap();
+    }
+    let console = paths.console("web");
+
+    // A VM that was never started has printed nothing.
+    assert_eq!(whole(&client, "/v1/vms/web/console").await, "");
+    append(&console, "one\n");
+    assert_eq!(whole(&client, "/v1/vms/web/console").await, "one\n");
+    assert_eq!(
+        whole(&client, "/v1/vms/web/console?follow=false").await,
+        "one\n"
+    );
+    // What is not a VM, and what is not a query.
+    let (status, body) = client
+        .send(hyper::Method::GET, "/v1/vms/none/console", None)
+        .await
+        .unwrap();
+    let refused: ApiError = serde_json::from_slice(&body).unwrap();
+    assert_eq!((status, refused.code), (404, ErrorCode::NotFound));
+    let why = client
+        .follow("/v1/vms/web/console?follow=yes")
+        .await
+        .unwrap_err();
+    assert_eq!(
+        why.to_string(),
+        "the query \"follow=yes\" is not follow=true or follow=false"
+    );
+
+    // Followed: what is there, and then what is added.
+    let mut followed = client
+        .follow("/v1/vms/web/console?follow=true")
+        .await
+        .unwrap();
+    let had = until_sent(&mut followed, String::new(), "one\n").await;
+    assert_eq!(had, "one\n");
+    append(&console, "two\n");
+    let had = until_sent(&mut followed, had, "two\n").await;
+    append(&console, "three\n");
+    assert_eq!(
+        until_sent(&mut followed, had, "three\n").await,
+        "one\ntwo\nthree\n"
+    );
+    // What ends meanwhile is not the follower's end.
+    assert_eq!(
+        whole(&client, "/v1/vms/web/console").await,
+        "one\ntwo\nthree\n"
+    );
+
+    // A follower that was there before the console was.
+    let mut early = client
+        .follow("/v1/vms/late/console?follow=true")
+        .await
+        .unwrap();
+    let nothing = tokio::time::timeout(Duration::from_millis(200), early.next()).await;
+    assert!(nothing.is_err(), "{nothing:?}");
+    append(&paths.console("late"), "first\n");
+    assert_eq!(
+        until_sent(&mut early, String::new(), "first\n").await,
+        "first\n"
+    );
+
+    // A follower that goes away is no longer fed: the manager closes the
+    // file it was reading.
+    assert_eq!(open_on(&console), 1);
+    drop(followed);
+    let end = Instant::now() + Duration::from_secs(10);
+    while open_on(&console) > 0 {
+        assert!(Instant::now() < end, "a follower that left is still fed");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    // A VM that is deleted has printed its last.
+    manager.act("late", Action::Delete).await.unwrap();
+    assert_eq!(to_the_end(&mut early).await, 0);
+
+    // And a manager that ends says so to whoever follows.
+    let mut last = client
+        .follow("/v1/vms/web/console?follow=true")
+        .await
+        .unwrap();
+    until_sent(&mut last, String::new(), "three\n").await;
+    manager.end_following();
+    assert_eq!(to_the_end(&mut last).await, 0);
+    manager.shutdown().await;
+    let _ = std::fs::remove_dir_all(paths.state.parent().unwrap());
+}
+
+/// The events in `text`, each as the name, the state and the status of
+/// the VM it tells of, and what follows the last whole one.
+fn events_in(text: &str) -> (Vec<(String, State, Status)>, &str) {
+    let mut events = Vec::new();
+    let mut rest = text;
+    while let Some((event, after)) = rest.split_once("\n\n") {
+        let data = event
+            .strip_prefix("event: vm\ndata: ")
+            .unwrap_or_else(|| panic!("not an event: {event:?}"));
+        let vm: Vm = serde_json::from_str(data).unwrap();
+        events.push((vm.name, vm.state, vm.status));
+        rest = after;
+    }
+    (events, rest)
+}
+
+/// Read events until there are `count`.
+async fn next_events(followed: &mut Followed, count: usize) -> Vec<(String, State, Status)> {
+    let mut text = String::new();
+    loop {
+        let (events, _) = events_in(&text);
+        if events.len() >= count {
+            return events;
+        }
+        let piece = tokio::time::timeout(Duration::from_secs(10), followed.next())
+            .await
+            .unwrap_or_else(|_| panic!("{count} events never came; these did: {events:?}"))
+            .unwrap()
+            .expect("the events ended");
+        text.push_str(&String::from_utf8_lossy(&piece));
+    }
+}
+
+// Every change of a VM's state or status is an event, in the order the
+// changes were made, whichever VM they are of. A client is told of
+// nothing that happened before it connected.
+#[tokio::test(flavor = "multi_thread")]
+async fn events_come_in_order_for_two_vms_and_with_no_history() {
+    let host = Host::new("events", SLEEPING_VMM, short()).await;
+    // Before anyone listens.
+    let a = host.create("a").await;
+    let vmm_a = host.stand_in(&a);
+    let Host {
+        manager,
+        paths,
+        vmm: _,
+    } = host;
+    let (manager, client) = served(&paths, manager);
+    let mut events = client.follow("/v1/events").await.unwrap();
+
+    manager.act("a", Action::Start).await.unwrap();
+    let new = CreateVm {
+        name: "b".to_owned(),
+        spec: VmSpec::new(PathBuf::from("/k")),
+    };
+    let b = manager.create(new).await.unwrap();
+    let vmm_b = StandIn::at(&paths.vmm_socket("b"), &b.id, &paths.vm("b"));
+    manager.act("b", Action::Start).await.unwrap();
+    manager.act("a", Action::Pause).await.unwrap();
+    manager.act("b", Action::Stop).await.unwrap();
+    manager.act("a", Action::Resume).await.unwrap();
+    manager.act("b", Action::Delete).await.unwrap();
+    // What a VMM does by itself is a change too, and so is its end.
+    vmm_a.tell(State::Paused, None);
+    vmm_a.kill_process();
+
+    let none = Status::None;
+    let of = |name: &str, state: State, status: Status| (name.to_owned(), state, status);
+    assert_eq!(
+        next_events(&mut events, 13).await,
+        [
+            of("a", State::Starting, none),
+            of("a", State::Running, none),
+            of("b", State::Created, none),
+            of("b", State::Starting, none),
+            of("b", State::Running, none),
+            of("a", State::Paused, none),
+            of("b", State::Stopping, none),
+            of("b", State::Stopped, none),
+            of("a", State::Running, none),
+            of("b", State::Deleting, none),
+            of("b", State::Deleted, none),
+            of("a", State::Paused, none),
+            of("a", State::Stopped, Status::Error),
+        ]
+    );
+
+    // A second client hears what happens from now on, and the first
+    // hears it too.
+    let mut second = client.follow("/v1/events").await.unwrap();
+    manager.act("a", Action::Delete).await.unwrap();
+    let last = [
+        of("a", State::Deleting, Status::Error),
+        of("a", State::Deleted, none),
+    ];
+    assert_eq!(next_events(&mut second, 2).await, last);
+    assert_eq!(next_events(&mut events, 2).await, last);
+
+    manager.end_following();
+    assert_eq!(to_the_end(&mut events).await, 0);
+    drop((vmm_a, vmm_b));
+    manager.shutdown().await;
+    let _ = std::fs::remove_dir_all(paths.state.parent().unwrap());
+}
+
+// A client that follows and does not read is dropped: it is sent no
+// more, and its connection is ended. One that reads beside it misses
+// nothing, and nothing the manager does waits for either.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_follower_that_does_not_read_is_dropped() {
+    let limits = Limits {
+        reader: Duration::from_millis(300),
+        ..short()
+    };
+    let host = Host::new("slow", SLEEPING_VMM, limits).await;
+    // A VM that is long to tell of, so that a few events are more than a
+    // connection holds for a client that takes none.
+    let mut spec = VmSpec::new(PathBuf::from("/k"));
+    spec.cmdline = Some("x".repeat(64 * 1024));
+    let new = CreateVm {
+        name: "web".to_owned(),
+        spec,
+    };
+    let web = host.manager.create(new).await.unwrap();
+    let vmm = host.stand_in(&web);
+    host.manager.act("web", Action::Start).await.unwrap();
+    let Host {
+        manager,
+        paths,
+        vmm: _,
+    } = host;
+    let (manager, client) = served(&paths, manager);
+
+    // The console first: more of it than a connection holds.
+    let console = paths.console("web");
+    let line = "a line of a console that is long enough to be worth sending\n";
+    let much = line.repeat(8 * 1024 * 1024 / line.len());
+    append(&console, &much);
+    let mut idle = client
+        .follow("/v1/vms/web/console?follow=true")
+        .await
+        .unwrap();
+    let mut reading = client
+        .follow("/v1/vms/web/console?follow=true")
+        .await
+        .unwrap();
+    // One reads all of it. The other reads nothing for longer than it
+    // is waited for.
+    let mut had = 0;
+    while had < much.len() {
+        had += reading.next().await.unwrap().expect("it ended").len();
+    }
+    assert_eq!(had, much.len());
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    // What it is sent ends, short of what there was, and the file it was
+    // fed from is closed. The one that read goes on being fed.
+    let got = to_the_end(&mut idle).await;
+    assert!(
+        got < much.len(),
+        "all {got} bytes were sent to a client that read none"
+    );
+    append(&console, "more\n");
+    until_sent(&mut reading, String::new(), "more\n").await;
+    assert_eq!(open_on(&console), 1);
+
+    // The events: a client that takes none, and one that takes all.
+    let mut idle = client.follow("/v1/events").await.unwrap();
+    let mut reading = client.follow("/v1/events").await.unwrap();
+    let changes = 60;
+    let read = tokio::spawn(async move { next_events(&mut reading, changes).await.len() });
+    let began = Instant::now();
+    for _ in 0..changes / 2 {
+        manager.act("web", Action::Pause).await.unwrap();
+        manager.act("web", Action::Resume).await.unwrap();
+    }
+    // Nothing waited for the one that does not read.
+    assert!(
+        began.elapsed() < Duration::from_secs(20),
+        "{:?}",
+        began.elapsed()
+    );
+    assert_eq!(read.await.unwrap(), changes);
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    let mut text = String::new();
+    while let Some(piece) = tokio::time::timeout(Duration::from_secs(10), idle.next())
+        .await
+        .expect("a client that read nothing was never dropped")
+        .unwrap()
+    {
+        text.push_str(&String::from_utf8_lossy(&piece));
+    }
+    let (sent, _) = events_in(&text);
+    assert!(sent.len() < changes, "all {} events were sent", sent.len());
+
+    drop(vmm);
+    manager.end_following();
     manager.shutdown().await;
     let _ = std::fs::remove_dir_all(paths.state.parent().unwrap());
 }

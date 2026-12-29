@@ -180,12 +180,16 @@ pub async fn serve(paths: Paths, vmm: PathBuf, network: Result<Network, String>)
     eprintln!("naosd: serving {}", socket.display());
 
     let app = api::router(Arc::clone(&manager));
+    let following = Arc::clone(&manager);
     let served = axum::serve(listener, app.into_make_service_with_connect_info::<Peer>())
         .with_graceful_shutdown(async move {
             tokio::select! {
                 _ = terminate.recv() => {}
                 _ = interrupt.recv() => {}
             }
+            // The server waits for every connection to be done, and one
+            // that follows a console is not done until it is told.
+            following.end_following();
         })
         .await;
     // No client can ask for anything more. What was being done is

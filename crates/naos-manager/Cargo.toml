@@ -39,6 +39,7 @@ serde.workspace = true
 serde_json.workspace = true
 # tokio: the manager is I/O and waiting. The VMM stays synchronous.
 tokio = { version = "1.55.1", features = [
+  "fs",
   "io-util",
   "macros",
   "net",

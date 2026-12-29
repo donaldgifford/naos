@@ -111,6 +111,15 @@ enum Command {
         /// The VM's name.
         name: String,
     },
+    /// Print what a VM's guest has printed on its console, in every run.
+    Logs {
+        /// The VM's name.
+        name: String,
+
+        /// Go on printing what the guest prints, until interrupted.
+        #[arg(short, long)]
+        follow: bool,
+    },
     /// List every VM.
     Ls,
     /// Show one VM.
@@ -256,6 +265,26 @@ fn print_json(value: &impl serde::Serialize) -> Result<()> {
     print(&serde_json::to_string_pretty(value).context("Failed to print the answer")?)
 }
 
+/// Print a VM's console as it comes, with nothing added to it. With
+/// `follow` it ends when the manager stops sending: the VM was deleted,
+/// or the manager ended.
+async fn logs(client: &Client, name: &str, follow: bool) -> Result<()> {
+    let path = format!("/v1/vms/{name}/console?follow={follow}");
+    let mut console = client.follow(&path).await?;
+    let mut out = std::io::stdout();
+    while let Some(piece) = console.next().await? {
+        // At once: what is followed is being watched.
+        let written = out.write_all(&piece).and_then(|()| out.flush());
+        match written {
+            Ok(()) => {}
+            // Whoever was reading has gone, which is how following ends.
+            Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => return Ok(()),
+            Err(error) => return Err(error).context("Failed to print the console"),
+        }
+    }
+    Ok(())
+}
+
 /// Ask for something that answers with a VM, and print it: as JSON, or as
 /// its name and the state it is now in.
 async fn vm(client: &Client, json: bool, method: Method, path: &str) -> Result<()> {
@@ -340,6 +369,7 @@ async fn run(args: Args) -> Result<()> {
         Command::Pause { name } => vm(&client, json, Method::POST, &on(&name, "pause")).await,
         Command::Resume { name } => vm(&client, json, Method::POST, &on(&name, "resume")).await,
         Command::Rm { name } => vm(&client, json, Method::DELETE, &format!("/v1/vms/{name}")).await,
+        Command::Logs { name, follow } => logs(&client, &name, follow).await,
         Command::Ls => {
             let vms: Vec<Vm> = client.call(Method::GET, "/v1/vms", None::<&()>).await?;
             if json {

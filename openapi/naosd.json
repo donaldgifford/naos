@@ -2,7 +2,7 @@
   "openapi": "3.1.0",
   "info": {
     "title": "naosd",
-    "description": "The manager of a host's naos VMs. Every route is under /v1, every body is JSON, and every refusal has the body ApiError.",
+    "description": "The manager of a host's naos VMs. Every route is under /v1, and every refusal has the body ApiError. Every other body is JSON, but a console, which is text, and the events, which are server-sent events.",
     "license": {
       "name": "Apache-2.0",
       "identifier": "Apache-2.0"
@@ -10,6 +10,25 @@
     "version": "0.1.0"
   },
   "paths": {
+    "/v1/events": {
+      "get": {
+        "tags": [],
+        "summary": "Each change of a VM's state or status, from now on, as server-sent\nevents. An event is named `vm`, and its data is the VM as it then is,\nas `GET /v1/vms/{name}` would give it. A client that connects is told\nof nothing that happened before: what every VM is now is asked for\nwith `GET /v1/vms`. It does not end until the client goes away or\n`naosd` ends. A client that falls too far behind is dropped, and so\nknows that it missed something.",
+        "operationId": "events",
+        "responses": {
+          "200": {
+            "description": "The events: `event: vm`, and `data:` a Vm as JSON",
+            "content": {
+              "text/event-stream": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/host": {
       "get": {
         "tags": [],
@@ -175,6 +194,75 @@
           },
           "409": {
             "description": "The VM's state does not allow it",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/vms/{name}/console": {
+      "get": {
+        "tags": [],
+        "summary": "What a guest has printed on its console, in every run: the file, as\nit is. With `?follow=true` the answer does not end there: what is\nadded to the file is sent as it is added, until the client goes away,\nthe VM is deleted or `naosd` ends. A VM that was never started has an\nempty console, and following it waits for its first start.",
+        "operationId": "console",
+        "parameters": [
+          {
+            "name": "name",
+            "in": "path",
+            "description": "The VM's name",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "follow",
+            "in": "query",
+            "description": "Go on sending what is added to the console",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The console, as the guest printed it",
+            "content": {
+              "text/plain": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "The query is not one",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "There is no such VM",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "500": {
+            "description": "The console cannot be read",
             "content": {
               "application/json": {
                 "schema": {
