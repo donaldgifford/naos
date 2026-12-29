@@ -165,4 +165,5 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Build the docs in the lint job
 - Add an ext4 disk image to boot from
 - Copy the guest test files into new worktrees
+- Just and CI act on every crate of the host
 

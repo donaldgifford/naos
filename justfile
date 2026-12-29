@@ -7,34 +7,40 @@
 set shell := ["bash", "-eu", "-o", "pipefail", "-c"]
 
 # naos-linux needs KVM and naos-macos needs Hypervisor.framework, so neither is
-# expected to build on the other's host. Recipes therefore act on the crate for
-# this host instead of `--workspace`. Override with e.g.
-# `just crate=naos-macos build`.
+# expected to build on the other's host. Recipes therefore act on the crates
+# for this host instead of `--workspace`: on Linux, naos-api and naos-linux.
+# Name one to narrow a recipe to it, e.g. `just crate=naos-api test`.
 
-crate := if os() == "macos" { "naos-macos" } else { "naos-linux" }
+crate := ""
+host_crates := if os() == "macos" { "-p naos-macos" } else { "-p naos-api -p naos-linux" }
+packages := if crate == "" { host_crates } else { "-p " + crate }
+
+# The VMM for this host, which is what `just run` runs.
+
+vmm := if os() == "macos" { "naos-macos" } else { "naos-linux" }
 
 _default:
     @just --list --unsorted
 
-# Build this host's crate; extra args (e.g. --release) are passed through
+# Build this host's crates; extra args (e.g. --release) are passed through
 [group('build')]
 build *args:
-    cargo build -p {{ crate }} {{ args }}
+    cargo build {{ packages }} {{ args }}
 
 # Build the docs, treating rustdoc warnings as errors
 [group('build')]
 doc:
-    RUSTDOCFLAGS="-D warnings" cargo doc -p {{ crate }} --no-deps
+    RUSTDOCFLAGS="-D warnings" cargo doc {{ packages }} --all-features --no-deps
 
 # Remove build artifacts
 [group('build')]
 clean:
     cargo clean
 
-# Run this host's crate, e.g. just run --kernel testdata/vmlinux --mem 256
+# Run this host's VMM, e.g. just run --kernel testdata/vmlinux --mem 256
 [group('run')]
 run *args:
-    cargo run -p {{ crate }} -- {{ args }}
+    cargo run -p {{ vmm }} -- {{ args }}
 
 # Trace the KVM ioctls of a naos-linux run (Linux only)
 [group('run')]
@@ -56,7 +62,7 @@ fmt-check:
 # Lint with clippy, warnings as errors
 [group('lint')]
 clippy:
-    cargo clippy -p {{ crate }} --all-targets -- -D warnings
+    cargo clippy {{ packages }} --all-features --all-targets -- -D warnings
 
 # Check dependencies for advisories, licences, and sources
 [group('lint')]
@@ -82,25 +88,25 @@ lint-md:
 [group('lint')]
 lint: clippy deny lint-yaml lint-actions lint-md
 
-# There is no doctest recipe: naos-linux is a binary crate, and cargo only runs
-# doctests for libraries.
+# There is no doctest recipe: naos-linux is a binary crate, and naos-api,
+# which is a library, has no Rust examples in its docs.
 
 # Run the test suite with nextest; extra args are passed through
 [group('test')]
 test *args:
-    cargo nextest run -p {{ crate }} {{ args }}
+    cargo nextest run {{ packages }} --all-features {{ args }}
 
 # KVM-gated tests only count when /dev/kvm is accessible; see DEVELOPMENT.md.
 
 # Generate an lcov coverage report at lcov.info
 [group('test')]
 coverage:
-    cargo llvm-cov nextest -p {{ crate }} --lcov --output-path lcov.info
+    cargo llvm-cov nextest {{ packages }} --all-features --lcov --output-path lcov.info
 
 # Build an HTML coverage report and open it in a browser
 [group('test')]
 coverage-html:
-    cargo llvm-cov nextest -p {{ crate }} --html --open
+    cargo llvm-cov nextest {{ packages }} --all-features --html --open
 
 # Build the pinned x86_64 vmlinux for naos-linux tests
 [group('kernel')]
@@ -130,8 +136,8 @@ net-nat tap="naos-tap0":
 # Test net-nat with a guest and a second network namespace (asks for sudo)
 [group('network')]
 test-net-nat:
-    cargo build -p {{ crate }}
-    sudo ./scripts/test-net-nat.sh target/debug/{{ crate }}
+    cargo build -p {{ vmm }}
+    sudo ./scripts/test-net-nat.sh target/debug/{{ vmm }}
 
 # Remove a tap, and its NAT rule if there is one (asks for sudo)
 [group('network')]
