@@ -66,8 +66,9 @@ pub fn vmm_path() -> PathBuf {
 }
 
 /// `naos`, the client: `$NAOS_CLI`, or the one that was built beside this
-/// crate's own binaries. It is another crate's, so `just test` builds it
-/// first, and this fails when there is none.
+/// crate's own binaries. It is another crate's, and is built for that
+/// crate's own test of it, so it is there whenever every crate is tested.
+/// This fails when there is none.
 pub fn naos_path() -> PathBuf {
     let naos = std::env::var_os("NAOS_CLI").map_or_else(
         || {
