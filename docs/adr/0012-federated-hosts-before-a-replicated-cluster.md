@@ -107,6 +107,14 @@ flowchart TB
    token, and from then on hosts talk over TLS with certificates on both
    sides. Clients on the network use a token, as they do with one host.
 
+8. **All of this is in `naosd`, and none of it is in the VMM.**
+   `naos-linux` runs one VM and is spoken to on a Unix socket on its own
+   host, by its own host's manager. It never listens on a network, holds
+   no certificate, and does not know that other hosts exist. "A host", to
+   the others, is that host's `naosd`. Members, certificates, passing
+   requests on, choosing a host, and any store shared later are the
+   manager's.
+
 ### Supporting Data
 
 - **Proxmox VE replicates.** As understood, and not read again for this
@@ -221,6 +229,8 @@ have nothing to say, and the systems to compare with are those in
 **Firecracker and Cloud Hypervisor:** neither knows of any other host. No
 comparison applies.
 
+**Decision:** a, on 2026-12-29.
+
 ### 2. How a host knows the others
 
 - **a.** Each host keeps a list of members. `join` and `leave` are API
@@ -248,6 +258,8 @@ comparison applies.
 except Cloud Hypervisor during a live migration, where the two ends are
 told about each other by whoever runs them. Does not apply.
 
+**Decision:** a, on 2026-12-29: certificates on both sides, between managers.
+
 ### 4. Where a VM's host is chosen
 
 - **a.** In `naosd`, and only simply: a create that names no host goes to
@@ -261,6 +273,8 @@ told about each other by whoever runs them. Does not apply.
 
 **Firecracker and Cloud Hypervisor:** neither chooses. A microVM starts on
 the host its VMM was started on.
+
+**Decision:** a, on 2026-12-29.
 
 ### 5. What a VM is called across hosts
 
@@ -284,6 +298,8 @@ its host and nothing more, which is a's rule.
 - **other:**
 
 **Firecracker and Cloud Hypervisor:** does not apply.
+
+**Decision:** a, on 2026-12-29.
 
 <!--docz:alternatives:end-->
 
