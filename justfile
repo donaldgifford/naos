@@ -154,6 +154,12 @@ test-net-nat:
     cargo build -p {{ vmm }}
     sudo ./scripts/test-net-nat.sh target/debug/{{ vmm }}
 
+# Test dist/naosd.service: restart naosd under a running guest (needs a user systemd)
+[group('test')]
+test-unit:
+    cargo build {{ host_crates }}
+    ./scripts/test-systemd-unit.sh target/debug
+
 # Remove a tap, and its NAT rule if there is one (asks for sudo)
 [group('network')]
 net-down tap="naos-tap0":
