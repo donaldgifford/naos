@@ -47,6 +47,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - An address's network, and what is on it, can be asked from outside naos-api
 - A VM that asks for a network card gets one
 - Naos-net.sh bridge, and just net-bridge
+- A VM's console and the events of every VM, followed
 
 ### Bug Fixes
 
@@ -152,6 +153,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - A VM that outlives its manager, and the systemd unit
 - IMPL-0007 Phase 4, what was built and tested
 - Networks, naosd.toml, and IMPL-0007 Phase 5 done
+- The manager's guide, DESIGN-0007 implemented, and IMPL-0007 done
 
 ### Testing
 

@@ -1,7 +1,7 @@
 ---
 id: DESIGN-0007
 title: "naos manager"
-status: Approved
+status: Implemented
 author: Donald Gifford
 created: 2026-12-26
 ---
@@ -42,6 +42,7 @@ created: 2026-12-26
 - [Data Model](#data-model)
 - [Testing Strategy](#testing-strategy)
 - [Migration / Rollout Plan](#migration--rollout-plan)
+  - [As built](#as-built)
 - [Open Questions](#open-questions)
 - [References](#references)
 <!-- markdownlint-restore -->
@@ -818,6 +819,91 @@ The TCP listener and joining hosts come after, each from its own plan.
 
 Each is a pull request or a few, and an implementation plan sets them out
 once this design is settled.
+
+### As built
+
+> **Added on 2026-12-29, when IMPL-0007 was done.** The manager is as
+> this design says, in three crates: `naos-api` (the shared types),
+> `naos-linux` and `naos-manager` (`naosd` and `naos`). What follows is
+> every place where what was built is not what is written above. The text
+> above was left as it was decided, but for the example configuration,
+> which now has its `kind`.
+
+States and requests:
+
+- A guest that has already halted when its VMM first answers is a start
+  that worked: the VM is `stopped` with status `none`.
+- A VM whose record said `stopping` and whose VMM is gone when a manager
+  starts is `stopped` with status `none`, and not `error`: it was being
+  stopped, and is.
+- There is a fourth refusal beside the three: `500` with the code
+  `failed`, for a request that was allowed and tried and that the VMM or
+  the host did not do. A route that does not exist, and a method a route
+  does not have, are `404` with the same body.
+- `POST /v1/vms` answers `201`. `DELETE` answers `200` with the VM in the
+  state `deleted`.
+- The API refuses a path that is not absolute, and `naos create` makes
+  its paths absolute before it sends them.
+- `GET /v1/host` gives the host's memory, the memory given to VMs, its
+  CPUs and how many VMs there are.
+
+Starting, finding and stopping:
+
+- The reason of a start that failed is what the VMM said on its socket,
+  or else the last error it printed to `vmm.log`.
+- The pid file is not the only way to a VMM that does not answer. A
+  manager that was killed between starting a VMM and writing the file
+  left none, so such a VMM is looked for among the running processes by
+  the `--id` and `--api-socket` it was started with.
+- A VMM that runs and does not answer is asked for ten seconds before it
+  is called silent, because one that was started a moment before the
+  last manager died has not made its socket yet. Every VM is settled
+  before the API's socket is made.
+- A VMM that speaks another version of the protocol is adopted as far as
+  `info` goes: its VM has status `error` and says which version, it is
+  never sent `watch`, and only `stop` is allowed.
+- In the stop ladder, a VMM that did not take `shutdown` is not waited
+  for: the first `SIGTERM` follows at once.
+- The unit has `RuntimeDirectoryPreserve=yes` beside `KillMode=process`.
+  Without it systemd removes `/run/naos`, and every VMM's socket, when
+  the unit stops.
+- The lock is on the state directory as well as on `naosd.lock`, so that
+  two managers with one state and two runtime directories are refused.
+- As an ordinary user the directories are `$XDG_STATE_HOME/naos` and
+  `$XDG_RUNTIME_DIR/naos`.
+
+Networks:
+
+- The configuration's `[network]` has a `kind`, which must be `bridge`.
+- A tap is called `naos-` and the number of its address in the subnet,
+  `naos-4` for `10.0.16.4`, and not a number counted up. The MAC is made
+  from the VM's id, and not from the address.
+- An address is given at `create` and kept until `rm`. A VM whose
+  address is no longer on the configured subnet is refused a start.
+- `naosd` does not start when the bridge is not there or the gateway is
+  not on the subnet. Without `CAP_NET_ADMIN` it starts, says so, and
+  refuses a VM that asks for a card.
+- The VMM that is run is `--vmm`, then `$NAOS_VMM`, then the
+  configuration's `vmm`, then the one beside `naosd`, then the `PATH`.
+- A VMM is started with no capability it could inherit. A `naosd` that
+  is root also takes `CAP_NET_ADMIN` out of its VMM's bounding set, and
+  starts no VMM if it may not. Privilege, above, has a `naosd` that is
+  not root.
+
+The console and the events:
+
+- A console that is followed is read again every 50 milliseconds. There
+  is no inotify. A follower may connect before the file is there.
+- What follows ends when the client goes, when the VM is deleted, and
+  when `naosd` is told to end, which does not wait for followers.
+- A client that takes nothing for thirty seconds is dropped. A client of
+  the events that is 256 events behind is dropped too.
+- An event is `event: vm` with the whole VM as its data. A reboot inside
+  one VMM is not an event, because the manager's state does not change:
+  the VM is `running` before and after.
+
+Not built, as the design left them: the TCP listener with its token,
+rotation of `console.log`, and anything between hosts.
 
 <!--docz:rollout:end-->
 
