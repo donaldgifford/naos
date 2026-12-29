@@ -15,6 +15,7 @@ use naos_api::protocol::State;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::{JoinHandle, JoinSet};
 
+use crate::net::Network;
 use crate::states::{self, Action};
 use crate::store::{Record, Store, new_id};
 use crate::vm::{Answer, Call, Limits, Shared, Task};
@@ -69,8 +70,12 @@ fn locked(vms: &Vms) -> MutexGuard<'_, BTreeMap<String, Entry>> {
 
 impl Manager {
     /// Take up the VMs in `store`, and start a task for each. `vmm` is the
-    /// binary a VM is run with, `host` this host's name, and `limits` how
-    /// long a VMM is waited for.
+    /// binary a VM is run with, `host` this host's name, `limits` how
+    /// long a VMM is waited for, and `network` what a VM's card is on, or
+    /// why no VM can have a card.
+    ///
+    /// The addresses that are taken are the ones the records have: nothing
+    /// else says which are free.
     ///
     /// A VM whose record says it had a process has its VMM looked for
     /// ([`crate::adopt`]): the last manager ended, and its VMMs did not.
@@ -81,7 +86,13 @@ impl Manager {
     /// # Errors
     ///
     /// The state directory cannot be read.
-    pub async fn open(store: Store, vmm: PathBuf, host: String, limits: Limits) -> Result<Self> {
+    pub async fn open(
+        store: Store,
+        vmm: PathBuf,
+        host: String,
+        limits: Limits,
+        network: Result<Network, String>,
+    ) -> Result<Self> {
         let host_id = store.host_id()?;
         let loaded = store.load()?;
         for problem in &loaded.problems {
@@ -93,6 +104,7 @@ impl Manager {
                 host,
                 vmm,
                 limits,
+                network,
             }),
             host_id,
             vms: Vms::default(),
@@ -192,12 +204,18 @@ impl Manager {
         check_name(&name).map_err(|why| refusal(ErrorCode::Invalid, format!("name: {why}")))?;
         spec.validate()
             .map_err(|why| refusal(ErrorCode::Invalid, format!("spec.{why}")))?;
-        if spec.network.is_some() {
-            return Err(refusal(
-                ErrorCode::Invalid,
-                "spec.network: this naosd has no network to give a VM a card on",
-            ));
-        }
+        // A card is asked for of a manager that has a network to put it
+        // on, and can make its tap.
+        let network = match &spec.network {
+            Some(asked) => {
+                let network =
+                    self.shared.network.as_ref().map_err(|why| {
+                        refusal(ErrorCode::Invalid, format!("spec.network: {why}"))
+                    })?;
+                Some((network, asked.mac))
+            }
+            None => None,
+        };
         let id = new_id().map_err(|error| refusal(ErrorCode::Failed, format!("{error:#}")))?;
         let (reply, answer) = oneshot::channel();
         {
@@ -215,7 +233,26 @@ impl Manager {
             if self.shared.store.paths().vm(&name).exists() {
                 return Err(taken());
             }
-            let (task, parts) = self.task(Record::new(id, name.clone(), spec));
+            let mut record = Record::new(id, name.clone(), spec);
+            if let Some((network, mac)) = network {
+                // Under the lock, and from the list itself: every VM that
+                // has an address is in it, and this one is before the
+                // lock is let go. So no address is given twice.
+                let used = vms
+                    .values()
+                    .map(|entry| entry.published.borrow())
+                    .filter(|vm| listed(vm))
+                    .filter_map(|vm| Some(vm.address?.address()))
+                    .collect();
+                let card = network.assign(&record.id, mac, &used).ok_or_else(|| {
+                    refusal(
+                        ErrorCode::Failed,
+                        format!("no address is left on the network {}", network.subnet()),
+                    )
+                })?;
+                record.network = Some(card);
+            }
+            let (task, parts) = self.task(record);
             self.insert(task, parts, Some((reply, &mut vms)));
         }
         answer

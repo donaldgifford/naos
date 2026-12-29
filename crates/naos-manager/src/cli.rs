@@ -152,7 +152,7 @@ fn spec(
 
 /// Every VM as a table, with a line of headings.
 fn table(vms: &[Vm]) -> String {
-    let rows: Vec<[String; 4]> = vms
+    let rows: Vec<[String; 5]> = vms
         .iter()
         .map(|vm| {
             let status = match vm.status {
@@ -163,11 +163,15 @@ fn table(vms: &[Vm]) -> String {
                 vm.name.clone(),
                 states::name(vm.state).to_owned(),
                 format!("{} MiB", vm.spec.memory_mib),
+                // Without the prefix: what is typed after `ssh`.
+                vm.address
+                    .map(|address| address.address().to_string())
+                    .unwrap_or_default(),
                 status,
             ]
         })
         .collect();
-    let headings = ["NAME", "STATE", "MEMORY", "STATUS"];
+    let headings = ["NAME", "STATE", "MEMORY", "ADDRESS", "STATUS"];
     let width = |column: usize| {
         rows.iter()
             .map(|row| row[column].chars().count())
@@ -175,23 +179,25 @@ fn table(vms: &[Vm]) -> String {
             .max()
             .unwrap_or(0)
     };
-    let widths = [width(0), width(1), width(2)];
-    let line = |cells: [&str; 4]| {
+    let widths = [width(0), width(1), width(2), width(3)];
+    let line = |cells: [&str; 5]| {
         let text = format!(
-            "{:<a$}  {:<b$}  {:<c$}  {}",
+            "{:<a$}  {:<b$}  {:<c$}  {:<d$}  {}",
             cells[0],
             cells[1],
             cells[2],
             cells[3],
+            cells[4],
             a = widths[0],
             b = widths[1],
-            c = widths[2]
+            c = widths[2],
+            d = widths[3]
         );
         text.trim_end().to_owned()
     };
     let mut lines = vec![line(headings)];
     for row in &rows {
-        lines.push(line([&row[0], &row[1], &row[2], &row[3]]));
+        lines.push(line([&row[0], &row[1], &row[2], &row[3], &row[4]]));
     }
     lines.join("\n")
 }
@@ -220,6 +226,9 @@ fn described(vm: &Vm) -> String {
     }
     if let Some(address) = vm.address {
         lines.push(format!("address:  {address}"));
+    }
+    if let Some(mac) = vm.mac {
+        lines.push(format!("mac:      {mac}"));
     }
     lines.push(format!("created:  {}", vm.created));
     lines.push(format!("changed:  {}", vm.state_changed));
@@ -403,16 +412,30 @@ mod tests {
 
     #[test]
     fn a_list_is_a_table_as_wide_as_its_longest_name() {
-        assert_eq!(table(&[]), "NAME  STATE  MEMORY  STATUS");
+        assert_eq!(table(&[]), "NAME  STATE  MEMORY  ADDRESS  STATUS");
         let mut broken = vm("a-much-longer-name", State::Created, 1024);
         broken.status = Status::Error;
         broken.status_message = "Failed to open kernel file /k".to_owned();
         let vms = [vm("web", State::Running, 256), broken];
         assert_eq!(
             table(&vms),
-            "NAME                STATE    MEMORY    STATUS\n\
+            "NAME                STATE    MEMORY    ADDRESS  STATUS\n\
              web                 running  256 MiB\n\
-             a-much-longer-name  created  1024 MiB  error: Failed to open kernel file /k"
+             a-much-longer-name  created  1024 MiB           error: Failed to open kernel file /k"
+        );
+        // A VM with a card has its address, without the prefix.
+        let mut carded = vm("db", State::Running, 256);
+        carded.address = Some("10.0.16.12/24".parse().unwrap());
+        assert_eq!(
+            table(&[carded.clone(), vm("web", State::Stopped, 256)]),
+            "NAME  STATE    MEMORY   ADDRESS     STATUS\n\
+             db    running  256 MiB  10.0.16.12\n\
+             web   stopped  256 MiB"
+        );
+        carded.mac = Some("02:00:00:12:34:56".parse().unwrap());
+        assert!(
+            described(&carded)
+                .contains("\naddress:  10.0.16.12/24\nmac:      02:00:00:12:34:56\ncreated:")
         );
     }
 

@@ -1,0 +1,24 @@
+# An example configuration for naosd: /etc/naos/naosd.toml.
+#
+# Everything in it has a default but the network, and a host that has no
+# file runs VMs that have no network cards. A key that naosd does not know
+# is an error, and naosd does not start.
+
+# The naos-linux binary to run VMs with. Without it: $NAOS_VMM, then the
+# naos-linux beside naosd, then the one on the PATH.
+vmm = "/usr/local/bin/naos-linux"
+
+# The network that a VM's card is on. naosd makes a tap for each VM that
+# is started with a card and attaches it to this bridge, and gives each
+# VM the lowest free address of the subnet, which it keeps until it is
+# deleted. For that naosd needs CAP_NET_ADMIN, which the unit gives it.
+#
+# The bridge, its address, forwarding and NAT are the host's to make, and
+# naosd touches none of them: `just net-bridge` makes this one, and
+# `just net-nat naos0` lets the guests out through the host.
+[network]
+kind = "bridge"
+bridge = "naos0"
+subnet = "10.0.16.0/24"
+# The bridge's own address, which the guests reach everything else through.
+gateway = "10.0.16.1"

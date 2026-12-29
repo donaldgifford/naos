@@ -180,6 +180,70 @@ pub struct Launch<'a> {
     pub directory: &'a Path,
 }
 
+/// The number of `CAP_NET_ADMIN`, from `linux/capability.h`.
+const CAP_NET_ADMIN: libc::c_ulong = 12;
+
+/// The version of the capability system calls that has 64 bits of them,
+/// in two parts: `_LINUX_CAPABILITY_VERSION_3`.
+const CAPABILITY_VERSION: u32 = 0x2008_0522;
+
+/// `struct __user_cap_header_struct`, from `linux/capability.h`.
+#[repr(C)]
+struct CapabilityHeader {
+    version: u32,
+    pid: libc::c_int,
+}
+
+/// `struct __user_cap_data_struct`: one half of a thread's capabilities.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct CapabilityData {
+    effective: u32,
+    permitted: u32,
+    inheritable: u32,
+}
+
+/// Take out of this thread what would give the program it runs next a
+/// capability: the manager's are for making taps, and a VMM makes none.
+///
+/// A program is given capabilities by the ambient set and by the
+/// inheritable set. The inheritable set is emptied, and the kernel then
+/// empties the ambient set itself: a capability is ambient only while it
+/// is inheritable. A VMM run by root has every capability its bounding
+/// set allows, so `CAP_NET_ADMIN` is taken out of that as well, where
+/// this thread may: it needs `CAP_SETPCAP`, and a manager that is not
+/// root and lacks it has a child that is not root either, for which the
+/// first is enough.
+///
+/// Called between `fork` and `exec`: it makes system calls and nothing
+/// else.
+fn shed_capabilities() -> io::Result<()> {
+    // May be refused, as said above.
+    // SAFETY: this request of prctl takes numbers and no pointer.
+    unsafe { libc::prctl(libc::PR_CAPBSET_DROP, CAP_NET_ADMIN, 0, 0, 0) };
+    let mut header = CapabilityHeader {
+        version: CAPABILITY_VERSION,
+        pid: 0,
+    };
+    let mut data = [CapabilityData::default(); 2];
+    // SAFETY: `header` and `data` are what version 3 of the call reads and
+    // writes, a header and two halves, and both outlive the call.
+    let got = unsafe { libc::syscall(libc::SYS_capget, &raw mut header, data.as_mut_ptr()) };
+    if got == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    for half in &mut data {
+        half.inheritable = 0;
+    }
+    // SAFETY: as above, and the kernel only reads them. Giving up
+    // inheritable capabilities is always allowed.
+    let set = unsafe { libc::syscall(libc::SYS_capset, &raw mut header, data.as_ptr()) };
+    if set == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 impl Process {
     /// Start a VMM.
     ///
@@ -187,7 +251,8 @@ impl Process {
     /// guest at once, and boots it again if the guest resets, whether or
     /// not a manager is there. It is in a session of its own, with stdin
     /// from `/dev/null`, so that nothing sent to the manager's terminal or
-    /// session reaches it.
+    /// session reaches it. And it holds none of the manager's
+    /// capabilities.
     ///
     /// # Errors
     ///
@@ -215,14 +280,14 @@ impl Process {
             .kill_on_drop(false);
         // SAFETY: the closure runs in the child between fork and exec,
         // where only async-signal-safe functions may be called. `setsid`
-        // is one, and the closure does nothing else: it takes no lock and
-        // allocates nothing.
+        // is one, and `shed_capabilities` makes system calls and nothing
+        // else. The closure takes no lock and allocates nothing.
         unsafe {
             command.pre_exec(|| {
                 if libc::setsid() == -1 {
                     return Err(io::Error::last_os_error());
                 }
-                Ok(())
+                shed_capabilities()
             });
         }
         let mut child = command

@@ -48,6 +48,12 @@ tokio = { version = "1.55.1", features = [
   "sync",
   "time",
 ] }
+# toml: the manager's own configuration, `naosd.toml`.
+toml = { version = "1.2.3", default-features = false, features = [
+  "parse",
+  "serde",
+  "std",
+] }
 # utoipa: the OpenAPI document, made from the handlers and the API's types.
 utoipa = { version = "6.0.0", features = ["preserve_order"] }
 

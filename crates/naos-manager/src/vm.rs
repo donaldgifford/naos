@@ -14,11 +14,13 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, bail};
+use naos_api::config::NetConfig;
 use naos_api::manager::{ApiError, ErrorCode, Vm};
 use naos_api::protocol::{Info, Request, State, Status};
 use tokio::sync::{mpsc, oneshot, watch};
 
 use crate::adopt::{self, Found};
+use crate::net::{self, Network};
 use crate::states::{self, Action};
 use crate::store::{Record, Store, timestamp};
 use crate::vmm::{self, Launch, PidFile, Process, Watch};
@@ -63,6 +65,8 @@ pub struct Shared {
     pub vmm: PathBuf,
     /// How long a VMM is waited for.
     pub limits: Limits,
+    /// The network a VM's card is on, or why no VM can have a card.
+    pub network: Result<Network, String>,
 }
 
 /// The answer to something asked of a VM.
@@ -160,6 +164,9 @@ impl Task {
     pub async fn take_up(&mut self) {
         let was = self.record.state;
         if !states::has_process(was) {
+            // It has no VMM, and so nothing attached to its tap, if a tap
+            // is somehow still there.
+            self.note(self.remove_tap().await);
             return;
         }
         let name = self.record.name.clone();
@@ -362,7 +369,8 @@ impl Task {
     async fn launch(&self) -> Result<(Running, Info)> {
         let name = &self.record.name;
         let paths = self.shared.store.paths();
-        let definition = self.record.spec.definition(paths.console(name), None);
+        let card = self.make_tap().await?;
+        let definition = self.record.spec.definition(paths.console(name), card);
         let store = Arc::clone(&self.shared.store);
         let fresh = name.clone();
         tokio::task::spawn_blocking(move || {
@@ -474,11 +482,50 @@ impl Task {
         self.note(self.remove_run().await);
     }
 
+    /// Clear what a VMM that has ended left: its runtime directory, and
+    /// the tap its card was on.
     async fn remove_run(&self) -> Result<()> {
         let (store, name) = (Arc::clone(&self.shared.store), self.record.name.clone());
-        tokio::task::spawn_blocking(move || store.remove_run(&name))
+        let removed = tokio::task::spawn_blocking(move || store.remove_run(&name))
             .await
-            .context("Clearing up after a VMM was cut off")?
+            .context("Clearing up after a VMM was cut off")
+            .and_then(|removed| removed);
+        // Both, whatever became of the first.
+        self.remove_tap().await.and(removed)
+    }
+
+    /// Make the tap of a VM that has a card, and give the card as the
+    /// VMM is told of it. A tap of the name that was left is removed
+    /// first: no VMM of this VM is running, so it is nobody's.
+    async fn make_tap(&self) -> Result<Option<NetConfig>> {
+        let Some(assigned) = &self.record.network else {
+            return Ok(None);
+        };
+        let network = self
+            .shared
+            .network
+            .as_ref()
+            .map_err(|why| anyhow::anyhow!("the VM has a network card, and {why}"))?;
+        let card = network.card(assigned)?;
+        let (tap, bridge) = (card.tap.clone(), network.bridge().to_owned());
+        tokio::task::spawn_blocking(move || {
+            net::remove_tap(&tap)?;
+            net::make_tap(&tap, &bridge)
+        })
+        .await
+        .context("Making a tap was cut off")??;
+        Ok(Some(card))
+    }
+
+    /// Remove the tap of a VM that has a card, if the tap is there.
+    async fn remove_tap(&self) -> Result<()> {
+        let Some(assigned) = &self.record.network else {
+            return Ok(());
+        };
+        let tap = assigned.tap.clone();
+        tokio::task::spawn_blocking(move || net::remove_tap(&tap))
+            .await
+            .context("Removing a tap was cut off")?
     }
 
     /// Pass a request on to the VMM, and follow what it tells until it

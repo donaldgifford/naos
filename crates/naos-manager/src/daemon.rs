@@ -14,7 +14,9 @@ use tokio::net::UnixListener;
 use tokio::signal::unix::{SignalKind, signal};
 
 use crate::api::{self, Peer};
+use crate::config::{self, Config, NetworkConfig};
 use crate::manager::{Manager, host_name};
+use crate::net::{self, Network};
 use crate::paths::Paths;
 use crate::store::Store;
 use crate::vm::Limits;
@@ -51,10 +53,17 @@ struct Args {
     #[arg(long, value_name = "DIR")]
     runtime_dir: Option<PathBuf>,
 
-    /// The naos-linux binary to run VMs with. The default is $NAOS_VMM,
-    /// then the naos-linux beside this naosd, then the one on the PATH.
+    /// The naos-linux binary to run VMs with. The default is what the
+    /// configuration says, then $NAOS_VMM, then the naos-linux beside this
+    /// naosd, then the one on the PATH.
     #[arg(long, value_name = "PATH")]
     vmm: Option<PathBuf>,
+
+    /// The configuration, a TOML file: the VMM, and the network that VMs
+    /// have their cards on. The default is /etc/naos/naosd.toml, and a
+    /// host that has none runs VMs with no cards.
+    #[arg(long, value_name = "PATH")]
+    config: Option<PathBuf>,
 }
 
 /// What naosd does other than manage VMs.
@@ -106,21 +115,55 @@ pub fn main() -> Result<()> {
     let paths = Paths::find(args.state_dir, args.runtime_dir, |name| {
         std::env::var(name).ok()
     })?;
-    let vmm = find_vmm(args.vmm)?;
+    let config = match &args.config {
+        Some(named) => Config::read(named, true)?,
+        None => Config::read(Path::new(config::DEFAULT_PATH), false)?,
+    };
+    let vmm = find_vmm(args.vmm.or(config.vmm))?;
+    let network = network(config.network.as_ref())?;
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .context("Failed to start the runtime")?
-        .block_on(serve(paths, vmm))
+        .block_on(serve(paths, vmm, network))
+}
+
+/// The network that VMs' cards are on, or why no VM can have one.
+///
+/// A manager with no network, or with no way to make a tap, still runs
+/// VMs: the ones that have no cards.
+///
+/// # Errors
+///
+/// What the configuration says of the network cannot be, or its bridge
+/// is not there. A manager that was told of a network and cannot use it
+/// does not start.
+fn network(config: Option<&NetworkConfig>) -> Result<Result<Network, String>> {
+    let Some(config) = config else {
+        return Ok(Err(
+            "this naosd has no network: there is no [network] in its configuration".to_owned(),
+        ));
+    };
+    let network = Network::new(config).context("[network] in the configuration")?;
+    if !net::has_net_admin() {
+        let why = "this naosd lacks CAP_NET_ADMIN, without which it can make no tap";
+        eprintln!("naosd: no VM can have a network card: {why}");
+        return Ok(Err(why.to_owned()));
+    }
+    network
+        .check_bridge()
+        .context("[network] in the configuration")?;
+    Ok(Ok(network))
 }
 
 /// Serve the API for the VMs in `paths` until a signal says to end.
+/// `network` is what a VM's card is on, or why no VM can have a card.
 ///
 /// # Errors
 ///
 /// Another naosd has the state, the state cannot be read, or the socket
 /// cannot be made.
-pub async fn serve(paths: Paths, vmm: PathBuf) -> Result<()> {
+pub async fn serve(paths: Paths, vmm: PathBuf, network: Result<Network, String>) -> Result<()> {
     // Before anything else: a second naosd touches nothing.
     let store = Store::open(paths.clone())?;
     // Before the socket is there, so that no signal is missed after a
@@ -128,7 +171,8 @@ pub async fn serve(paths: Paths, vmm: PathBuf) -> Result<()> {
     let mut terminate = signal(SignalKind::terminate()).context("Failed to wait for SIGTERM")?;
     let mut interrupt = signal(SignalKind::interrupt()).context("Failed to wait for SIGINT")?;
 
-    let manager = Arc::new(Manager::open(store, vmm, host_name(), Limits::default()).await?);
+    let manager =
+        Arc::new(Manager::open(store, vmm, host_name(), Limits::default(), network).await?);
     let socket = paths.api_socket();
     let listener = bind(&socket)?;
     eprintln!("naosd: serving {}", socket.display());
