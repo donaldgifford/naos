@@ -8,7 +8,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use common::{Mode, SLEEPING_VMM, StandIn, alive, scratch};
+use common::{Mode, SLEEPING_VMM, SLOW_TO_END_VMM, STUBBORN_VMM, StandIn, alive, scratch};
 use naos_api::manager::{ApiError, CreateVm, ErrorCode, Vm, VmSpec};
 use naos_api::protocol::{Request, State, Status};
 use naos_manager::manager::Manager;
@@ -16,6 +16,7 @@ use naos_manager::paths::Paths;
 use naos_manager::states::Action;
 use naos_manager::store::{Record, Store, new_id};
 use naos_manager::vm::Limits;
+use naos_manager::vmm::PidFile;
 
 /// A manager on directories of its own, whose VMM is a script.
 struct Host {
@@ -35,7 +36,7 @@ fn short() -> Limits {
 }
 
 impl Host {
-    fn new(name: &str, script: &str, limits: Limits) -> Self {
+    async fn new(name: &str, script: &str, limits: Limits) -> Self {
         let base = scratch(name);
         let vmm = base.join("vmm.sh");
         std::fs::write(&vmm, script).unwrap();
@@ -44,7 +45,7 @@ impl Host {
             state: base.join("s"),
             runtime: base.join("r"),
         };
-        let manager = Self::open(&paths, &vmm, limits);
+        let manager = Self::open(&paths, &vmm, limits).await;
         Self {
             manager,
             paths,
@@ -52,9 +53,11 @@ impl Host {
         }
     }
 
-    fn open(paths: &Paths, vmm: &std::path::Path, limits: Limits) -> Manager {
+    async fn open(paths: &Paths, vmm: &std::path::Path, limits: Limits) -> Manager {
         let store = Store::open(paths.clone()).unwrap();
-        Manager::open(store, vmm.to_owned(), "testhost".to_owned(), limits).unwrap()
+        Manager::open(store, vmm.to_owned(), "testhost".to_owned(), limits)
+            .await
+            .unwrap()
     }
 
     /// Create a VM with nothing but a kernel.
@@ -113,7 +116,7 @@ async fn gone(pid: u32) {
 // running VM is passed on, and the VM is what the VMM then says it is.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_vm_is_started_asked_things_and_stopped() {
-    let host = Host::new("life", SLEEPING_VMM, short());
+    let host = Host::new("life", SLEEPING_VMM, short()).await;
     let vm = host.create("web").await;
     assert_eq!((vm.state, vm.status), (State::Created, Status::None));
     assert_eq!(vm.host, "testhost");
@@ -157,6 +160,9 @@ async fn a_vm_is_started_asked_things_and_stopped() {
         .parse()
         .unwrap();
     assert_eq!(session, pid, "the VMM is not the leader of a session");
+    // Which process it is, is written where the next manager looks.
+    assert_eq!(PidFile::read(&host.paths.vmm_pid("web")), PidFile::of(pid));
+    assert!(PidFile::of(pid).is_some());
     // The record on disk says what the API says.
     let record = std::fs::read_to_string(host.paths.record("web")).unwrap();
     assert!(record.contains(r#""state": "running""#), "{record}");
@@ -219,7 +225,7 @@ async fn a_vm_is_started_asked_things_and_stopped() {
 // manager ends its process and keeps what it said was wrong.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_vm_that_stops_by_itself_is_stopped_and_its_vmm_ended() {
-    let host = Host::new("halts", SLEEPING_VMM, short());
+    let host = Host::new("halts", SLEEPING_VMM, short()).await;
     let vm = host.create("web").await;
     let vmm = host.stand_in(&vm);
     host.manager.act("web", Action::Start).await.unwrap();
@@ -268,7 +274,7 @@ async fn a_start_that_fails_leaves_no_process_and_says_why() {
         start: Duration::from_millis(400),
         ..short()
     };
-    let host = Host::new("fails", SLEEPING_VMM, limits);
+    let host = Host::new("fails", SLEEPING_VMM, limits).await;
     let vm = host.create("web").await;
 
     // Never answers.
@@ -298,7 +304,7 @@ async fn a_start_that_fails_leaves_no_process_and_says_why() {
         why,
         "the VMM did not say that the guest was running within 400ms"
     );
-    let pid: u32 = std::fs::read_to_string(host.paths.vm("web").join("vmm.pid"))
+    let pid: u32 = std::fs::read_to_string(host.paths.vm("web").join("standin.pid"))
         .unwrap()
         .trim()
         .parse()
@@ -347,7 +353,7 @@ async fn a_vmm_that_ends_at_once_fails_the_start_with_its_last_word() {
     let script = "#!/bin/sh\necho 'naos: starting' >&2\n\
                   printf 'Error: Failed to open /dev/kvm\\n\\nCaused by:\\n    Permission denied (os error 13)\\n' >&2\n\
                   exit 1\n";
-    let host = Host::new("dies", script, short());
+    let host = Host::new("dies", script, short()).await;
     host.create("web").await;
     let before = Instant::now();
     let (code, why) = refused(host.manager.act("web", Action::Start).await);
@@ -377,7 +383,7 @@ async fn a_vmm_that_ends_at_once_fails_the_start_with_its_last_word() {
 // status error, and what the process left is cleared.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_vmm_that_dies_leaves_a_stopped_vm_with_an_error() {
-    let host = Host::new("killed", SLEEPING_VMM, short());
+    let host = Host::new("killed", SLEEPING_VMM, short()).await;
     let vm = host.create("web").await;
     let vmm = host.stand_in(&vm);
     host.manager.act("web", Action::Start).await.unwrap();
@@ -403,7 +409,7 @@ async fn a_vmm_that_dies_leaves_a_stopped_vm_with_an_error() {
 // are, so that nothing that happened meanwhile is needed.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_lost_connection_is_made_again() {
-    let host = Host::new("lost", SLEEPING_VMM, short());
+    let host = Host::new("lost", SLEEPING_VMM, short()).await;
     let vm = host.create("web").await;
     let vmm = host.stand_in(&vm);
     host.manager.act("web", Action::Start).await.unwrap();
@@ -432,7 +438,7 @@ async fn a_vmm_that_refuses_or_goes_quiet_does_not_hold_the_manager() {
         stop: Duration::from_millis(300),
         ..short()
     };
-    let host = Host::new("quiet", SLEEPING_VMM, limits);
+    let host = Host::new("quiet", SLEEPING_VMM, limits).await;
     let vm = host.create("web").await;
     let vmm = host.stand_in(&vm);
     host.manager.act("web", Action::Start).await.unwrap();
@@ -471,7 +477,7 @@ async fn a_vmm_that_refuses_or_goes_quiet_does_not_hold_the_manager() {
 // still waiting for it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_vm_does_one_thing_at_a_time_and_finishes_it() {
-    let host = Host::new("turns", SLEEPING_VMM, short());
+    let host = Host::new("turns", SLEEPING_VMM, short()).await;
     let vm = host.create("web").await;
     let vmm = host.stand_in(&vm);
 
@@ -520,8 +526,8 @@ async fn a_vm_does_one_thing_at_a_time_and_finishes_it() {
     host.end().await;
 }
 
-// What a manager finds when it starts: a VM whose record says it had a
-// process is stopped, with the reason; one caught in the middle of being
+// What a manager finds when it starts, when no VMM is left: a VM whose
+// record says it had a process is stopped, with the reason; one caught in the middle of being
 // made is made; one caught in the middle of being forgotten is forgotten.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_manager_takes_up_what_the_last_one_left() {
@@ -551,18 +557,18 @@ async fn a_manager_takes_up_what_the_last_one_left() {
     std::fs::create_dir(paths.vms().join("not-a-vm")).unwrap();
     drop(store);
 
-    let manager = Host::open(&paths, std::path::Path::new("/nonexistent"), short());
+    let manager = Host::open(&paths, std::path::Path::new("/nonexistent"), short()).await;
     let found: Vec<(String, State, Status, String)> = manager
         .list()
         .into_iter()
         .map(|vm| (vm.name, vm.state, vm.status, vm.status_message))
         .collect();
-    let was = |name: &str, state: &str| {
+    let was = |name: &str| {
         (
             name.to_owned(),
             State::Stopped,
             Status::Error,
-            format!("naosd ended while the VM was {state}"),
+            "the VMM was gone when naosd started".to_owned(),
         )
     };
     let fine = |name: &str, state| (name.to_owned(), state, Status::None, String::new());
@@ -571,11 +577,12 @@ async fn a_manager_takes_up_what_the_last_one_left() {
         [
             fine("made", State::Created),
             fine("making", State::Created),
-            was("paused", "paused"),
-            was("running", "running"),
-            was("starting", "starting"),
+            was("paused"),
+            was("running"),
+            was("starting"),
             fine("stopped", State::Stopped),
-            was("stopping", "stopping"),
+            // It was being stopped, and is.
+            fine("stopping", State::Stopped),
         ]
     );
     let host = manager.host();
@@ -614,10 +621,10 @@ async fn a_manager_takes_up_what_the_last_one_left() {
 }
 
 // What `create` refuses, and what a manager that is ending does with the
-// VMs it has: each VMM is stopped, and its VM is recorded as stopped.
+// VMs it has: nothing. Each VMM goes on, and the next manager finds it.
 #[tokio::test(flavor = "multi_thread")]
-async fn create_checks_what_it_is_given_and_ending_stops_every_vmm() {
-    let host = Host::new("ending", SLEEPING_VMM, short());
+async fn create_checks_what_it_is_given_and_ending_stops_no_vmm() {
+    let host = Host::new("ending", SLEEPING_VMM, short()).await;
     let create = |name: &str, spec: VmSpec| {
         host.manager.create(CreateVm {
             name: name.to_owned(),
@@ -691,22 +698,404 @@ async fn create_checks_what_it_is_given_and_ending_stops_every_vmm() {
     );
     let (pid_a, pid_b) = (vmm_a.pid().unwrap(), vmm_b.pid().unwrap());
 
+    // A manager that ends stops no VMM, and asks nothing of one.
     host.manager.shutdown().await;
-    assert!(!alive(pid_a) && !alive(pid_b));
-    assert_eq!(vmm_a.requests().last(), Some(&Request::Shutdown));
+    assert!(alive(pid_a) && alive(pid_b));
+    assert_eq!(vmm_a.requests(), [Request::Watch]);
     for name in ["a", "b"] {
         let record = std::fs::read_to_string(host.paths.record(name)).unwrap();
-        assert!(record.contains(r#""state": "stopped""#), "{record}");
-        assert!(record.contains(r#""status": "none""#), "{record}");
+        assert!(record.contains(r#""state": "running""#), "{record}");
     }
-    // The next manager finds two stopped VMs, with nothing wrong.
+    // The next manager finds both, running, and they are its to stop.
     let paths = host.paths.clone();
     let vmm = host.vmm.clone();
     drop(host);
-    let next = Host::open(&paths, &vmm, short());
+    let next = Host::open(&paths, &vmm, short()).await;
     let found: Vec<(State, Status)> = next.list().iter().map(|vm| (vm.state, vm.status)).collect();
-    assert_eq!(found, [(State::Stopped, Status::None); 2]);
+    assert_eq!(found, [(State::Running, Status::None); 2]);
+    assert_eq!(
+        vmm_a.requests(),
+        [Request::Watch, Request::Info, Request::Watch]
+    );
+    let stopped = next.act("a", Action::Stop).await.unwrap();
+    assert_eq!(
+        (stopped.state, stopped.status),
+        (State::Stopped, Status::None)
+    );
+    assert!(!alive(pid_a) && alive(pid_b));
     next.shutdown().await;
     drop((vmm_a, vmm_b));
+    std::fs::remove_dir_all(paths.state.parent().unwrap()).unwrap();
+}
+
+/// Limits short enough that a test can wait out a rung of the ladder.
+fn quick() -> Limits {
+    Limits {
+        start: Duration::from_secs(10),
+        answer: Duration::from_millis(300),
+        stop: Duration::from_millis(300),
+    }
+}
+
+// The stop ladder. A VMM is asked to end in four ways, each for the one
+// that did not end at the way before, and a VMM that obeys none of the
+// first three is gone all the same when the stop returns.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_vmm_is_ended_by_the_first_way_of_asking_that_it_obeys() {
+    // `shutdown` on the socket is the first, and the stand-in obeys it in
+    // the other tests. Here it says yes and does nothing, and its process
+    // takes the first SIGTERM and goes on: the second SIGTERM ends it,
+    // after it was given its time twice.
+    let host = Host::new("rung3", SLOW_TO_END_VMM, quick()).await;
+    let vm = host.create("web").await;
+    let vmm = host.stand_in(&vm);
+    host.manager.act("web", Action::Start).await.unwrap();
+    let signals = host.paths.vm("web").join("signals");
+    let pid = vmm.pid().unwrap();
+    vmm.mode(Mode::Deaf);
+    let began = Instant::now();
+    let stopped = host.manager.act("web", Action::Stop).await.unwrap();
+    assert_eq!(
+        (stopped.state, stopped.status),
+        (State::Stopped, Status::None)
+    );
+    assert!(!alive(pid));
+    assert_eq!(vmm.requests().last(), Some(&Request::Shutdown));
+    // It ends at the second SIGTERM it is sent, and was sent no third.
+    assert_eq!(std::fs::read_to_string(&signals).unwrap(), "term\nterm\n");
+    // It was waited for after `shutdown` and after the first SIGTERM.
+    assert!(
+        began.elapsed() >= Duration::from_millis(600),
+        "{:?}",
+        began.elapsed()
+    );
+    assert!(
+        began.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        began.elapsed()
+    );
+    assert!(!host.paths.run("web").exists());
+    drop(vmm);
+    host.end().await;
+
+    // A VMM whose socket is silent, and that ends at the first SIGTERM:
+    // it is not waited for to obey a request it did not take.
+    let host = Host::new("rung2", SLEEPING_VMM, quick()).await;
+    let vm = host.create("web").await;
+    let vmm = host.stand_in(&vm);
+    host.manager.act("web", Action::Start).await.unwrap();
+    let pid = vmm.pid().unwrap();
+    vmm.mode(Mode::Silent);
+    let began = Instant::now();
+    host.manager.act("web", Action::Stop).await.unwrap();
+    assert!(!alive(pid));
+    // The time for an answer, and no rung's time after it.
+    assert!(
+        began.elapsed() < Duration::from_millis(550),
+        "{:?}",
+        began.elapsed()
+    );
+    drop(vmm);
+    host.end().await;
+
+    // A VMM that obeys nothing: only the kill ends it.
+    let host = Host::new("rung4", STUBBORN_VMM, quick()).await;
+    let vm = host.create("web").await;
+    let vmm = host.stand_in(&vm);
+    host.manager.act("web", Action::Start).await.unwrap();
+    let pid = vmm.pid().unwrap();
+    vmm.mode(Mode::Silent);
+    let began = Instant::now();
+    let stopped = host.manager.act("web", Action::Stop).await.unwrap();
+    assert_eq!(
+        (stopped.state, stopped.status),
+        (State::Stopped, Status::None)
+    );
+    assert!(!alive(pid));
+    // The answer's time, and the time of each of the two SIGTERMs.
+    assert!(
+        began.elapsed() >= Duration::from_millis(900),
+        "{:?}",
+        began.elapsed()
+    );
+    assert!(
+        began.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        began.elapsed()
+    );
+    // A VM that took a kill to stop starts again like any other.
+    vmm.mode(Mode::Answering);
+    let again = host.manager.act("web", Action::Start).await.unwrap();
+    assert_eq!(again.state, State::Running);
+    drop(vmm);
+    host.end().await;
+}
+
+// A manager finds the VMMs the last one left. One that answers with the
+// VM's id is adopted, in the state it says, and is managed as before. Of
+// its process the manager then knows only whether it is there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_vmm_that_answers_with_the_vms_id_is_adopted() {
+    let host = Host::new("adopt", SLEEPING_VMM, short()).await;
+    let vm = host.create("web").await;
+    let vmm = host.stand_in(&vm);
+    host.manager.act("web", Action::Start).await.unwrap();
+    host.manager.act("web", Action::Pause).await.unwrap();
+    let pid = vmm.pid().unwrap();
+    // One manager has the state at a time: the first ends, and is gone.
+    let Host {
+        manager,
+        paths,
+        vmm: script,
+    } = host;
+    manager.shutdown().await;
+    drop(manager);
+    assert!(alive(pid));
+
+    let next = Host::open(&paths, &script, short()).await;
+    let found = next.get("web").unwrap();
+    assert_eq!((found.state, found.status), (State::Paused, Status::None));
+    assert_eq!(found.id, vm.id);
+    assert_eq!(
+        vmm.requests()[2..],
+        [Request::Info, Request::Watch],
+        "it is asked who it is, and then to tell"
+    );
+    // It is managed as before, and is told of what the VMM does.
+    let resumed = next.act("web", Action::Resume).await.unwrap();
+    assert_eq!(resumed.state, State::Running);
+    vmm.tell(State::Paused, None);
+    let end = Instant::now() + Duration::from_secs(20);
+    while next.get("web").unwrap().state != State::Paused {
+        assert!(Instant::now() < end, "the adopted VMM is not heard");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    // A process that is not the manager's child ends: it is gone, and
+    // how is not known.
+    vmm.kill_process();
+    while next.get("web").unwrap().state != State::Stopped {
+        assert!(Instant::now() < end, "the adopted VMM's end is not seen");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let gone = next.get("web").unwrap();
+    assert_eq!(
+        (gone.status, gone.status_message.as_str()),
+        (Status::Error, "the VMM is gone")
+    );
+    assert!(!paths.run("web").exists());
+
+    // A VMM whose guest halted while no manager was there: its VM is
+    // stopped, with what the VMM says was wrong, and the VMM is ended.
+    vmm.tell(State::Running, None);
+    next.act("web", Action::Start).await.unwrap();
+    let pid = vmm.pid().unwrap();
+    next.shutdown().await;
+    drop(next);
+    vmm.tell(State::Stopped, Some("the VM failed: a vCPU thread ended"));
+    let last = Host::open(&paths, &script, short()).await;
+    let halted = last.get("web").unwrap();
+    assert_eq!(
+        (halted.state, halted.status),
+        (State::Stopped, Status::Error)
+    );
+    assert_eq!(halted.status_message, "the VM failed: a vCPU thread ended");
+    assert_eq!(vmm.requests().last(), Some(&Request::Shutdown));
+    assert!(!alive(pid));
+    last.shutdown().await;
+    drop(vmm);
+    std::fs::remove_dir_all(paths.state.parent().unwrap()).unwrap();
+}
+
+/// A state and a runtime directory in which one VM, `web`, is recorded as
+/// `state`, as a manager that was killed leaves them.
+fn left_behind(name: &str, state: State) -> (Paths, Record) {
+    let base = scratch(name);
+    let paths = Paths {
+        state: base.join("s"),
+        runtime: base.join("r"),
+    };
+    let store = Store::open(paths.clone()).unwrap();
+    let spec = VmSpec::new(PathBuf::from("/k"));
+    let mut record = Record::new(new_id().unwrap(), "web".to_owned(), spec);
+    record.state = state;
+    store.create(&record).unwrap();
+    store.fresh_run("web").unwrap();
+    (paths, record)
+}
+
+// What answers on a VM's socket with another id is not that VM's VMM. It
+// is left alone: nothing is asked of it but who it is, and nothing of it
+// is removed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_vmm_that_answers_with_another_id_is_left_alone() {
+    let (paths, _) = left_behind("another", State::Running);
+    let socket = paths.vmm_socket("web");
+    let other = StandIn::at(&socket, "another-vms-id", &paths.vm("web"));
+    let end = Instant::now() + Duration::from_secs(20);
+    while !socket.exists() {
+        assert!(Instant::now() < end, "the stand-in never listened");
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+
+    let manager = Host::open(&paths, std::path::Path::new("/nonexistent"), short()).await;
+    let vm = manager.get("web").unwrap();
+    assert_eq!((vm.state, vm.status), (State::Stopped, Status::Error));
+    assert_eq!(
+        vm.status_message,
+        "what answers on the VM's socket is not this VM's VMM"
+    );
+    assert_eq!(other.requests(), [Request::Info]);
+    assert!(socket.exists());
+    manager.shutdown().await;
+    drop(other);
+    std::fs::remove_dir_all(paths.state.parent().unwrap()).unwrap();
+}
+
+/// A process that sleeps, started as a VMM is, with the arguments of the
+/// VMM of the VM `id`. It is not a VMM: it makes no socket.
+fn sleeper(paths: &Paths, id: &str) -> std::process::Child {
+    let script = paths.state.parent().unwrap().join("sleeper.sh");
+    // Not `exec`: the arguments are how it is found.
+    std::fs::write(&script, "#!/bin/sh\nwhile :; do sleep 1; done\n").unwrap();
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::process::Command::new(&script)
+        .args(["--reusable", "--id", id, "--config", "definition.json"])
+        .arg("--api-socket")
+        .arg(paths.vmm_socket("web"))
+        // What it starts outlives it by a moment, and holds none of the
+        // test's own output.
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap()
+}
+
+// A VMM that does not answer, and whose process is running: it is
+// reported, the VM is as its record says, and a stop still ends it. The
+// process is found by its pid file, and without one by what it was
+// started with.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_silent_vmm_is_reported_and_can_still_be_stopped() {
+    for (name, pid_file, was) in [
+        ("silent", true, State::Paused),
+        ("unwritten", false, State::Starting),
+    ] {
+        let (paths, record) = left_behind(name, was);
+        let mut process = sleeper(&paths, &record.id);
+        if pid_file {
+            let named = PidFile::of(process.id()).unwrap();
+            named.write(&paths.vmm_pid("web")).unwrap();
+            assert_eq!(PidFile::read(&paths.vmm_pid("web")), Some(named));
+        }
+
+        let began = Instant::now();
+        let manager = Host::open(&paths, std::path::Path::new("/nonexistent"), quick()).await;
+        // It was given its time to answer.
+        assert!(began.elapsed() >= Duration::from_millis(300), "{name}");
+        let vm = manager.get("web").unwrap();
+        let state = if was == State::Paused {
+            State::Paused
+        } else {
+            State::Running
+        };
+        assert_eq!((vm.state, vm.status), (state, Status::Error), "{name}");
+        assert_eq!(vm.status_message, "the VMM is not answering", "{name}");
+        assert!(alive(process.id()), "{name}");
+
+        // Nothing can be asked of it.
+        let (code, _) = refused(manager.act("web", Action::Reboot).await);
+        assert_eq!(code, ErrorCode::Failed, "{name}");
+        // But it can be stopped: there is no socket to ask on, so it is
+        // signalled.
+        let stopped = manager.act("web", Action::Stop).await.unwrap();
+        assert_eq!(
+            (stopped.state, stopped.status),
+            (State::Stopped, Status::None)
+        );
+        let ended = process.wait().unwrap();
+        assert_eq!(
+            std::os::unix::process::ExitStatusExt::signal(&ended),
+            Some(libc::SIGTERM),
+            "{name}"
+        );
+        assert!(!paths.run("web").exists(), "{name}");
+        manager.shutdown().await;
+        std::fs::remove_dir_all(paths.state.parent().unwrap()).unwrap();
+    }
+}
+
+// A pid file is believed only if the process it names was started when
+// it says. A number that now belongs to another process is not the VMM.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pid_that_is_now_another_process_is_not_the_vmm() {
+    let (paths, _) = left_behind("reused", State::Running);
+    // This process, as if it had been started at another time.
+    let mut named = PidFile::of(std::process::id()).unwrap();
+    assert!(named.alive());
+    named.started += 1;
+    assert!(!named.alive());
+    named.write(&paths.vmm_pid("web")).unwrap();
+
+    let began = Instant::now();
+    let manager = Host::open(&paths, std::path::Path::new("/nonexistent"), quick()).await;
+    // Nothing was waited for: there is no process to wait for.
+    assert!(began.elapsed() < Duration::from_millis(250));
+    let vm = manager.get("web").unwrap();
+    assert_eq!((vm.state, vm.status), (State::Stopped, Status::Error));
+    assert_eq!(vm.status_message, "the VMM was gone when naosd started");
+    assert!(!paths.run("web").exists());
+    manager.shutdown().await;
+    std::fs::remove_dir_all(paths.state.parent().unwrap()).unwrap();
+}
+
+// A VMM that speaks a protocol this manager does not know is adopted, so
+// that its VM is shown and can be stopped, and is asked for nothing else:
+// not to tell of its changes, and not to pause, resume or reboot.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_vmm_of_another_protocol_is_adopted_only_to_be_stopped() {
+    let host = Host::new("protocol", SLEEPING_VMM, short()).await;
+    let vm = host.create("web").await;
+    let vmm = host.stand_in(&vm);
+    host.manager.act("web", Action::Start).await.unwrap();
+    let pid = vmm.pid().unwrap();
+    let Host {
+        manager,
+        paths,
+        vmm: script,
+    } = host;
+    manager.shutdown().await;
+    drop(manager);
+    vmm.speaks(naos_api::protocol::VERSION + 1);
+
+    let next = Host::open(&paths, &script, short()).await;
+    let found = next.get("web").unwrap();
+    assert_eq!((found.state, found.status), (State::Running, Status::Error));
+    assert_eq!(
+        found.status_message,
+        format!(
+            "the VMM speaks protocol {}, which this naosd does not: \
+             the VM can be stopped, and nothing else",
+            naos_api::protocol::VERSION + 1
+        )
+    );
+    assert_eq!(vmm.requests(), [Request::Watch, Request::Info]);
+    for action in [Action::Pause, Action::Reboot] {
+        let (code, why) = refused(next.act("web", action).await);
+        assert_eq!(code, ErrorCode::WrongState);
+        assert_eq!(
+            why,
+            "the VM's VMM speaks a protocol this naosd does not, and can only be stopped"
+        );
+    }
+    assert_eq!(vmm.requests(), [Request::Watch, Request::Info]);
+    let stopped = next.act("web", Action::Stop).await.unwrap();
+    assert_eq!(
+        (stopped.state, stopped.status),
+        (State::Stopped, Status::None)
+    );
+    assert!(!alive(pid));
+    next.shutdown().await;
+    drop(vmm);
     std::fs::remove_dir_all(paths.state.parent().unwrap()).unwrap();
 }

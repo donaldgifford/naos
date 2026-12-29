@@ -7,218 +7,12 @@
 mod common;
 
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
-use std::time::{Duration, Instant};
+use std::path::Path;
+use std::process::Command;
 
-use common::{busybox_initramfs_path, kernel_path, kvm_accessible, scratch, vmm_path};
+use common::{Daemon, guests_can_run, vmm_path};
 use hyper::Method;
 use naos_manager::client::Client;
-
-/// A guest that says who it is and then waits for ever.
-fn cmdline(says: &str) -> String {
-    format!(
-        "console=ttyS0 reboot=k panic=1 pci=off rdinit=/bin/sh -- -c \"echo guest-says-{says}; read line\""
-    )
-}
-
-fn guests_can_run() -> bool {
-    let able = kvm_accessible() && kernel_path().exists() && busybox_initramfs_path().exists();
-    if !able {
-        eprintln!("skipping: needs /dev/kvm, testdata/vmlinux and testdata/initramfs.cpio.gz");
-    }
-    able
-}
-
-/// A `naosd` on directories of its own. It is told to end, and waited
-/// for, when the test is done with it.
-struct Daemon {
-    child: Option<Child>,
-    base: PathBuf,
-}
-
-impl Daemon {
-    fn start(name: &str) -> Self {
-        let base = scratch(name);
-        let mut daemon = Self { child: None, base };
-        daemon.child = Some(daemon.spawn());
-        let end = Instant::now() + Duration::from_secs(20);
-        while !daemon.socket().exists() {
-            assert!(Instant::now() < end, "naosd never made its socket");
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        daemon
-    }
-
-    /// Start a `naosd` on this one's directories.
-    fn spawn(&self) -> Child {
-        Command::new(env!("CARGO_BIN_EXE_naosd"))
-            .arg("--state-dir")
-            .arg(self.state())
-            .arg("--runtime-dir")
-            .arg(self.runtime())
-            .arg("--vmm")
-            .arg(vmm_path())
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("naosd runs")
-    }
-
-    fn state(&self) -> PathBuf {
-        self.base.join("s")
-    }
-
-    fn runtime(&self) -> PathBuf {
-        self.base.join("r")
-    }
-
-    fn socket(&self) -> PathBuf {
-        self.runtime().join("naosd.sock")
-    }
-
-    /// Run `naos` with `args` against this manager.
-    fn naos(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_naos"))
-            .arg("--socket")
-            .arg(self.socket())
-            .args(args)
-            .stdin(Stdio::null())
-            .output()
-            .expect("naos runs")
-    }
-
-    /// Run `naos`, which must succeed, and return what it printed.
-    fn ok(&self, args: &[&str]) -> String {
-        let output = self.naos(args);
-        assert!(
-            output.status.success(),
-            "naos {args:?} failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        String::from_utf8(output.stdout).unwrap()
-    }
-
-    /// Run `naos`, which must fail, and return its reason.
-    fn refused(&self, args: &[&str]) -> String {
-        let output = self.naos(args);
-        assert_eq!(output.status.code(), Some(1), "naos {args:?}");
-        assert_eq!(String::from_utf8_lossy(&output.stdout), "", "naos {args:?}");
-        String::from_utf8(output.stderr).unwrap()
-    }
-
-    /// Create a VM whose guest says `name` and waits.
-    fn create(&self, name: &str) {
-        let (kernel, initramfs) = (kernel_path(), busybox_initramfs_path());
-        let made = self.ok(&[
-            "create",
-            name,
-            "--kernel",
-            kernel.to_str().unwrap(),
-            "--initramfs",
-            initramfs.to_str().unwrap(),
-            "--mem",
-            "128",
-            "--cmdline",
-            &cmdline(name),
-        ]);
-        assert_eq!(made, format!("{name}: created\n"));
-    }
-
-    /// The state `naos info --json` gives for a VM.
-    fn state_of(&self, name: &str) -> String {
-        let vm: serde_json::Value =
-            serde_json::from_str(&self.ok(&["info", name, "--json"])).unwrap();
-        vm["state"].as_str().unwrap().to_owned()
-    }
-
-    /// How many times the guest of `name` has said who it is.
-    fn said(&self, name: &str) -> usize {
-        let console = self.state().join("vms").join(name).join("console.log");
-        let text = std::fs::read(console).unwrap_or_default();
-        String::from_utf8_lossy(&text)
-            .lines()
-            .filter(|line| line.trim() == format!("guest-says-{name}"))
-            .count()
-    }
-
-    /// Wait until the guest of `name` has said who it is `times` times.
-    fn until_said(&self, name: &str, times: usize) {
-        let end = Instant::now() + Duration::from_secs(30);
-        while self.said(name) < times {
-            assert!(
-                Instant::now() < end,
-                "the guest of {name} said it {} times, not {times}",
-                self.said(name)
-            );
-            std::thread::sleep(Duration::from_millis(10));
-        }
-    }
-
-    /// The pids of the VMMs that were started from this manager's
-    /// directories and have not ended.
-    fn vmms(&self) -> Vec<u32> {
-        let marker = self.state();
-        let marker = marker.to_str().unwrap();
-        std::fs::read_dir("/proc")
-            .unwrap()
-            .filter_map(|entry| entry.ok()?.file_name().to_str()?.parse::<u32>().ok())
-            .filter(|pid| {
-                let line = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
-                let line = String::from_utf8_lossy(&line);
-                line.contains("--reusable") && line.contains(marker) && common::alive(*pid)
-            })
-            .collect()
-    }
-
-    /// Tell `naosd` to end with `signal`, wait for it, and return what it
-    /// logged.
-    fn end(&mut self, signal: i32) -> (Option<i32>, String) {
-        let child = self.child.take().expect("naosd is running");
-        let pid = i32::try_from(child.id()).unwrap();
-        // SAFETY: kill takes no pointers. The pid is a child of this
-        // process that has not been waited for.
-        unsafe { libc::kill(pid, signal) };
-        let output = child.wait_with_output().unwrap();
-        (
-            output.status.code(),
-            String::from_utf8_lossy(&output.stderr).into_owned(),
-        )
-    }
-
-    /// Every file under the manager's directories, as paths from them.
-    fn files(&self) -> Vec<String> {
-        fn walk(directory: &Path, base: &Path, found: &mut Vec<String>) {
-            for entry in std::fs::read_dir(directory).unwrap() {
-                let path = entry.unwrap().path();
-                if path.is_dir() {
-                    walk(&path, base, found);
-                }
-                found.push(path.strip_prefix(base).unwrap().display().to_string());
-            }
-        }
-        let mut found = Vec::new();
-        walk(&self.base, &self.base, &mut found);
-        found.sort();
-        found
-    }
-}
-
-impl Drop for Daemon {
-    fn drop(&mut self) {
-        if self.child.is_some() {
-            self.end(libc::SIGTERM);
-        }
-        // Whatever a failed test left running.
-        for pid in self.vmms() {
-            // SAFETY: kill takes no pointers. The pid is of a VMM that
-            // this test's manager started.
-            unsafe { libc::kill(i32::try_from(pid).unwrap(), libc::SIGKILL) };
-        }
-        let _ = std::fs::remove_dir_all(&self.base);
-    }
-}
 
 // The whole life of a VM, through `naos`: created, started, listed as
 // running with its guest's output in its console file, paused, resumed,
@@ -332,9 +126,10 @@ fn a_vm_lives_its_whole_life_through_naos() {
 
 // Two VMs at once: each has its own VMM, console and state, and what is
 // done to one is not done to the other. When the manager is told to end
-// it stops them both, and the next manager finds them stopped.
+// it leaves them running, the next manager finds them, and `stop --all`
+// stops them.
 #[test]
-fn two_vms_run_at_once_and_ending_the_manager_stops_them() {
+fn two_vms_run_at_once_and_outlive_the_manager() {
     if !guests_can_run() {
         return;
     }
@@ -364,22 +159,30 @@ fn two_vms_run_at_once_and_ending_the_manager_stops_them() {
     assert_eq!(daemon.state_of("two"), "running");
     daemon.ok(&["start", "one"]);
 
-    // SIGINT ends it as SIGTERM does.
+    // SIGINT ends it as SIGTERM does, and neither stops a VM.
+    let vmms = daemon.vmms();
     let (code, log) = daemon.end(libc::SIGINT);
     assert_eq!(code, Some(0), "{log}");
-    assert_eq!(daemon.vmms(), Vec::<u32>::new());
+    assert_eq!(daemon.vmms(), vmms);
     assert!(!daemon.socket().exists());
 
-    daemon.child = Some(daemon.spawn());
-    let end = Instant::now() + Duration::from_secs(20);
-    while !daemon.socket().exists() {
-        assert!(Instant::now() < end, "the next naosd never made its socket");
-        std::thread::sleep(Duration::from_millis(5));
-    }
+    // The next one finds them as they are.
+    daemon.up();
     assert_eq!(
         daemon.ok(&["ls"]),
-        "NAME  STATE    MEMORY   STATUS\none   stopped  128 MiB\ntwo   stopped  128 MiB\n"
+        "NAME  STATE    MEMORY   STATUS\none   running  128 MiB\ntwo   running  128 MiB\n"
     );
+    assert_eq!(daemon.vmms(), vmms);
+    daemon.ok(&["pause", "two"]);
+    // Stopping them all is a thing to ask for.
+    assert_eq!(
+        daemon.ok(&["stop", "--all"]),
+        "one: stopped\ntwo: stopped\n"
+    );
+    assert_eq!(daemon.vmms(), Vec::<u32>::new());
+    // With nothing to stop it stops nothing, and that is not an error.
+    assert_eq!(daemon.ok(&["stop", "--all"]), "");
+    assert_eq!(daemon.ok(&["stop", "--all", "--json"]), "[]\n");
     // And they start again.
     daemon.ok(&["start", "two"]);
     daemon.until_said("two", 3);
