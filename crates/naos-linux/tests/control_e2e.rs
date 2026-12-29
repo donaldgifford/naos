@@ -1236,10 +1236,21 @@ fn a_guest_that_resets_and_cannot_start_again_is_stopped_with_an_error() {
     naos.ok("start");
     naos.wait_for("up");
     assert_eq!(naos.info()["status"], "none");
+    let watcher = Watcher::attach(&naos.socket);
+    watcher.sees(&["running"]);
     std::fs::remove_file(&kernel).unwrap();
+
+    // A watcher is told once that the VM is stopped, and the reason comes
+    // with it: there is no moment at which it looks like a guest that
+    // halted with nothing wrong.
+    watcher.sees(&["stopping", "starting"]);
+    let (_, told) = watcher.next().unwrap();
+    assert_eq!(told["state"], "stopped");
+    assert_eq!(told["status"], "error");
 
     naos.wait_for_state("stopped");
     let info = naos.info();
+    assert_eq!(info, told);
     assert_eq!(info["status"], "error");
     let error = info["error"].as_str().unwrap();
     assert!(
@@ -1475,7 +1486,9 @@ fn a_watcher_sees_a_short_lived_guest_start_run_and_stop() {
 }
 
 // Under `--reusable` a guest that resets is booted again, and a watcher
-// sees it stop and start: the same VM, with no request made.
+// sees it stop and start: the same VM, with no request made. It is never
+// told that the VM is `stopped`, which is what a VM that has ended and
+// will not go on by itself is.
 #[test]
 fn a_watcher_sees_a_guest_that_resets_stop_and_start() {
     if !can_run() {
@@ -1485,10 +1498,10 @@ fn a_watcher_sees_a_guest_that_resets_stop_and_start() {
     naos.wait_for("booted");
     let watcher = Watcher::attach(&naos.socket);
     // Whatever it is doing when the watcher comes, from the next time it
-    // is running it goes round the same four states.
+    // is running it goes round the same three states.
     while watcher.next().unwrap().1["state"] != "running" {}
     for _ in 0..2 {
-        watcher.sees(&["stopping", "stopped", "starting", "running"]);
+        watcher.sees(&["stopping", "starting", "running"]);
     }
     assert!(naos.lines_starting("booted") >= 2);
     naos.ok("shutdown");
