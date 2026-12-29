@@ -168,25 +168,11 @@ fn api_socket_in(runtime: &Path) -> PathBuf {
     runtime.join("naosd.sock")
 }
 
-/// The API socket a client uses when it is not told which: the one of a
-/// naosd that this user runs, if there is a socket there, and the host's
-/// otherwise.
-#[must_use]
-pub fn default_api_socket(env: impl Fn(&str) -> Option<String>) -> PathBuf {
-    let own = env("XDG_RUNTIME_DIR")
-        .filter(|value| !value.is_empty())
-        .map(|base| api_socket_in(&PathBuf::from(base).join("naos")));
-    match own {
-        Some(own) if own.exists() => own,
-        _ => api_socket_in(Path::new("/run/naos")),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
 
-    use super::{Paths, default_api_socket};
+    use super::Paths;
 
     fn env<'a>(set: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
         move |name| {
@@ -278,25 +264,5 @@ mod tests {
             PathBuf::from("/r/vms/web/vmm.sock")
         );
         assert_eq!(paths.vmm_pid("web"), PathBuf::from("/r/vms/web/vmm.pid"));
-    }
-
-    #[test]
-    fn a_client_uses_its_own_naosd_if_there_is_one() {
-        let host = PathBuf::from("/run/naos/naosd.sock");
-        assert_eq!(default_api_socket(env(&[])), host);
-        let base = std::env::temp_dir().join(format!("naos-paths-{}", std::process::id()));
-        let session = base.to_str().unwrap();
-        // A session with no naosd of its own.
-        assert_eq!(
-            default_api_socket(env(&[("XDG_RUNTIME_DIR", session)])),
-            host
-        );
-        std::fs::create_dir_all(base.join("naos")).unwrap();
-        std::fs::write(base.join("naos/naosd.sock"), "").unwrap();
-        assert_eq!(
-            default_api_socket(env(&[("XDG_RUNTIME_DIR", session)])),
-            base.join("naos/naosd.sock")
-        );
-        std::fs::remove_dir_all(&base).unwrap();
     }
 }

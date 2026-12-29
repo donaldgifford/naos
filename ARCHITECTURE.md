@@ -172,7 +172,8 @@ naos/
 └── crates/
     ├── naos-api/            # what naos programs say to each other
     ├── naos-linux/          # stage 1: the VMM, KVM + x86_64
-    ├── naos-manager/        # naosd, the manager of a host's VMs, and naos
+    ├── naos-manager/        # naosd, the manager of a host's VMs
+    ├── naos/                # naos, the manager's command-line client
     └── naos-macos/          # stage 2: a placeholder until stage 1 is complete
     # crates/naos-vmm/       # stage 3: extracted from stages 1 and 2
 ```

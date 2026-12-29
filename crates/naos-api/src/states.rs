@@ -5,7 +5,7 @@
 //! process. So this table is not the VMM's ([`State::after`]): here a
 //! stopped VM can be started, because a start is always a new process.
 
-use naos_api::protocol::State;
+use crate::protocol::State;
 
 /// What can be asked of a VM that exists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,7 +88,7 @@ pub const fn has_process(state: State) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use naos_api::protocol::State;
+    use crate::protocol::State;
 
     use super::{Action, has_process, name};
 

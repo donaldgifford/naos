@@ -13,9 +13,9 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use common::{Daemon, guests_can_run, vmm_path};
+use common::{Daemon, guests_can_run, naos_path, vmm_path};
 use hyper::Method;
-use naos_manager::client::Client;
+use naos::client::Client;
 
 // The whole life of a VM, through `naos`: created, started, listed as
 // running with its guest's output in its console file, paused, resumed,
@@ -430,7 +430,7 @@ fn one_naosd_has_the_state_and_the_socket_is_for_its_group() {
     assert!(daemon.socket().exists());
     assert!(daemon.ok(&["ls"]).contains("web   created"));
 
-    let nobody = Command::new(env!("CARGO_BIN_EXE_naos"))
+    let nobody = Command::new(naos_path())
         .arg("--socket")
         .arg(daemon.base.join("nothing.sock"))
         .arg("ls")
@@ -465,7 +465,7 @@ struct Following {
 
 impl Following {
     fn start(daemon: &Daemon, name: &str) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_naos"))
+        let mut child = Command::new(naos_path())
             .arg("--socket")
             .arg(daemon.socket())
             .args(["logs", "-f", name])

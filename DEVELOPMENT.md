@@ -703,7 +703,8 @@ things follow from the connection being held open:
 `naos-linux` is one VM in one process, and needs nothing else. `naosd` is for
 a host with several: it keeps a record of each VM, starts a `naos-linux` for
 each one that runs, and serves an HTTP API on a Unix socket. `naos` is the
-client of that API. Both are in `crates/naos-manager`.
+client of that API. `naosd` is in `crates/naos-manager`, and `naos` in
+`crates/naos`.
 
 ```bash
 just build

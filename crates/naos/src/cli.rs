@@ -13,9 +13,9 @@ use naos_api::DriveConfig;
 use naos_api::manager::{CreateVm, Host, NetworkSpec, Vm, VmSpec};
 use naos_api::protocol::Status;
 
+use naos_api::states::{self, Action};
+
 use crate::client::Client;
-use crate::paths::default_api_socket;
-use crate::states::{self, Action};
 
 /// Manage this host's naos VMs.
 ///
@@ -398,6 +398,23 @@ async fn run(args: Args) -> Result<()> {
     }
 }
 
+/// What naosd calls its API socket, in its runtime directory.
+const SOCKET: &str = "naosd.sock";
+
+/// The API socket a client uses when it is not told which: the one of a
+/// naosd that this user runs, if there is a socket there, and the host's
+/// otherwise.
+#[must_use]
+pub fn default_api_socket(env: impl Fn(&str) -> Option<String>) -> PathBuf {
+    let own = env("XDG_RUNTIME_DIR")
+        .filter(|value| !value.is_empty())
+        .map(|base| PathBuf::from(base).join("naos").join(SOCKET));
+    match own {
+        Some(own) if own.exists() => own,
+        _ => Path::new("/run/naos").join(SOCKET),
+    }
+}
+
 /// Run `naos` with the process's arguments.
 ///
 /// # Errors
@@ -420,7 +437,7 @@ mod tests {
     use naos_api::manager::{Vm, VmSpec};
     use naos_api::protocol::{State, Status};
 
-    use super::{Args, Command, described, spec, table};
+    use super::{Args, Command, default_api_socket, described, spec, table};
 
     fn vm(name: &str, state: State, memory_mib: u64) -> Vm {
         let mut spec = VmSpec::new(PathBuf::from("/k"));
@@ -572,5 +589,33 @@ mod tests {
         assert!(Args::try_parse_from(["naos", "stop", "web", "--all"]).is_err());
         assert!(Args::try_parse_from(["naos", "start", "--all"]).is_err());
         assert!(Args::try_parse_from(["naos"]).is_err());
+    }
+
+    fn env<'a>(set: &'a [(&'a str, &'a str)]) -> impl Fn(&str) -> Option<String> + 'a {
+        move |name| {
+            set.iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| (*value).to_owned())
+        }
+    }
+
+    #[test]
+    fn a_client_uses_its_own_naosd_if_there_is_one() {
+        let host = PathBuf::from("/run/naos/naosd.sock");
+        assert_eq!(default_api_socket(env(&[])), host);
+        let base = std::env::temp_dir().join(format!("naos-paths-{}", std::process::id()));
+        let session = base.to_str().unwrap();
+        // A session with no naosd of its own.
+        assert_eq!(
+            default_api_socket(env(&[("XDG_RUNTIME_DIR", session)])),
+            host
+        );
+        std::fs::create_dir_all(base.join("naos")).unwrap();
+        std::fs::write(base.join("naos/naosd.sock"), "").unwrap();
+        assert_eq!(
+            default_api_socket(env(&[("XDG_RUNTIME_DIR", session)])),
+            base.join("naos/naosd.sock")
+        );
+        std::fs::remove_dir_all(&base).unwrap();
     }
 }

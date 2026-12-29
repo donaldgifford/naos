@@ -253,6 +253,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       # `+<version>` because rust-toolchain.toml would otherwise select stable.
       - name: Check MSRV
-        run: cargo "+$MSRV" check -p naos-api -p naos-linux -p naos-manager --all-features
+        run: cargo "+$MSRV" check -p naos -p naos-api -p naos-linux -p naos-manager --all-features
         env:
           MSRV: ${{ steps.msrv.outputs.version }}

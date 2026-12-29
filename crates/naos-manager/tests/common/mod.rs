@@ -65,6 +65,27 @@ pub fn vmm_path() -> PathBuf {
     vmm
 }
 
+/// `naos`, the client: `$NAOS_CLI`, or the one that was built beside this
+/// crate's own binaries. It is another crate's, so `just test` builds it
+/// first, and this fails when there is none.
+pub fn naos_path() -> PathBuf {
+    let naos = std::env::var_os("NAOS_CLI").map_or_else(
+        || {
+            Path::new(env!("CARGO_BIN_EXE_naosd"))
+                .parent()
+                .expect("naosd is in a directory")
+                .join("naos")
+        },
+        PathBuf::from,
+    );
+    assert!(
+        naos.is_file(),
+        "there is no naos at {}: build it (`just build`), or set NAOS_CLI",
+        naos.display()
+    );
+    naos
+}
+
 /// A directory for one test's files, empty. Short, and not under the
 /// target directory: a socket's path can have 107 bytes.
 pub fn scratch(name: &str) -> PathBuf {
@@ -543,7 +564,7 @@ impl Daemon {
 
     /// Run `naos` with `args` against this manager.
     pub fn naos(&self, args: &[&str]) -> Output {
-        Command::new(env!("CARGO_BIN_EXE_naos"))
+        Command::new(naos_path())
             .arg("--socket")
             .arg(self.socket())
             .args(args)
@@ -555,7 +576,7 @@ impl Daemon {
     /// Start `naos` with `args` against this manager, and do not wait
     /// for it.
     pub fn naos_spawn(&self, args: &[&str]) -> Child {
-        Command::new(env!("CARGO_BIN_EXE_naos"))
+        Command::new(naos_path())
             .arg("--socket")
             .arg(self.socket())
             .args(args)

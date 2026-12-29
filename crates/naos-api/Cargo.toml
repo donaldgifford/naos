@@ -1,6 +1,6 @@
 [package]
 name = "naos-api"
-version = "0.1.0"
+version = "0.2.0"
 description = "What naos programs say to each other: a VM's definition, the VMM's control protocol, and the manager's API types"
 edition.workspace = true
 rust-version.workspace = true

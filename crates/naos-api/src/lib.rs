@@ -17,6 +17,7 @@ mod disk;
 mod mac;
 pub mod manager;
 pub mod protocol;
+pub mod states;
 
 pub use config::{Cidr, ConsoleConfig, DriveConfig, NetConfig, VmConfig};
 pub use disk::{CacheMode, EngineKind};
