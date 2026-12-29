@@ -713,8 +713,9 @@ async fn create_checks_what_it_is_given_and_ending_stops_no_vmm() {
     let next = Host::open(&paths, &vmm, short()).await;
     let found: Vec<(State, Status)> = next.list().iter().map(|vm| (vm.state, vm.status)).collect();
     assert_eq!(found, [(State::Running, Status::None); 2]);
+    // Its answer to the last is not waited for.
     assert_eq!(
-        vmm_a.requests(),
+        vmm_a.requests_once(3),
         [Request::Watch, Request::Info, Request::Watch]
     );
     let stopped = next.act("a", Action::Stop).await.unwrap();
@@ -780,7 +781,13 @@ async fn a_vmm_is_ended_by_the_first_way_of_asking_that_it_obeys() {
 
     // A VMM whose socket is silent, and that ends at the first SIGTERM:
     // it is not waited for to obey a request it did not take.
-    let host = Host::new("rung2", SLEEPING_VMM, quick()).await;
+    // A rung's time is long here, so that a machine that is busy does
+    // not look like a manager that waited.
+    let patient = Limits {
+        stop: Duration::from_secs(5),
+        ..quick()
+    };
+    let host = Host::new("rung2", SLEEPING_VMM, patient).await;
     let vm = host.create("web").await;
     let vmm = host.stand_in(&vm);
     host.manager.act("web", Action::Start).await.unwrap();
@@ -791,7 +798,7 @@ async fn a_vmm_is_ended_by_the_first_way_of_asking_that_it_obeys() {
     assert!(!alive(pid));
     // The time for an answer, and no rung's time after it.
     assert!(
-        began.elapsed() < Duration::from_millis(550),
+        began.elapsed() < Duration::from_secs(4),
         "{:?}",
         began.elapsed()
     );

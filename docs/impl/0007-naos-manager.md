@@ -675,10 +675,13 @@ finds when it comes back is right.
       on the runner, start a VM, restart the unit, and see the guest keep
       running and be listed (open question 5). If the runner allows it,
       keep the test and drop the next task
-- [ ] **Human required**, unless the task above made it a test: install
+- [x] ~~**Human required**, unless the task above made it a test: install
       the unit on a host with systemd, start a VM, run `systemctl restart
       naosd`, and see the guest keep running and be listed. Then
-      `systemctl stop naosd`, and the same
+      `systemctl stop naosd`, and the same~~ Dropped: the task above made
+      it a test. The runner allows it, and the Test job of the Phase 4
+      pull request ran it: "the guest ran through a restart and a stop of
+      the unit"
 
 <!--docz:tasks:end-->
 
@@ -768,6 +771,11 @@ What the tests are:
   `stopping` VM with no VMM called an error, a paused VMM adopted as
   running, another VM's VMM's files removed. And in the unit:
   `KillMode=control-group`, and `RuntimeDirectoryPreserve=no`.
+- CI found two assertions in the adoption tests that looked for a
+  request before the stand-in had read it, on runners with few
+  processors. The manager does not wait for an answer to `watch` when it
+  adopts. The tests now wait for the request. One upper bound on a time
+  was 250 ms from what it must exceed, and is now seconds from it.
 - Two races were found in Phase 3's stand-in tests and fixed there. The
   stand-in made its socket again whenever it was missing, and could make
   one in a directory the manager was removing. And a test passed only if

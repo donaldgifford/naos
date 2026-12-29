@@ -173,6 +173,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Two races in the manager's stand-in VMM tests
 - Naosd is killed a hundred times under running guests
 - The adoption test waits for the request it looks for
+- A second assertion waits for its request, and a time has more room
 
 ### Miscellaneous Tasks
 
