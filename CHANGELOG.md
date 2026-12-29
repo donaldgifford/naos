@@ -65,6 +65,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - A VM that fails leaves a reusable naos with a stopped VM, not dead
 - Naos-api builds with no feature on
 - A guest that resets is not reported stopped on its way round
+- A VMM that ends at once fails the start with what it said
 
 ### Refactor
 
