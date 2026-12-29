@@ -721,8 +721,8 @@ NAME  STATE    MEMORY   STATUS
 web   running  128 MiB
 ```
 
-The commands are `create`, `start`, `stop`, `reboot`, `pause`, `resume`, `rm`,
-`ls`, `info` and `host`. Each is one request, and waits for it: `naos start`
+The commands are `create`, `start`, `stop` (and `stop --all`), `reboot`,
+`pause`, `resume`, `rm`, `ls`, `info` and `host`. Each is one request, and waits for it: `naos start`
 returns when the guest is running or the start has failed. `--json` prints
 what the API answered. A request that is refused prints the reason and exits
 with 1.
@@ -750,10 +750,23 @@ Things to know:
   manager. There are no credentials on it.
 - A VM made here has no network card yet. `naos create --net` is refused
   until the manager can make taps.
-- `SIGTERM` and `SIGINT` stop every VM and end `naosd`. A `naosd` that is
-  killed leaves its VMMs running, and the next one does not yet take them
-  up: it records their VMs as `stopped`, with the reason, and the processes
-  have to be ended by hand.
+- **A VM does not depend on `naosd`.** `SIGTERM` and `SIGINT` end `naosd` and
+  stop no VM, and neither does killing it. The next `naosd` finds each VMM
+  again: it asks on the VM's socket, and what answers with the VM's id is
+  adopted, in the state it says. To stop the VMs, `naos stop --all`.
+- What the next `naosd` cannot adopt, it says. A VMM that is gone leaves its
+  VM `stopped` with the error "the VMM was gone when naosd started", which is
+  also what every VM says after the host reboots. A VMM whose process runs
+  and whose socket is silent leaves its VM as it was with the error "the VMM
+  is not answering", and `naos stop` still ends it. Something else that
+  answers on the socket is left alone.
+- `naos stop` asks in steps, each with ten seconds: `shutdown` on the socket,
+  `SIGTERM`, a second `SIGTERM`, and `SIGKILL`. A VMM in good order ends at
+  the first.
+- A guest that halts by itself is shown `stopped`, and its VMM is ended, with
+  nobody asking. A VMM that dies is shown `stopped` with an error.
+- `vmm.pid` beside a VMM's socket holds its pid and its start time. It is for
+  the VMM that does not answer, which cannot say who it is.
 - A second `naosd` on the same state directory refuses to start.
 
 The API is plain HTTP and JSON, so `curl` speaks it:
@@ -765,6 +778,22 @@ curl --unix-socket "$XDG_RUNTIME_DIR/naos/naosd.sock" http://localhost/v1/vms
 `openapi/naosd.json` describes it. The document is made from the Rust types
 and handlers, and a test fails when the committed one is not what the code
 makes. After a change to the API run `just openapi` and commit the result.
+
+### As a systemd service
+
+`dist/naosd.service` is an example unit: `naosd` as its own user, with its
+state in `/var/lib/naos` and its sockets in `/run/naos`. Two of its settings
+are what lets a guest run through `systemctl restart naosd`:
+
+- `KillMode=process`. systemd otherwise kills everything a unit started when
+  the unit stops, and that is every VMM.
+- `RuntimeDirectoryPreserve=yes`. systemd otherwise removes `/run/naos` when
+  the unit stops, and every VMM's socket with it.
+
+`just test-unit` checks both: it runs `naosd` as a unit of your own systemd
+with those settings read from the file, starts a guest, restarts the unit,
+stops it and starts it, and fails if the guest was ever started again. It
+needs `systemctl --user` to work, KVM, and the test kernel and initramfs.
 
 ## When it doesn't work
 

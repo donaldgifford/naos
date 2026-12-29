@@ -63,9 +63,13 @@ lints; crates live under `crates/`.
   `store.rs` is the records on disk: a write is a temporary file, `fsync`,
   `rename`, and a lock keeps a second `naosd` off the same state.
   `states.rs` is which request is allowed in which state. `vmm.rs` starts a
-  VMM in a session of its own and speaks to its control socket. `vm.rs` is
-  one VM: a task that owns its record, does one request at a time, and hears
-  what its VMM tells on a `watch` connection. `manager.rs` is every VM by
+  VMM in a session of its own, holds its process by a pidfd, writes the pid
+  file, and speaks to its control socket. `vm.rs` is one VM: a task that
+  owns its record, does one request at a time, hears what its VMM tells on
+  a `watch` connection, and ends it in steps (`shutdown`, `SIGTERM` twice,
+  `SIGKILL`). A VM does not depend on the manager: `naosd` ends, or is
+  killed, and stops no VMM, and `adopt.rs` is how the next one finds each
+  VMM again, by the id it says in `info`. `manager.rs` is every VM by
   name. `api.rs` is the HTTP API (`axum`) under `/v1` and the `OpenAPI`
   document made from it, `daemon.rs` is `naosd` around it (the Unix socket
   `naosd.sock`, the signals), and `client.rs` and `cli.rs` are `naos`. The
@@ -117,7 +121,10 @@ built beside their own binaries, or `$NAOS_VMM`. They fail, and do not skip,
 when there is none, so `just test` builds this host's crates first.
 `tests/standin.rs` needs no KVM: a stand-in answers on the VMM's socket
 (`tests/common/mod.rs`). `tests/e2e.rs` runs `naosd` and `naos` with real
-guests.
+guests, and `tests/survive.rs` kills `naosd` under them, a hundred times a
+test. `dist/naosd.service` is an example systemd unit, and `just test-unit`
+(`scripts/test-systemd-unit.sh`) restarts it under a running guest; it needs
+a user systemd, and CI runs it.
 
 ## Development Environment
 

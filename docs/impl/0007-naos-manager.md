@@ -632,46 +632,46 @@ finds when it comes back is right.
 <!--docz:tasks:start-->
 #### Tasks
 
-- [ ] `SIGTERM` and `SIGINT` to `naosd` end it and stop **no** VMM
-- [ ] `naos stop --all`
-- [ ] `vmm.pid`, written when a VMM is started: its pid and its start
+- [x] `SIGTERM` and `SIGINT` to `naosd` end it and stop **no** VMM
+- [x] `naos stop --all`
+- [x] `vmm.pid`, written when a VMM is started: its pid and its start
       time from `/proc/<pid>/stat`, read from after the last `)`
-- [ ] A pidfd for each VMM, which is what the manager watches and signals
-- [ ] Adoption at startup, as the design's diagram has it: a VMM that
+- [x] A pidfd for each VMM, which is what the manager watches and signals
+- [x] Adoption at startup, as the design's diagram has it: a VMM that
       answers with the VM's id is adopted; one that answers with another
       id is left alone and reported; one that is silent and alive is
       reported; one that is gone leaves a `stopped` VM with status
       `error`
-- [ ] A VMM whose `protocol` the manager does not know is adopted for
+- [x] A VMM whose `protocol` the manager does not know is adopted for
       `info` and `stop` only, and reported
-- [ ] The `watch` connection for each running VMM. On `stopped`: record
+- [x] The `watch` connection for each running VMM. On `stopped`: record
       the VMM's status and reason, send `shutdown`
-- [ ] A lost `watch` connection is made again, and the first line is
+- [x] A lost `watch` connection is made again, and the first line is
       taken as the state
-- [ ] The process ending: the exit status if it is the manager's child,
+- [x] The process ending: the exit status if it is the manager's child,
       and only "gone" if it was adopted
-- [ ] The stop ladder, each step with a time limit: `shutdown` on the
+- [x] The stop ladder, each step with a time limit: `shutdown` on the
       socket, `SIGTERM`, a second `SIGTERM`, `SIGKILL`
-- [ ] An example unit, `dist/naosd.service`, with `KillMode=process`,
+- [x] An example unit, `dist/naosd.service`, with `KillMode=process`,
       the user, `AmbientCapabilities`, and the state and runtime
       directories
-- [ ] Tests against the stand-in VMM: each rung of the ladder, with a VMM
+- [x] Tests against the stand-in VMM: each rung of the ladder, with a VMM
       that ignores the rungs below it; a silent VMM; a wrong id; a lost
       `watch`
-- [ ] End to end, with a guest that prints a counter:
-  - [ ] `naosd` is killed with `SIGKILL`. The counter goes on. `naosd`
+- [x] End to end, with a guest that prints a counter:
+  - [x] `naosd` is killed with `SIGKILL`. The counter goes on. `naosd`
         starts again, lists the VM as `running`, and stops it
-  - [ ] The same with `SIGTERM`, and with two VMs
-  - [ ] `naosd` is killed in the middle of a `start`. On return the VM
+  - [x] The same with `SIGTERM`, and with two VMs
+  - [x] `naosd` is killed in the middle of a `start`. On return the VM
         is `running` or is not, and there is no process that no record
         knows
-  - [ ] A VMM is killed behind the manager's back: `stopped`, status
+  - [x] A VMM is killed behind the manager's back: `stopped`, status
         `error`
-  - [ ] The runtime directory is emptied with `naosd` down, as a reboot
+  - [x] The runtime directory is emptied with `naosd` down, as a reboot
         would: every VM is `stopped`
-  - [ ] The guest halts by itself: `stopped`, and the process ends
-- [ ] Each kill-and-adopt test repeated a hundred times
-- [ ] Try the unit in CI: run `naosd` from it with `systemd-run --user`
+  - [x] The guest halts by itself: `stopped`, and the process ends
+- [x] Each kill-and-adopt test repeated a hundred times
+- [x] Try the unit in CI: run `naosd` from it with `systemd-run --user`
       on the runner, start a VM, restart the unit, and see the guest keep
       running and be listed (open question 5). If the runner allows it,
       keep the test and drop the next task
