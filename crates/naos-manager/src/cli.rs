@@ -6,7 +6,7 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use hyper::Method;
 use naos_api::DriveConfig;
@@ -15,7 +15,7 @@ use naos_api::protocol::Status;
 
 use crate::client::Client;
 use crate::paths::default_api_socket;
-use crate::states;
+use crate::states::{self, Action};
 
 /// Manage this host's naos VMs.
 ///
@@ -83,7 +83,12 @@ enum Command {
     /// End a VM that is running or paused, as pulling its plug would.
     Stop {
         /// The VM's name.
-        name: String,
+        #[arg(required_unless_present = "all")]
+        name: Option<String>,
+
+        /// Stop every VM that is running or paused.
+        #[arg(long, conflicts_with = "name")]
+        all: bool,
     },
     /// Stop a VM's guest and start it again.
     Reboot {
@@ -253,6 +258,35 @@ async fn vm(client: &Client, json: bool, method: Method, path: &str) -> Result<(
     }
 }
 
+/// Stop every VM that has something to stop, one after another, and say
+/// how each went. All of them are tried, and it is an error if any was
+/// not stopped.
+async fn stop_all(client: &Client, json: bool) -> Result<()> {
+    let vms: Vec<Vm> = client.call(Method::GET, "/v1/vms", None::<&()>).await?;
+    let (mut stopped, mut failed) = (Vec::new(), 0_usize);
+    for vm in vms {
+        if Action::Stop.check(vm.state).is_err() {
+            continue;
+        }
+        let path = format!("/v1/vms/{}/stop", vm.name);
+        match client.call::<Vm>(Method::POST, &path, None::<&()>).await {
+            Ok(vm) if json => stopped.push(vm),
+            Ok(vm) => print(&format!("{}: {}", vm.name, states::name(vm.state)))?,
+            Err(error) => {
+                failed += 1;
+                eprintln!("{}: {error:#}", vm.name);
+            }
+        }
+    }
+    if json {
+        print_json(&stopped)?;
+    }
+    if failed > 0 {
+        bail!("{failed} of the VMs could not be stopped");
+    }
+    Ok(())
+}
+
 async fn run(args: Args) -> Result<()> {
     let socket = args
         .socket
@@ -289,7 +323,10 @@ async fn run(args: Args) -> Result<()> {
             }
         }
         Command::Start { name } => vm(&client, json, Method::POST, &on(&name, "start")).await,
-        Command::Stop { name } => vm(&client, json, Method::POST, &on(&name, "stop")).await,
+        Command::Stop {
+            name: Some(name), ..
+        } => vm(&client, json, Method::POST, &on(&name, "stop")).await,
+        Command::Stop { name: None, .. } => stop_all(&client, json).await,
         Command::Reboot { name } => vm(&client, json, Method::POST, &on(&name, "reboot")).await,
         Command::Pause { name } => vm(&client, json, Method::POST, &on(&name, "pause")).await,
         Command::Resume { name } => vm(&client, json, Method::POST, &on(&name, "resume")).await,
@@ -470,6 +507,17 @@ mod tests {
             );
         }
         assert!(Args::try_parse_from(["naos", "host"]).is_ok());
+        // `stop` takes a name or `--all`, and not both.
+        let all = Args::try_parse_from(["naos", "stop", "--all"]).unwrap();
+        assert!(matches!(
+            all.command,
+            Command::Stop {
+                name: None,
+                all: true
+            }
+        ));
+        assert!(Args::try_parse_from(["naos", "stop", "web", "--all"]).is_err());
+        assert!(Args::try_parse_from(["naos", "start", "--all"]).is_err());
         assert!(Args::try_parse_from(["naos"]).is_err());
     }
 }
