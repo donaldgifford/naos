@@ -415,10 +415,28 @@ pub struct Daemon {
 
 impl Daemon {
     pub fn start(name: &str) -> Self {
-        let base = scratch(name);
-        let mut daemon = Self { child: None, base };
+        Self::start_with(name, "")
+    }
+
+    /// A `naosd` whose configuration, `naosd.toml`, is `config`.
+    pub fn start_with(name: &str, config: &str) -> Self {
+        let mut daemon = Self::with(name, config);
         daemon.up();
         daemon
+    }
+
+    /// The directories and the configuration of a `naosd`, and no
+    /// `naosd` yet.
+    pub fn with(name: &str, config: &str) -> Self {
+        let base = scratch(name);
+        let daemon = Self { child: None, base };
+        std::fs::write(daemon.config(), config).unwrap();
+        daemon
+    }
+
+    /// Its configuration. Always one of its own: never the host's.
+    pub fn config(&self) -> PathBuf {
+        self.base.join("naosd.toml")
     }
 
     /// Start a `naosd` on this one's directories, which has none, and
@@ -444,11 +462,45 @@ impl Daemon {
             .arg(self.runtime())
             .arg("--vmm")
             .arg(vmm_path())
+            .arg("--config")
+            .arg(self.config())
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .expect("naosd runs")
+    }
+
+    /// Start a `naosd` that must fail to start, with `more` arguments in
+    /// place of the VMM's, and return what it said. One that does start
+    /// is killed, and is a failure.
+    pub fn fails_to_start(&self, more: &[&str]) -> String {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_naosd"))
+            .arg("--state-dir")
+            .arg(self.state())
+            .arg("--runtime-dir")
+            .arg(self.runtime())
+            .arg("--config")
+            .arg(self.config())
+            .args(more)
+            .env_remove("NAOS_VMM")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("naosd runs");
+        let end = Instant::now() + Duration::from_secs(20);
+        while child.try_wait().unwrap().is_none() {
+            if Instant::now() >= end || self.socket().exists() {
+                child.kill().unwrap();
+                child.wait().unwrap();
+                panic!("naosd started, and should have failed to");
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let output = child.wait_with_output().unwrap();
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        String::from_utf8(output.stderr).unwrap()
     }
 
     pub fn state(&self) -> PathBuf {
@@ -580,8 +632,19 @@ impl Daemon {
 
     /// Create a VM whose guest is given this kernel command line.
     pub fn create_with(&self, name: &str, cmdline: &str) {
+        self.create_as(name, cmdline, &[]);
+    }
+
+    /// Create a VM with a network card, whose guest runs `script` as its
+    /// init.
+    pub fn create_with_card(&self, name: &str, script: &str) {
+        let cmdline = format!("{BOOT} rdinit=/bin/sh -- -c \"{script}\"");
+        self.create_as(name, &cmdline, &["--net"]);
+    }
+
+    fn create_as(&self, name: &str, cmdline: &str, more: &[&str]) {
         let (kernel, initramfs) = (kernel_path(), busybox_initramfs_path());
-        let made = self.ok(&[
+        let mut args = vec![
             "create",
             name,
             "--kernel",
@@ -592,8 +655,28 @@ impl Daemon {
             "128",
             "--cmdline",
             cmdline,
-        ]);
-        assert_eq!(made, format!("{name}: created\n"));
+        ];
+        args.extend(more);
+        assert_eq!(self.ok(&args), format!("{name}: created\n"));
+    }
+
+    /// Everything the guest of `name` has printed.
+    pub fn console(&self, name: &str) -> String {
+        let console = self.state().join("vms").join(name).join("console.log");
+        String::from_utf8_lossy(&std::fs::read(console).unwrap_or_default()).into_owned()
+    }
+
+    /// Wait until the guest of `name` has printed `text`, `times` times.
+    pub fn until_printed(&self, name: &str, text: &str, times: usize) {
+        let end = Instant::now() + Duration::from_secs(30);
+        while self.console(name).matches(text).count() < times {
+            assert!(
+                Instant::now() < end,
+                "the guest of {name} never printed {text:?} {times} times:\n{}",
+                self.console(name)
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     /// The state `naos info --json` gives for a VM.

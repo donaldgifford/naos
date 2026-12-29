@@ -25,19 +25,19 @@ fn a_vm_lives_its_whole_life_through_naos() {
     }
     let mut daemon = Daemon::start("life");
     let empty = daemon.files();
-    assert_eq!(daemon.ok(&["ls"]), "NAME  STATE  MEMORY  STATUS\n");
+    assert_eq!(daemon.ok(&["ls"]), "NAME  STATE  MEMORY  ADDRESS  STATUS\n");
 
     daemon.create("web");
     assert_eq!(
         daemon.ok(&["ls"]),
-        "NAME  STATE    MEMORY   STATUS\nweb   created  128 MiB\n"
+        "NAME  STATE    MEMORY   ADDRESS  STATUS\nweb   created  128 MiB\n"
     );
     assert_eq!(daemon.vmms(), Vec::<u32>::new());
 
     assert_eq!(daemon.ok(&["start", "web"]), "web: running\n");
     assert_eq!(
         daemon.ok(&["ls"]),
-        "NAME  STATE    MEMORY   STATUS\nweb   running  128 MiB\n"
+        "NAME  STATE    MEMORY   ADDRESS  STATUS\nweb   running  128 MiB\n"
     );
     daemon.until_said("web", 1);
     let vmms = daemon.vmms();
@@ -77,7 +77,7 @@ fn a_vm_lives_its_whole_life_through_naos() {
     assert_eq!(daemon.vmms(), Vec::<u32>::new());
     assert_eq!(
         daemon.ok(&["ls"]),
-        "NAME  STATE    MEMORY   STATUS\nweb   stopped  128 MiB\n"
+        "NAME  STATE    MEMORY   ADDRESS  STATUS\nweb   stopped  128 MiB\n"
     );
     for refused in ["stop", "reboot", "pause", "resume"] {
         assert_eq!(
@@ -102,7 +102,7 @@ fn a_vm_lives_its_whole_life_through_naos() {
 
     assert_eq!(daemon.ok(&["stop", "web"]), "web: stopped\n");
     assert_eq!(daemon.ok(&["rm", "web"]), "web: deleted\n");
-    assert_eq!(daemon.ok(&["ls"]), "NAME  STATE  MEMORY  STATUS\n");
+    assert_eq!(daemon.ok(&["ls"]), "NAME  STATE  MEMORY  ADDRESS  STATUS\n");
     assert_eq!(daemon.vmms(), Vec::<u32>::new());
     assert_eq!(daemon.files(), empty);
 
@@ -146,7 +146,7 @@ fn two_vms_run_at_once_and_outlive_the_manager() {
     daemon.ok(&["pause", "one"]);
     assert_eq!(
         daemon.ok(&["ls"]),
-        "NAME  STATE    MEMORY   STATUS\none   paused   128 MiB\ntwo   running  128 MiB\n"
+        "NAME  STATE    MEMORY   ADDRESS  STATUS\none   paused   128 MiB\ntwo   running  128 MiB\n"
     );
     daemon.ok(&["reboot", "two"]);
     daemon.until_said("two", 2);
@@ -170,7 +170,7 @@ fn two_vms_run_at_once_and_outlive_the_manager() {
     daemon.up();
     assert_eq!(
         daemon.ok(&["ls"]),
-        "NAME  STATE    MEMORY   STATUS\none   running  128 MiB\ntwo   running  128 MiB\n"
+        "NAME  STATE    MEMORY   ADDRESS  STATUS\none   running  128 MiB\ntwo   running  128 MiB\n"
     );
     assert_eq!(daemon.vmms(), vmms);
     daemon.ok(&["pause", "two"]);
@@ -202,7 +202,7 @@ fn a_vm_that_cannot_start_says_why() {
     assert_eq!(daemon.vmms(), Vec::<u32>::new());
     let listed = daemon.ok(&["ls"]);
     assert!(
-        listed.contains("broken  created  256 MiB  error: Failed to open kernel file"),
+        listed.contains("broken  created  256 MiB           error: Failed to open kernel file"),
         "{listed}"
     );
     let info = daemon.ok(&["info", "broken"]);
