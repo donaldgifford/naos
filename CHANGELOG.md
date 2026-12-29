@@ -165,6 +165,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Info says stopping while a VM is being stopped
 - The rebuild test reads only whole lines of the console
 - The manager against a stand-in VMM, and against real guests
+- Two races in the manager's stand-in VMM tests
 
 ### Miscellaneous Tasks
 

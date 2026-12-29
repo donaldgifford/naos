@@ -503,9 +503,9 @@ async fn a_vm_does_one_thing_at_a_time_and_finishes_it() {
     host.until("web", |vm| vm.state == State::Running).await;
     assert!(alive(vmm.pid().unwrap()));
     // While a start is under way the VM is listed as `starting`. Here it
-    // is caught with a VMM that takes its time.
+    // is caught with a VMM that holds its answer until it has been seen.
     host.manager.act("web", Action::Stop).await.unwrap();
-    vmm.mode(Mode::Silent);
+    vmm.mode(Mode::Held);
     let start = host.manager.act("web", Action::Start);
     let seen = async {
         host.until("web", |vm| vm.state == State::Starting).await;

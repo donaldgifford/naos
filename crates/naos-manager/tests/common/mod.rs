@@ -89,6 +89,9 @@ pub enum Mode {
     Answering,
     /// It takes connections and says nothing on them.
     Silent,
+    /// It takes a request and does not answer it until it is told to
+    /// answer in another way, and then answers it in that way.
+    Held,
     /// It refuses every request that asks for something, with this.
     Refusing(String),
 }
@@ -177,11 +180,7 @@ impl StandIn {
     /// The pid of the process the manager started, once it has written
     /// it.
     pub fn pid(&self) -> Option<u32> {
-        std::fs::read_to_string(&self.inner.pid_file)
-            .ok()?
-            .trim()
-            .parse()
-            .ok()
+        self.inner.pid()
     }
 
     /// End the process the manager started, as a crash would.
@@ -201,10 +200,16 @@ impl Drop for StandIn {
 }
 
 impl Inner {
-    fn kill_process(&self) {
-        let pid = std::fs::read_to_string(&self.pid_file)
+    fn pid(&self) -> Option<u32> {
+        std::fs::read_to_string(&self.pid_file)
+            .ok()?
+            .trim()
+            .parse()
             .ok()
-            .and_then(|pid| pid.trim().parse::<i32>().ok());
+    }
+
+    fn kill_process(&self) {
+        let pid = self.pid().and_then(|pid| i32::try_from(pid).ok());
         if let Some(pid) = pid {
             // SAFETY: kill takes no pointers. The pid is the one the
             // script wrote for itself.
@@ -239,16 +244,26 @@ impl Inner {
             .retain_mut(|watcher| watcher.write_all(&line).is_ok());
     }
 
-    /// Take connections until told to stop, binding again whenever the
-    /// manager has made the socket's directory anew.
+    /// Take connections until told to stop, binding again for each
+    /// process the manager starts.
+    ///
+    /// Not whenever the socket is missing: the manager removes the socket
+    /// and then its directory when a VMM has ended, and a socket made
+    /// between the two would keep the directory there. A VMM that has
+    /// ended makes no socket. So it is made once, and after that only
+    /// for a process that is running and has none yet.
     fn listen(self: Arc<Self>) {
         let mut listener: Option<UnixListener> = None;
         let directory = self.socket.parent().unwrap().to_owned();
+        let (mut first, mut bound_for) = (true, None);
         while !self.done.load(Ordering::SeqCst) {
-            if !self.socket.exists() && directory.exists() {
+            let process = self.pid().filter(|pid| alive(*pid));
+            let wanted = first || process.is_some_and(|pid| Some(pid) != bound_for);
+            if wanted && !self.socket.exists() && directory.exists() {
                 listener = UnixListener::bind(&self.socket).ok();
                 if let Some(listener) = &listener {
                     listener.set_nonblocking(true).unwrap();
+                    (first, bound_for) = (false, process);
                 }
             }
             let accepted = listener.as_ref().map(UnixListener::accept);
@@ -273,9 +288,18 @@ impl Inner {
                 return;
             };
             self.requests.lock().unwrap().push(asked.request);
-            let mode = self.mode.lock().unwrap().clone();
+            let mode = loop {
+                let mode = self.mode.lock().unwrap().clone();
+                if mode != Mode::Held {
+                    break mode;
+                }
+                if self.done.load(Ordering::SeqCst) {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(1));
+            };
             let response = match (mode, asked.request) {
-                (Mode::Silent, _) => continue,
+                (Mode::Silent | Mode::Held, _) => continue,
                 (_, Request::Info) => Response::Ok(Some(self.info.lock().unwrap().clone())),
                 (_, Request::Watch) => {
                     // Under the lock, so that no change is told between
