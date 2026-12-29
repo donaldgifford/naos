@@ -100,7 +100,10 @@ impl Naos {
     /// The lines the guests have printed that start with `prefix`.
     fn lines_starting(&self, prefix: &str) -> Vec<String> {
         let console = self.console();
-        let lines = console.lines().filter(|line| line.starts_with(prefix));
+        // Only whole lines: the last one may be a line the guest is still
+        // printing, and it is not yet what the guest said.
+        let whole = console.rfind('\n').map_or("", |end| &console[..end]);
+        let lines = whole.lines().filter(|line| line.starts_with(prefix));
         lines.map(|line| line.trim_end().to_owned()).collect()
     }
 
