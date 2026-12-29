@@ -129,6 +129,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Plan the manager's implementation
 - Answers to the questions of the manager's plan
 - One pull request for each phase of the manager's plan
+- The manager's stack works as designed (INV-0002)
 
 ### Testing
 

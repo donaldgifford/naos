@@ -135,29 +135,29 @@ them can change the plan.
 <!--docz:tasks:start-->
 #### Tasks
 
-- [ ] Serve two routes with `axum` on a Unix socket and on a TCP port at
+- [x] Serve two routes with `axum` on a Unix socket and on a TCP port at
       the same time, from one router
-- [ ] Read the peer's uid on the Unix socket (`SO_PEERCRED`) and make it
+- [x] Read the peer's uid on the Unix socket (`SO_PEERCRED`) and make it
       available to a handler
-- [ ] Generate an OpenAPI document from `VmConfig` **as it is today**,
+- [x] Generate an OpenAPI document from `VmConfig` **as it is today**,
       with its `serde` attributes: `deny_unknown_fields`, the defaults,
       the skipped `Option`s, and `ConsoleConfig`, which is a string or an
       object. Try `utoipa` first. Record what had to change in the types,
       if anything
-- [ ] Check that the document is the same on every run, so that a test
+- [x] Check that the document is the same on every run, so that a test
       can compare it with a file
-- [ ] Call a route from Rust over the Unix socket, and follow a response
+- [x] Call a route from Rust over the Unix socket, and follow a response
       that is streamed (server-sent events, and a body that grows)
-- [ ] Call the same routes with `curl --unix-socket`
-- [ ] Generate a Go client and a TypeScript client from the document with
+- [x] Call the same routes with `curl --unix-socket`
+- [x] Generate a Go client and a TypeScript client from the document with
       a stock generator, and call one route with each. This is the only
       time the plan does so: it shows the document is good enough
-- [ ] Measure what the stack costs: the number of crates added to the
+- [x] Measure what the stack costs: the number of crates added to the
       lock file, the build time from clean, the size of the binary
-- [ ] Run `cargo deny check` on the spike's lock file, and note any
+- [x] Run `cargo deny check` on the spike's lock file, and note any
       licence or advisory that the policy refuses
-- [ ] Check that every new dependency builds on the minimum Rust version
-- [ ] Write the findings as a docz investigation, and bring this plan and
+- [x] Check that every new dependency builds on the minimum Rust version
+- [x] Write the findings as a docz investigation, and bring this plan and
       DESIGN-0007 into line with them
 
 <!--docz:tasks:end-->
@@ -176,6 +176,34 @@ them can change the plan.
 - No code from the spike is merged
 
 <!--docz:criteria:end-->
+
+#### Notes
+
+Done on 2026-12-29. The findings are INV-0002
+(`docs/investigation/0002-the-managers-stack-axum-utoipa-and-a-unix-socket.md`),
+and the code is on the branch `spike/impl-0007-stack`, which is not to be
+merged.
+
+Every question was answered yes, and nothing is replaced. What changed
+in this plan because of it:
+
+- The OpenAPI document needed seven attributes on fields and no change
+  to a type or to the definition file's format. Phase 1's task says how.
+- `CacheMode` and `EngineKind` derive `clap::ValueEnum`. Phase 1 has a
+  task for it.
+- The document is put together in `naos-manager`, because the paths are
+  attributes on the handlers. Phase 3 says so.
+- `axum` answers a body it cannot parse with `422` and plain text. Phase
+  3 has a task to make that `400` with the error body.
+- The client needs `hyper` and no HTTP client crate.
+- The stack adds twelve crates to the fifty-two naos has, not several
+  times as many. The two risks this answered are struck from
+  "Dependencies".
+
+Not measured cleanly: the build from clean on the development toolchain,
+because a build cache on this machine served it. The figure in INV-0002
+is from Rust 1.92, which the cache did not have.
+
 <!--docz:phase:end-->
 
 ---
@@ -215,7 +243,13 @@ stays.
       `[workspace.dependencies]`, now that two crates use them
 - [ ] Put the OpenAPI derives behind a feature, `openapi`, that
       `naos-linux` does not turn on, and check with `cargo tree` that the
-      VMM gained no dependency
+      VMM gained no dependency. As INV-0002 found: `PathBuf`, `Ipv4Addr`,
+      `Cidr` and `Mac` are described by a `cfg_attr` on each field that
+      holds one, and `Cidr` and `Mac` derive no schema themselves
+- [ ] `CacheMode` and `EngineKind` are also flags, and derive
+      `clap::ValueEnum`. Put that derive behind a feature, `clap`, that
+      only `naos-linux` turns on, so that `naos-api` does not bring
+      `clap` to the manager
 - [ ] Make the `just` recipes and CI act on every crate of the host, and
       not on one (open question 6)
 - [ ] Update `CLAUDE.md`'s architecture section
@@ -355,15 +389,20 @@ The API:
       CPUs, number of VMs
 - [ ] The peer's uid in the log line of each request that changes
       something
-- [ ] `naosd openapi` prints the document. `openapi/naosd.json` is
-      committed, and a test fails when the two differ
+- [ ] `naosd openapi` prints the document, which is put together in
+      `naos-manager` from the handlers' paths and `naos-api`'s schemas.
+      It is OpenAPI 3.1. `openapi/naosd.json` is committed, and a test
+      fails when the two differ
+- [ ] A body that does not parse is answered `400` with the error body,
+      and not with `axum`'s own `422` and plain text
 - [ ] `SIGTERM` and `SIGINT` close the socket and end `naosd`. In this
       phase its VMMs are stopped first, and Phase 4 changes that
 
 The client:
 
 - [ ] `naos create|start|stop|reboot|pause|resume|rm|ls|info|host`, with
-      `--socket` and a default
+      `--socket` and a default. The connection is `hyper` over a
+      `UnixStream`, as in the spike
 - [ ] `naos ls` as a table, and `--json` on every command that prints
 - [ ] An error from the API is printed as its message, with a non-zero
       exit
@@ -665,15 +704,15 @@ the code shows what belongs together.
 ## Dependencies
 
 **New crates**, all for `naos-manager` unless said. The versions are
-what crates.io had on 2026-12-29, and none has been built here yet:
-Phase 0 does that.
+what crates.io had on 2026-12-29. Phase 0 built all of them but `toml`
+and `uuid`, on Rust 1.92 and with `cargo deny check` passing.
 
 | Crate | Version | For |
 | --- | --- | --- |
 | `tokio` | 1.55 | The runtime |
 | `axum` | 0.8 | The routes, on a Unix socket and later a port |
-| `utoipa` | 6.0 | The OpenAPI document, in `naos-api` behind a feature. The candidate, until Phase 0 says so |
-| `hyper-util` | 0.1 | The client's connection to a Unix socket |
+| `utoipa` | 6.0 | The OpenAPI document, in `naos-api` behind a feature. Confirmed by Phase 0 |
+| `hyper`, `hyper-util`, `http-body-util` | 1.13, 0.1, 0.1 | The client's connection to a Unix socket |
 | `toml` | 1.2 | `naosd.toml` |
 | `uuid` | 1.30 | Ids for hosts and VMs |
 | `libc` | 0.2 | Taps, pidfds, capabilities |
@@ -695,14 +734,10 @@ On the host:
 
 Risks:
 
-- **The OpenAPI document from the existing types.** `ConsoleConfig` is a
-  string or an object, and `VmConfig` refuses unknown fields. If the
-  generator cannot say these, either the types change, which changes the
-  definition file's format, or the document is written by hand for them.
-  Phase 0 finds out before anything depends on it.
-- **The size of the dependency tree.** The VMM has a few dozen crates.
-  The manager will have several times that. It is kept out of the VMM by
-  the feature of Phase 1, and Phase 0 counts it.
+- ~~The OpenAPI document from the existing types.~~ Answered by
+  INV-0002: it is made with attributes and no change of type.
+- ~~The size of the dependency tree.~~ Answered by INV-0002: twelve
+  crates more than naos has today.
 - **Tests that kill processes are the kind that fail one time in fifty.**
   The repeated runs are in the plan for that reason and are not to be
   cut.
