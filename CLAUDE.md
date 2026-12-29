@@ -15,10 +15,22 @@ opinions instead of options).
 A Cargo workspace. The root `Cargo.toml` holds the shared package metadata and
 lints; crates live under `crates/`.
 
+- **`crates/naos-api/`**: what naos programs say to each other, a library
+  crate that the VMM and the manager share. `config.rs` is a VM's definition,
+  `VmConfig`: plain data, with its defaults, the rules it must keep
+  (`validate`) and the kernel command line it leads to. `protocol.rs` is what
+  is said on a VMM's control socket and which requests are allowed in which
+  state. `mac.rs` and `disk.rs` hold the small types a definition is made of.
+  Two features, both off by default: `clap` makes the disk settings parse as
+  flags, and `openapi` makes the types describe themselves for an OpenAPI
+  document (`utoipa`). The VMM turns on only the first, so it gains no
+  dependency from the second.
 - **`crates/naos-linux/`**: the KVM backend for x86_64 guests, a binary crate.
-  `config.rs` is a VM's definition, `VmConfig`: the flags and a JSON file
+  A VM's definition comes from `naos-api`: the flags and a JSON file
   (`--config`) both produce one, a flag overrides the file, and a VM is built
-  from nothing else. `vm.rs` is one VM: `Vm` sets it up in the order KVM
+  from nothing else. `config.rs` is what only a VMM does with a definition:
+  it opens the disk image, the tap and the console that it names and makes
+  devices of them. `vm.rs` is one VM: `Vm` sets it up in the order KVM
   requires, and `RunningVm` is its threads, with `pause`, `resume` and `join`.
   `boot.rs` writes the boot structures and registers, `vcpu.rs` runs the exit
   loop on the vCPU thread, and `event_loop.rs` runs the epoll loop that serves
@@ -27,8 +39,8 @@ lints; crates live under `crates/`.
   to stop, a signal or a request, and decides what the process does under its
   rule: one-shot, one VM and the process ends with it, or `--reusable`, the
   process outlives its VMs. `api.rs` is the thread that serves the
-  control socket (`--api-socket`), `protocol.rs` is what is said on it and
-  which requests are allowed in which state, `signals.rs` turns `SIGTERM` and
+  control socket (`--api-socket`), speaking the protocol in `naos-api`,
+  `signals.rs` turns `SIGTERM` and
   `SIGINT` into an orderly end, and the `ctl` subcommand is the client.
   `stdin.rs` forwards stdin to the guest's serial port from the event loop,
   and `term.rs` puts the terminal into raw mode for the length of a run.
@@ -50,11 +62,12 @@ designs, implementation plans, and investigations.
 ## Build Commands
 
 Tasks run through [just](https://just.systems/); `just` with no arguments lists
-every recipe. Recipes act on the crate for the current host, not the whole
-workspace. Override with `just crate=naos-macos build`.
+every recipe. Recipes act on the crates for the current host, not the whole
+workspace: on Linux, `naos-api` and `naos-linux`. Narrow a recipe to one crate
+with `just crate=naos-api test`.
 
 ```bash
-just build      # build this host's crate
+just build      # build this host's crates
 just clippy     # clippy, warnings as errors
 just test       # cargo nextest run
 just fmt        # rustfmt and taplo, in place

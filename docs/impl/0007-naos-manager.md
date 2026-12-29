@@ -224,35 +224,35 @@ stays.
 <!--docz:tasks:start-->
 #### Tasks
 
-- [ ] Create `crates/naos-api`, a library, with `[lints] workspace =
+- [x] Create `crates/naos-api`, a library, with `[lints] workspace =
       true`, and add it to the workspace
-- [ ] Move the definition's types to it: `VmConfig`, `DriveConfig`,
+- [x] Move the definition's types to it: `VmConfig`, `DriveConfig`,
       `NetConfig`, `ConsoleConfig`, `Cidr`, and with them `Mac`,
       `CacheMode` and `EngineKind`, which the device code then takes from
       `naos-api`
-- [ ] Move what belongs to the description: parsing, defaults,
+- [x] Move what belongs to the description: parsing, defaults,
       `validate`, reading a definition file, and the command line a
       definition produces
-- [ ] Keep in `naos-linux` what builds a VM from a description (opening
+- [x] Keep in `naos-linux` what builds a VM from a description (opening
       the disk, attaching to the tap, making the devices), as functions
       that take a `&VmConfig`
-- [ ] Move `protocol.rs` whole: `Request`, `Response`, `Info`, `State`,
+- [x] Move `protocol.rs` whole: `Request`, `Response`, `Info`, `State`,
       `Status`, `Rule`, `State::after`, and the parsing of a line
-- [ ] Move the tests with the code they test
-- [ ] Declare `serde`, `serde_json` and `anyhow` in
+- [x] Move the tests with the code they test
+- [x] Declare `serde`, `serde_json` and `anyhow` in
       `[workspace.dependencies]`, now that two crates use them
-- [ ] Put the OpenAPI derives behind a feature, `openapi`, that
+- [x] Put the OpenAPI derives behind a feature, `openapi`, that
       `naos-linux` does not turn on, and check with `cargo tree` that the
       VMM gained no dependency. As INV-0002 found: `PathBuf`, `Ipv4Addr`,
       `Cidr` and `Mac` are described by a `cfg_attr` on each field that
       holds one, and `Cidr` and `Mac` derive no schema themselves
-- [ ] `CacheMode` and `EngineKind` are also flags, and derive
+- [x] `CacheMode` and `EngineKind` are also flags, and derive
       `clap::ValueEnum`. Put that derive behind a feature, `clap`, that
       only `naos-linux` turns on, so that `naos-api` does not bring
       `clap` to the manager
-- [ ] Make the `just` recipes and CI act on every crate of the host, and
+- [x] Make the `just` recipes and CI act on every crate of the host, and
       not on one (open question 6)
-- [ ] Update `CLAUDE.md`'s architecture section
+- [x] Update `CLAUDE.md`'s architecture section
 
 <!--docz:tasks:end-->
 
@@ -267,6 +267,48 @@ stays.
 - `just ci` covers `naos-api`
 
 <!--docz:criteria:end-->
+
+#### Notes
+
+What was built, where it is not what a task says word for word:
+
+- `naos-api` has four files: `config.rs` and `protocol.rs`, as in
+  `naos-linux`, and `mac.rs` and `disk.rs` for `Mac` and for `CacheMode`
+  and `EngineKind`, which came out of the device code.
+- What stays in `naos-linux`'s `config.rs` is two functions,
+  `devices(&VmConfig)` and `open_console(&ConsoleConfig)`. They were
+  methods, and a crate cannot add methods to another crate's type.
+- `Mac`'s six bytes are no longer reachable from the device code, so it
+  has `bytes()` and `from_bytes()`.
+- `naos-api` is a library, so clippy asks more of it than of a binary:
+  `#[must_use]` and an `# Errors` section on what is public. Those were
+  added. Its errors are still `anyhow`, as they were in `naos-linux`:
+  every one is text for a person, and nothing matches on them.
+- `cargo deny` refused a path dependency with no version. `deny.toml` now
+  allows one between crates that are not published.
+
+Against the success criteria:
+
+- Three kinds of test line changed that are not `use` lines, each because
+  of a note above: the two tests of the functions call
+  `devices(&config)` and `open_console(&console)`, and two lines of the
+  network card's tests read `MAC.bytes()` where they read `MAC.0`. No
+  assertion changed.
+- 409 tests run and pass, none skipped, with one tap and with two: the 408
+  of `main`, and one new one, of the OpenAPI schema.
+- `cargo tree -p naos-linux` lists 43 crates. The only one `main` did not
+  have is `naos-api`. `naos-api` without features brings `anyhow`,
+  `serde` and `serde_json`, which the VMM had.
+- `just ci`, and CI's own jobs, act on `naos-api` and `naos-linux` with
+  every feature on, so the `openapi` feature is built and tested though
+  nothing uses it yet. The check of the minimum Rust version does the
+  same.
+
+Broken on purpose, and each seen to fail a test: unknown fields let
+through (6 tests), a multicast address accepted (3), the `ipv4` format
+left out of the schema (1), the console file made readable by others (1),
+and the `clap` feature's derive removed, which stops `naos-linux` from
+compiling.
 <!--docz:phase:end-->
 
 ---
