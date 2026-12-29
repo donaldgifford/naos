@@ -16,5 +16,6 @@ Design docs, plans, and implementation docs can reference investigations by ID
 | ID | Title | Status | Date | Author | Link |
 | --- | --- | --- | --- | --- | --- |
 | INV-0001 | What can naos learn from virtax's VMM | In Progress | 2026-12-17 | Donald Gifford | [0001-what-can-naos-learn-from-virtaxs-vmm.md](0001-what-can-naos-learn-from-virtaxs-vmm.md) |
+| INV-0002 | The manager's stack: axum, utoipa and a Unix socket | Concluded | 2026-12-29 | Donald Gifford | [0002-the-managers-stack-axum-utoipa-and-a-unix-socket.md](0002-the-managers-stack-axum-utoipa-and-a-unix-socket.md) |
 <!-- markdownlint-restore -->
 <!-- END DOCZ AUTO-GENERATED -->

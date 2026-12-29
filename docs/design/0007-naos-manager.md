@@ -796,6 +796,11 @@ it does. The manager is added beside it.
    with `VmConfig`'s `serde` attributes (`utoipa` is the candidate, and
    its present state is to be checked); a streamed response followed by a
    client on the Unix socket; and the client side of that socket in Rust.
+   *Done on 2026-12-29, and written up as INV-0002*
+   (`docs/investigation/0002-the-managers-stack-axum-utoipa-and-a-unix-socket.md`).
+   All of it works. The document is made from the definition types with
+   attributes and no change to them, it is OpenAPI 3.1, and Go and
+   TypeScript clients generated from it worked.
 1. **The shared crate, and `--id`, the version in `info` and `watch`,** with the
    VMM's own tests of it. Nothing else changes in
    behaviour.

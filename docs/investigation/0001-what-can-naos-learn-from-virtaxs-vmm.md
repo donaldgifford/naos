@@ -13,7 +13,6 @@ created: 2026-12-17
 <!--toc:start-->
 <!-- markdownlint-capture -->
 <!-- markdownlint-disable MD013 -->
-
 - [Question](#question)
 - [Hypothesis](#hypothesis)
 - [Context](#context)
@@ -31,8 +30,8 @@ created: 2026-12-17
 - [Conclusion](#conclusion)
 - [Recommendation](#recommendation)
 - [References](#references)
-  <!-- markdownlint-restore -->
-  <!--toc:end-->
+<!-- markdownlint-restore -->
+<!--toc:end-->
 
 <!--docz:question:start-->
 
