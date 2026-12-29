@@ -209,10 +209,33 @@ impl StandIn {
         }
     }
 
+    /// The last request, once it is a `shutdown` or a moment has gone
+    /// by. A request is read here a moment after the manager sent it, and
+    /// a `shutdown` is the last a VMM is sent.
+    pub fn last_request(&self) -> Option<Request> {
+        let end = Instant::now() + Duration::from_secs(10);
+        loop {
+            let last = self.requests().last().copied();
+            if last == Some(Request::Shutdown) || Instant::now() >= end {
+                return last;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     /// The pid of the process the manager started, once it has written
     /// it.
     pub fn pid(&self) -> Option<u32> {
-        self.inner.pid()
+        // The process writes it as its first act, and the manager can
+        // have had its answer from here before that.
+        let end = Instant::now() + Duration::from_secs(10);
+        loop {
+            let pid = self.inner.pid();
+            if pid.is_some() || Instant::now() >= end {
+                return pid;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
     }
 
     /// End the process the manager started, as a crash would.
