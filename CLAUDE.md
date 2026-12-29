@@ -55,6 +55,23 @@ lints; crates live under `crates/`.
   `block/direct.rs`), a network card (`net.rs`, `--tap`; its frames go to a host
   tap device, see `net/tap.rs`), and a loopback for tests (`test_device.rs`, the
   hidden `--virtio-test-device`).
+- **`crates/naos-manager/`**: the manager of a host's VMs, a library with two
+  binaries: `naosd`, the manager, and `naos`, its command-line client. The
+  manager keeps a record of each VM and runs one `naos-linux --reusable` for
+  each VM that is started; a VMM does not need it. It is the one crate that is
+  asynchronous (`tokio`). `paths.rs` is where everything is kept, and
+  `store.rs` is the records on disk: a write is a temporary file, `fsync`,
+  `rename`, and a lock keeps a second `naosd` off the same state.
+  `states.rs` is which request is allowed in which state. `vmm.rs` starts a
+  VMM in a session of its own and speaks to its control socket. `vm.rs` is
+  one VM: a task that owns its record, does one request at a time, and hears
+  what its VMM tells on a `watch` connection. `manager.rs` is every VM by
+  name. `api.rs` is the HTTP API (`axum`) under `/v1` and the `OpenAPI`
+  document made from it, `daemon.rs` is `naosd` around it (the Unix socket
+  `naosd.sock`, the signals), and `client.rs` and `cli.rs` are `naos`. The
+  types of the API are in `naos-api` (`manager.rs`). `openapi/naosd.json` is
+  the committed document: a test fails when the code makes another, and
+  `just openapi` writes it again.
 - **`crates/naos-macos/`**: placeholder for the Hypervisor.framework backend.
 
 Decisions and plans live under `docs/` and are managed with `docz`: ADRs,
@@ -64,8 +81,8 @@ designs, implementation plans, and investigations.
 
 Tasks run through [just](https://just.systems/); `just` with no arguments lists
 every recipe. Recipes act on the crates for the current host, not the whole
-workspace: on Linux, `naos-api` and `naos-linux`. Narrow a recipe to one crate
-with `just crate=naos-api test`.
+workspace: on Linux, `naos-api`, `naos-linux` and `naos-manager`. Narrow a
+recipe to one crate with `just crate=naos-api test`.
 
 ```bash
 just build      # build this host's crates
@@ -74,6 +91,7 @@ just test       # cargo nextest run
 just fmt        # rustfmt and taplo, in place
 just check      # pre-commit gate: fmt-check, clippy, test
 just ci         # everything CI runs, plus the YAML/Markdown/workflow linters
+just openapi    # write openapi/naosd.json again, after a change to the API
 just run --kernel testdata/vmlinux --mem 256
 ```
 
@@ -93,6 +111,13 @@ CI provides all of these and fails if a file is missing. Locally, run
 so that `just test` boots real guests.
 The first three need build tools that mise does not install; see
 `DEVELOPMENT.md`.
+
+The manager's tests (`crates/naos-manager/tests/`) run `naos-linux`: the one
+built beside their own binaries, or `$NAOS_VMM`. They fail, and do not skip,
+when there is none, so `just test` builds this host's crates first.
+`tests/standin.rs` needs no KVM: a stand-in answers on the VMM's socket
+(`tests/common/mod.rs`). `tests/e2e.rs` runs `naosd` and `naos` with real
+guests.
 
 ## Development Environment
 

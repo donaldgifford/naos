@@ -37,6 +37,10 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Build the VM again in the same process, behind a hidden test flag
 - A reusable VMM, and create, start, reboot and delete on the socket
 - Watch a VM's changes, and info says who is answering
+- The types of the manager's API
+- Naos-manager, with where a host's VMs are kept and their records
+- The manager runs a VMM for each VM that is started
+- Naosd serves the API on a Unix socket, and naos is its client
 
 ### Bug Fixes
 
@@ -57,6 +61,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - A private socket from its first moment, and a second signal kills
 - A VM that fails leaves a reusable naos with a stopped VM, not dead
 - Naos-api builds with no feature on
+- A guest that resets is not reported stopped on its way round
 
 ### Refactor
 
@@ -135,6 +140,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - The manager's stack works as designed (INV-0002)
 - The shared crate, and IMPL-0007 Phase 1 done
 - Watch, --id, and IMPL-0007 Phase 2 done
+- The manager, and IMPL-0007 Phase 3 done
 
 ### Testing
 
@@ -157,6 +163,8 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Wait for the pipe to fill, and not three seconds, before the first signal
 - Give the rebuild tests the time the coverage build needs
 - Info says stopping while a VM is being stopped
+- The rebuild test reads only whole lines of the console
+- The manager against a stand-in VMM, and against real guests
 
 ### Miscellaneous Tasks
 

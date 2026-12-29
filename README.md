@@ -34,8 +34,11 @@ troubleshooting.
 ## Layout
 
 ```text
-crates/naos-linux/   KVM backend for x86_64 guests
+crates/naos-api/     what naos programs say to each other: a VM's definition, the protocols
+crates/naos-linux/   KVM backend for x86_64 guests: the VMM, one process for each VM
+crates/naos-manager/ naosd, which manages a host's VMs, and naos, its client
 crates/naos-macos/   placeholder for the Hypervisor.framework backend
+openapi/             the OpenAPI document of naosd's API
 docs/                ADRs, designs, implementation plans, investigations
 scripts/             test kernel builds and repo maintenance
 ```
