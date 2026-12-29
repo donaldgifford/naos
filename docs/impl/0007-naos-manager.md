@@ -112,8 +112,9 @@ are checked off and its success criteria are met.
 
 Three rules hold in every phase and are not repeated in each:
 
-- A phase is several pull requests, one for each group of its tasks
-  (open question 7). `just ci` passes before each is opened.
+- A phase is one pull request (open question 7), or two for Phases 3 and
+  4 if they grow past what can be read in a sitting. `just ci` passes
+  before it is opened.
 - The guest tests are read in the CI log as run, and not skipped.
 - The new code is deliberately broken, one change at a time, and each
   breakage is seen to fail a test. What is not caught is written in the
@@ -830,12 +831,9 @@ once, which is b. Neither has a crate for another host.
 
 **Firecracker and Cloud Hypervisor:** does not apply.
 
-**Decision:** b, on 2026-12-29. A pull request for each group of tasks,
-each on a branch from `main` with the `dont-release` label. Phase 3's
-tasks are already in groups. In the other phases a group is the tasks
-that make one thing work with its tests, and is chosen when the phase
-starts. A phase's success criteria are checked when its last group is
-merged.
+**Decision:** a, on 2026-12-29: one pull request for each phase, so that
+there are fewer of them. (b was recorded first, by mistake about which
+of the two meant fewer, and corrected the same day.)
 
 ### 8. Whether a release is made along the way
 

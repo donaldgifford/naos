@@ -128,6 +128,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - Approve the manager's design and accept ADR-0007
 - Plan the manager's implementation
 - Answers to the questions of the manager's plan
+- One pull request for each phase of the manager's plan
 
 ### Testing
 
