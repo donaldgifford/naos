@@ -88,6 +88,8 @@ flowchart TB
 2. **Joining is a mode of `naosd`.** The same binary, told about other
    hosts. A host that is not joined behaves exactly as DESIGN-0007 says,
    and a host that is joined runs its own VMs in exactly the same way.
+   Hosts learn of each other, and notice one that has gone, by SWIM
+   gossip.
 3. **Any host answers for all of them.** A request about a VM on another
    host is passed on to that host. A list is every host's list, merged.
    The API is the single host's API, with the host's name on each VM.
@@ -102,7 +104,8 @@ flowchart TB
 6. **A replicated store is a later decision**, taken when moving a VM
    between hosts, or starting a dead host's VMs elsewhere, is wanted.
    Both need every host to agree on who owns a VM, which federation does
-   not give.
+   not give. When it comes, the agreement is by Raft among three or five
+   hosts, beside the gossip and not in place of it.
 7. **Hosts prove who they are to each other.** Joining is done with a
    token, and from then on hosts talk over TLS with certificates on both
    sides. Clients on the network use a token, as they do with one host.
@@ -144,10 +147,10 @@ flowchart TB
   that run workloads report to them. Who is alive is often found by a
   separate and cheaper means, gossip, which needs no quorum and can
   decide nothing. Nobody writes consensus themselves.
-- **The stages this suggests for naos.** A member list changed by `join`
-  and `leave` now. Gossip if there come to be dozens of hosts. Raft,
-  among three or five voting hosts and from an existing library, when a
-  VM can move. None of the later stages is decided here.
+- **The stages for naos.** One host needs neither gossip nor Raft.
+  Hosts joined need gossip (SWIM) and no Raft. VMs that move need both:
+  Raft among three or five voting hosts, from an existing library, beside
+  the gossip.
 - **naos-linux cannot move a VM yet.** There is no snapshot and no
   migration. Until there is, a replicated store would have nothing to
   do.
@@ -233,16 +236,35 @@ comparison applies.
 
 ### 2. How a host knows the others
 
-- **a.** Each host keeps a list of members. `join` and `leave` are API
-  calls, and the host that takes one tells the rest. The list is small
-  and changes rarely.
+The recommendation was changed on 2026-12-29 from a list that hosts hand
+to each other to the protocol others use for it.
+
+Two jobs are easily taken for one. Membership is who is in and who is
+alive, and gossip does it with no quorum. Consensus is one agreed answer,
+such as who owns a VM, and needs a quorum. Raft and Paxos are consensus,
+and are not ways to gossip.
+
+- **a.** SWIM gossip, started by a `join` call that carries a token. It
+  gives the member list and notices a host that has gone, and what a host
+  has room for can travel with it. Which library, or whether something
+  smaller will do for a few hosts, is for the design.
 - **b.** A list in each host's configuration file, kept the same by
   whatever configures the hosts.
-- **c.** A gossip protocol. Hosts find each other and notice failures
-  without being told. Much more to build and to trust.
+- **c.** The member list kept in a store that every host agrees on by
+  consensus. This is option b of question 1.
 - **other:**
 
-**Firecracker and Cloud Hypervisor:** neither has members. Does not apply.
+**Firecracker and Cloud Hypervisor:** neither has members. Does not
+apply. Of the systems that do: a is Consul's and Nomad's (Serf, which is
+SWIM), where every agent gossips and only a few servers run Raft. c is
+Vault's and OpenBao's, which have no gossip because every node holds a
+copy of everything. (From knowledge, not read again.) Rust libraries for
+SWIM exist (`foca`, `memberlist`), seen on crates.io on 2026-12-29 and
+not tried.
+
+**Decision:** a, on 2026-12-29. SWIM for membership. If a shared store is
+ever added (decision 6), its consensus is Raft, among a few hosts and
+from a library (`openraft` is one), and not Paxos.
 
 ### 3. How hosts trust each other
 
