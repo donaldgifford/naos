@@ -349,6 +349,28 @@ impl FromStr for ConsoleConfig {
 }
 
 impl Cidr {
+    /// `address` with a prefix of `prefix` bits, if that is from 1 to 31.
+    #[must_use]
+    pub const fn new(address: Ipv4Addr, prefix: u8) -> Option<Self> {
+        if prefix >= 1 && prefix <= 31 {
+            Some(Self { address, prefix })
+        } else {
+            None
+        }
+    }
+
+    /// The address.
+    #[must_use]
+    pub const fn address(self) -> Ipv4Addr {
+        self.address
+    }
+
+    /// The length of the network's prefix, in bits: from 1 to 31.
+    #[must_use]
+    pub const fn prefix(self) -> u8 {
+        self.prefix
+    }
+
     /// The prefix as a mask with that many leading one bits.
     fn mask(self) -> u32 {
         // 1 to 31, checked when the value is made, so the shift is in range.
@@ -361,7 +383,8 @@ impl Cidr {
     }
 
     /// The network this address is in, with its first address.
-    fn network(self) -> Self {
+    #[must_use]
+    pub fn network(self) -> Self {
         Self {
             address: Ipv4Addr::from(u32::from(self.address) & self.mask()),
             prefix: self.prefix,
@@ -369,7 +392,8 @@ impl Cidr {
     }
 
     /// Whether `other` is in this address's network.
-    fn contains(self, other: Ipv4Addr) -> bool {
+    #[must_use]
+    pub fn contains(self, other: Ipv4Addr) -> bool {
         u32::from(other) & self.mask() == u32::from(self.address) & self.mask()
     }
 
@@ -378,7 +402,8 @@ impl Cidr {
     /// The first address of a network names the network and the last one
     /// is for broadcasts. A network of two addresses (a /31) is the
     /// exception: it is a link between two machines, and both are usable.
-    fn is_usable(self, other: Ipv4Addr) -> bool {
+    #[must_use]
+    pub fn is_usable(self, other: Ipv4Addr) -> bool {
         let host = u32::from(other) & !self.mask();
         self.prefix == 31 || (host != 0 && host != !self.mask())
     }
