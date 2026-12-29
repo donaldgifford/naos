@@ -36,6 +36,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - A control socket, and a VM that pauses, resumes and stops on request
 - Build the VM again in the same process, behind a hidden test flag
 - A reusable VMM, and create, start, reboot and delete on the socket
+- Watch a VM's changes, and info says who is answering
 
 ### Bug Fixes
 
@@ -133,6 +134,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - One pull request for each phase of the manager's plan
 - The manager's stack works as designed (INV-0002)
 - The shared crate, and IMPL-0007 Phase 1 done
+- Watch, --id, and IMPL-0007 Phase 2 done
 
 ### Testing
 

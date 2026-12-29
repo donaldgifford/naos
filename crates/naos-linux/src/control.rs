@@ -72,6 +72,8 @@ pub struct Options<'a> {
     pub api_socket: Option<&'a Path>,
     /// What the process does with the VMs it is given.
     pub rule: Rule,
+    /// The name the process was given, which `info` repeats.
+    pub id: Option<&'a str>,
     /// Give each VM the loopback device that tests use, after its
     /// definition's own devices. It is not part of a definition.
     pub test_device: bool,
@@ -92,12 +94,16 @@ pub fn run(config: Option<VmConfig>, options: &Options) -> Result<()> {
             .context("Failed to clone the exit eventfd")?,
     )?;
 
+    let id = options.id.map(str::to_owned);
     let report = Report::new(Info {
         state: State::Empty,
         status: Status::None,
         error: None,
         rule: options.rule,
         config: None,
+        id: id.clone(),
+        pid: std::process::id(),
+        protocol: protocol::VERSION,
     });
     // Before any VM: a socket that cannot be made should cost nothing.
     let api = options
@@ -118,6 +124,7 @@ pub fn run(config: Option<VmConfig>, options: &Options) -> Result<()> {
         exit,
         api,
         rule: options.rule,
+        id,
         test_device: options.test_device,
         given: 0,
         slot: Slot::Empty,
@@ -181,6 +188,8 @@ struct Control {
     exit: EventFd,
     api: Option<Api>,
     rule: Rule,
+    /// The name the process was given, if it was given one.
+    id: Option<String>,
     test_device: bool,
     /// How many VMs this process has been given.
     given: u32,
@@ -252,6 +261,9 @@ impl Control {
             error: self.error.clone(),
             rule: self.rule,
             config: self.config().cloned(),
+            id: self.id.clone(),
+            pid: std::process::id(),
+            protocol: protocol::VERSION,
         }
     }
 
@@ -469,7 +481,9 @@ impl Control {
         let (done, next) = match request {
             // The API thread answers these from the report. This is the
             // same answer.
-            Request::Info => return (Response::Ok(Some(self.info())), Ok(Next::Continue)),
+            Request::Info | Request::Watch => {
+                return (Response::Ok(Some(self.info())), Ok(Next::Continue));
+            }
             Request::Pause => self.changed(|control| {
                 let live = control.live()?;
                 live.vm.pause()?;
@@ -588,20 +602,48 @@ pub fn ctl(socket: &Path, request: Request, definition: Option<&Path>) -> Result
         .write_all(&protocol::request_line(&request))
         .with_context(|| format!("Failed to send the request to {shown}"))?;
 
+    let mut answers = BufReader::new(stream);
     let mut answer = String::new();
-    BufReader::new(stream)
+    answers
         .read_line(&mut answer)
         .with_context(|| format!("No answer from {shown}"))?;
     if answer.is_empty() {
         bail!("{shown} closed the connection without an answer");
     }
-    match serde_json::from_str(&answer).context("The answer is not one naos gives")? {
-        Response::Ok(None) => Ok(()),
-        Response::Ok(Some(info)) => {
-            let text = serde_json::to_string_pretty(&info).context("Failed to print the answer")?;
-            writeln!(io::stdout(), "{text}").context("Failed to print the answer")
+    let info = match serde_json::from_str(&answer).context("The answer is not one naos gives")? {
+        Response::Ok(None) => return Ok(()),
+        Response::Ok(Some(info)) => info,
+        Response::Error(why) => return Err(anyhow!("{why}")),
+    };
+    if request.request != Request::Watch {
+        let text = serde_json::to_string_pretty(&info).context("Failed to print the answer")?;
+        return writeln!(io::stdout(), "{text}").context("Failed to print the answer");
+    }
+
+    // A watcher prints what it is told as it is told it, a line for each,
+    // for as long as naos is there to tell it. There may be a long time
+    // between two changes.
+    answers
+        .get_ref()
+        .set_read_timeout(None)
+        .context("Failed to set a timeout on the control socket")?;
+    let mut info = info;
+    loop {
+        let text = serde_json::to_string(&info).context("Failed to print the answer")?;
+        writeln!(io::stdout(), "{text}").context("Failed to print the answer")?;
+        answer.clear();
+        let read = answers
+            .read_line(&mut answer)
+            .with_context(|| format!("Failed to read from {shown}"))?;
+        if read == 0 {
+            // naos has ended, or has dropped a watcher that fell behind.
+            return Ok(());
         }
-        Response::Error(why) => Err(anyhow!("{why}")),
+        info = match serde_json::from_str(&answer).context("The answer is not one naos gives")? {
+            Response::Ok(Some(info)) => info,
+            Response::Ok(None) => bail!("{shown} sent a change that says nothing"),
+            Response::Error(why) => return Err(anyhow!("{why}")),
+        };
     }
 }
 
@@ -637,6 +679,7 @@ mod tests {
             exit: EventFd::new(libc::EFD_NONBLOCK).unwrap(),
             api: None,
             rule,
+            id: None,
             test_device: false,
             given: 0,
             slot: Slot::Empty,
@@ -648,6 +691,9 @@ mod tests {
                 error: None,
                 rule,
                 config: None,
+                id: None,
+                pid: std::process::id(),
+                protocol: 1,
             }),
         }
     }

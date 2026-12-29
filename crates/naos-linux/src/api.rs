@@ -20,6 +20,14 @@
 //! that a client can ask what a VM is doing while the control thread is
 //! busy doing it: starting it, say.
 //!
+//! `watch` is the thread's own too. A connection that sends it is told
+//! what `info` says, and from then on it is a watcher: every change the
+//! control thread reports is written to it as one more line. The control
+//! thread leaves its changes in the report, in order, and wakes this
+//! thread, so that a watcher sees each of them and not only the last. A
+//! watcher that does not read is dropped when its socket's buffer is full.
+//! Nothing waits for it: not the VM, and not another watcher.
+//!
 //! Who may connect is who may open the socket's file, which is made with
 //! mode `0600`.
 
@@ -31,7 +39,7 @@ use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt}
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
@@ -42,29 +50,80 @@ use vmm_sys_util::eventfd::EventFd;
 use crate::protocol::{self, Info, Lines, Request, RequestLine, Response};
 
 /// What the control thread last said about its VM. The control thread
-/// writes it at every change, and the API thread reads it to answer `info`.
+/// writes it at every change, and the API thread reads it to answer `info`
+/// and to tell the watchers.
 #[derive(Debug, Clone)]
-pub struct Report(Arc<Mutex<Info>>);
+pub struct Report(Arc<Mutex<Reported>>);
+
+#[derive(Debug)]
+struct Reported {
+    info: Info,
+    /// How many times `info` has changed.
+    changes: u64,
+    /// The changes the API thread has not taken yet, each with its number.
+    /// Kept only while there is an API thread to take them.
+    untold: Vec<(u64, Info)>,
+    /// Wakes the API thread, once there is one.
+    changed: Option<EventFd>,
+}
 
 impl Report {
     /// A report that starts as `info`.
     pub fn new(info: Info) -> Self {
-        Self(Arc::new(Mutex::new(info)))
+        Self(Arc::new(Mutex::new(Reported {
+            info,
+            changes: 0,
+            untold: Vec::new(),
+            changed: None,
+        })))
     }
 
-    /// Replace what is reported.
+    // Nothing panics with the lock held, and what is in it is whole
+    // either way.
+    fn reported(&self) -> MutexGuard<'_, Reported> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Replace what is reported. Reporting the same thing again is not a
+    /// change.
     pub fn set(&self, info: Info) {
-        // Nothing panics with the lock held, and what is in it is whole
-        // either way.
-        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = info;
+        let mut reported = self.reported();
+        let reported = &mut *reported;
+        if reported.info == info {
+            return;
+        }
+        reported.changes += 1;
+        if let Some(changed) = &reported.changed {
+            // The write fails only when the counter is at its maximum,
+            // and then the thread is being woken anyway.
+            let _ = changed.write(1);
+            let change = (reported.changes, info.clone());
+            reported.untold.push(change);
+        }
+        reported.info = info;
     }
 
     /// What was last reported.
     pub fn get(&self) -> Info {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        self.reported().info.clone()
+    }
+
+    /// From now on keep every change for [`Report::take_changes`], and
+    /// write to `changed` at each.
+    fn tell(&self, changed: EventFd) {
+        self.reported().changed = Some(changed);
+    }
+
+    /// What was last reported, and the number of the change that made it
+    /// so: every change with a higher number comes after it.
+    fn current(&self) -> (u64, Info) {
+        let reported = self.reported();
+        (reported.changes, reported.info.clone())
+    }
+
+    /// The changes since this was last called, in order.
+    fn take_changes(&self) -> Vec<(u64, Info)> {
+        std::mem::take(&mut self.reported().untold)
     }
 }
 
@@ -82,8 +141,9 @@ const ACCEPT_RETRY: Duration = Duration::from_millis(10);
 const LISTENER: u64 = 0;
 const STOP: u64 = 1;
 const ANSWER: u64 = 2;
+const CHANGED: u64 = 3;
 /// A connection's number is this or more.
-const FIRST_CLIENT: u64 = 3;
+const FIRST_CLIENT: u64 = 4;
 
 /// A request on its way to the control thread, with where to send the
 /// answer.
@@ -285,6 +345,10 @@ struct Client {
     /// One of its requests is with the control thread. Nothing more is
     /// read from it until the answer comes.
     waiting: bool,
+    /// It sent `watch`, and has been told of every change up to the one
+    /// with this number. It is told of each later one, and may send
+    /// nothing more.
+    watching: Option<u64>,
 }
 
 /// Whether to go on serving a client, or the whole socket.
@@ -309,6 +373,8 @@ struct Server {
     answer_sender: Sender<(u64, Response)>,
     answered: EventFd,
     report: Report,
+    /// Written by the control thread at each change it reports.
+    changed: EventFd,
     clients: HashMap<u64, Client>,
     next_client: u64,
 }
@@ -323,11 +389,14 @@ impl Server {
     ) -> Result<Self> {
         let epoll = Epoll::new().context("Failed to create the API thread's epoll")?;
         let answered = EventFd::new(libc::EFD_NONBLOCK).context("Failed to create an eventfd")?;
+        let changed = EventFd::new(libc::EFD_NONBLOCK).context("Failed to create an eventfd")?;
+        report.tell(changed.try_clone().context("Failed to clone an eventfd")?);
         let (answer_sender, answers) = mpsc::channel();
         for (fd, token) in [
             (listener.as_raw_fd(), LISTENER),
             (stop.as_raw_fd(), STOP),
             (answered.as_raw_fd(), ANSWER),
+            (changed.as_raw_fd(), CHANGED),
         ] {
             epoll
                 .ctl(
@@ -347,6 +416,7 @@ impl Server {
             answer_sender,
             answered,
             report,
+            changed,
             clients: HashMap::new(),
             next_client: FIRST_CLIENT,
         })
@@ -366,6 +436,10 @@ impl Server {
                 match event.data() {
                     STOP => {
                         let _ = self.stop.read();
+                        // What the control thread reported last, before
+                        // it ended this thread, is the end of the story a
+                        // watcher is being told.
+                        self.tell_watchers();
                         return;
                     }
                     LISTENER => self.accept(),
@@ -374,6 +448,7 @@ impl Server {
                             return;
                         }
                     }
+                    CHANGED => self.tell_watchers(),
                     client => {
                         if self.serve(client) == Next::Stop {
                             return;
@@ -416,6 +491,7 @@ impl Server {
                     stream,
                     lines: Lines::default(),
                     waiting: false,
+                    watching: None,
                 };
                 self.clients.insert(token, client);
             }
@@ -482,6 +558,24 @@ impl Server {
         Next::Continue
     }
 
+    /// Write each change the control thread has reported to every watcher
+    /// that has not been told of it. One that cannot be written to, which
+    /// is one that has gone or is not reading, is dropped.
+    fn tell_watchers(&mut self) {
+        let _ = self.changed.read();
+        for (number, info) in self.report.take_changes() {
+            let line = protocol::line(&Response::Ok(Some(info)));
+            self.clients.retain(|_, client| match client.watching {
+                // Closing the stream takes it out of the epoll set.
+                Some(told) if told < number => {
+                    client.watching = Some(number);
+                    client.stream.write_all(&line).is_ok()
+                }
+                _ => true,
+            });
+        }
+    }
+
     /// After a client has been served: forget it if it is to be closed,
     /// and otherwise listen to it only if it is not waiting for an answer.
     fn settle(&mut self, token: u64, next: Next) -> Next {
@@ -517,7 +611,23 @@ impl Server {
         loop {
             let response = match client.lines.next_line() {
                 Ok(None) => return Next::Continue,
+                Ok(Some(_)) if client.watching.is_some() => {
+                    let why = "a connection that is watching takes no more requests";
+                    let _ = send(&mut client.stream, &Response::Error(why.to_owned()));
+                    return Next::Close;
+                }
                 Ok(Some(line)) => match protocol::parse(&line) {
+                    // Answered here too, and the first of this
+                    // connection's answers: the changes that follow the
+                    // one it is told of now come as they are reported.
+                    Ok(RequestLine {
+                        request: Request::Watch,
+                        ..
+                    }) => {
+                        let (told, info) = self.report.current();
+                        client.watching = Some(told);
+                        Response::Ok(Some(info))
+                    }
                     // Answered here. The control thread has reported every
                     // change it made before it answered the request that
                     // asked for it, so this is never behind an answer
@@ -683,6 +793,9 @@ mod tests {
             error: None,
             rule: Rule::Reusable,
             config: None,
+            id: None,
+            pid: std::process::id(),
+            protocol: 1,
         })
     }
 
@@ -1082,5 +1195,277 @@ mod tests {
         dropper.join().unwrap();
         assert_eq!(client.answer(), None);
         assert!(!path.exists());
+    }
+
+    /// The state the next line to a watcher reports.
+    fn told(client: &mut Client) -> State {
+        match client.answer() {
+            Some(Response::Ok(Some(info))) => info.state,
+            other => panic!("not a change: {other:?}"),
+        }
+    }
+
+    /// Report that the VM is in `state`.
+    fn change(report: &Report, state: State) {
+        report.set(Info {
+            state,
+            ..report.get()
+        });
+    }
+
+    // A watcher is told what `info` says, and then every change, each one
+    // and in order, however fast they come. Two watchers are both told,
+    // and one that came later starts from what was so when it came.
+    #[test]
+    fn a_watcher_is_told_what_is_so_and_then_each_change_in_order() {
+        let path = socket_path("watch");
+        let report = report();
+        let api = Api::start(&path, report.clone()).unwrap();
+
+        let mut first = Client::connect(&path);
+        assert_eq!(
+            first.ask("watch"),
+            Response::Ok(Some(report.get())),
+            "the first line is what info says"
+        );
+
+        // Faster than the API thread can be woken for each: none is lost
+        // and none is told twice.
+        let states = [
+            State::Creating,
+            State::Created,
+            State::Starting,
+            State::Running,
+        ];
+        for state in states {
+            change(&report, state);
+            // Said again, which is not a change.
+            change(&report, state);
+        }
+        for state in states {
+            assert_eq!(told(&mut first), state);
+        }
+
+        // A second watcher starts from now: it is not told what the first
+        // was told before it came.
+        let mut second = Client::connect(&path);
+        let Response::Ok(Some(info)) = second.ask("watch") else {
+            panic!("no first line");
+        };
+        assert_eq!(info.state, State::Running);
+        for state in [State::Paused, State::Running, State::Stopping] {
+            change(&report, state);
+        }
+        for watcher in [&mut first, &mut second] {
+            for state in [State::Paused, State::Running, State::Stopping] {
+                assert_eq!(told(watcher), state);
+            }
+        }
+
+        // A change of the status or of the error, with the state as it
+        // was, is a change too.
+        report.set(Info {
+            status: Status::Error,
+            error: Some("it broke".to_owned()),
+            ..report.get()
+        });
+        for watcher in [&mut first, &mut second] {
+            let Some(Response::Ok(Some(info))) = watcher.answer() else {
+                panic!("not a change");
+            };
+            assert_eq!(info.state, State::Stopping);
+            assert_eq!(info.status, Status::Error);
+            assert_eq!(info.error.as_deref(), Some("it broke"));
+        }
+
+        // While they watch, `info` is answered as it always is, and the
+        // watchers are told nothing for it. Nothing went to the control
+        // thread.
+        let mut asking = Client::connect(&path);
+        let Response::Ok(Some(info)) = asking.ask("info") else {
+            panic!("no info");
+        };
+        assert_eq!(info, report.get());
+        change(&report, State::Stopped);
+        assert_eq!(told(&mut first), State::Stopped);
+        assert_eq!(told(&mut second), State::Stopped);
+        assert!(api.next_call().is_none());
+
+        // A watcher that leaves is forgotten, and the other is still told.
+        drop(first);
+        change(&report, State::Deleted);
+        assert_eq!(told(&mut second), State::Deleted);
+
+        // When naos ends, a watcher's connection is closed.
+        drop(api);
+        assert_eq!(second.answer(), None);
+    }
+
+    // A connection that is watching is for being told, and sends nothing
+    // more. If it does, it is told why it is being closed.
+    #[test]
+    fn a_watcher_that_sends_anything_more_is_closed() {
+        let path = socket_path("watch-more");
+        let report = report();
+        let api = Api::start(&path, report.clone()).unwrap();
+        let refused =
+            Response::Error("a connection that is watching takes no more requests".to_owned());
+
+        for more in [
+            &b"{\"request\": \"info\"}\n"[..],
+            b"{\"request\": \"watch\"}\n",
+            b"{\"request\": \"stop\"}\n",
+            b"not a request\n",
+            b"\n",
+        ] {
+            let mut watcher = Client::connect(&path);
+            assert_eq!(watcher.ask("watch"), Response::Ok(Some(report.get())));
+            watcher.send(more);
+            assert_eq!(watcher.answer().as_ref(), Some(&refused));
+            assert_eq!(watcher.answer(), None, "the connection is still open");
+        }
+
+        // The same when what follows came in the same write as `watch`.
+        let mut watcher = Client::connect(&path);
+        watcher.send(b"{\"request\": \"watch\"}\n{\"request\": \"info\"}\n");
+        assert_eq!(watcher.answer(), Some(Response::Ok(Some(report.get()))));
+        assert_eq!(watcher.answer(), Some(refused));
+        assert_eq!(watcher.answer(), None);
+
+        // Requests before `watch` on the same connection are answered as
+        // usual, and `watch` takes no definition.
+        let mut watcher = Client::connect(&path);
+        assert_eq!(watcher.ask("info"), Response::Ok(Some(report.get())));
+        watcher.send(b"{\"request\": \"watch\", \"config\": {\"kernel\": \"/k\"}}\n");
+        assert_eq!(
+            watcher.answer(),
+            Some(Response::Error("only create takes a definition".to_owned()))
+        );
+        assert_eq!(watcher.ask("watch"), Response::Ok(Some(report.get())));
+
+        // None of it reached the control thread, and the one watcher that
+        // is left is told of a change.
+        assert!(api.next_call().is_none());
+        change(&report, State::Created);
+        assert_eq!(told(&mut watcher), State::Created);
+        drop(api);
+    }
+
+    // A watcher that does not read costs nobody anything. It is dropped
+    // when what it has not read fills its socket's buffer, the changes go
+    // on reaching a watcher that does read, in order and at once, and
+    // requests go on being answered.
+    #[test]
+    fn a_watcher_that_does_not_read_is_dropped_and_holds_nobody_up() {
+        let path = socket_path("watch-slow");
+        let report = report();
+        let answering = {
+            // The control thread's part, for the request sent below.
+            let api = Api::start(&path, report.clone()).unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let thread = {
+                let stop = Arc::clone(&stop);
+                thread::spawn(move || {
+                    while !stop.load(Ordering::SeqCst) {
+                        while let Some(call) = api.next_call() {
+                            call.reply.send(Response::Ok(None));
+                        }
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    api
+                })
+            };
+            (stop, thread)
+        };
+
+        let mut slow = Client::connect(&path);
+        assert_eq!(slow.ask("watch"), Response::Ok(Some(report.get())));
+        let mut reading = Client::connect(&path);
+        assert_eq!(reading.ask("watch"), Response::Ok(Some(report.get())));
+        let mut asking = Client::connect(&path);
+
+        // Each change is a long line, so that a few hundred are more than
+        // any socket's buffer holds. The slow watcher reads none of them.
+        let long = "x".repeat(32 * 1024);
+        let rounds = 400;
+        let before = Instant::now();
+        let mut longest = Duration::ZERO;
+        for round in 0..rounds {
+            let sent = Instant::now();
+            report.set(Info {
+                status: Status::Error,
+                error: Some(format!("{round} {long}")),
+                ..report.get()
+            });
+            let Some(Response::Ok(Some(info))) = reading.answer() else {
+                panic!("the reading watcher was not told of change {round}");
+            };
+            let error = info.error.unwrap();
+            assert!(error.starts_with(&format!("{round} ")), "out of order");
+            longest = longest.max(sent.elapsed());
+
+            // A request to the control thread, and `info`, are answered
+            // meanwhile.
+            if round % 100 == 0 {
+                assert_eq!(asking.ask("pause"), Response::Ok(None));
+                assert!(matches!(asking.ask("info"), Response::Ok(Some(_))));
+            }
+        }
+        // 13 MiB went to the reading watcher. Had anything waited for the
+        // slow one, none of this would have finished.
+        assert!(
+            longest < Duration::from_secs(1),
+            "a change took {longest:?} to reach the watcher that reads"
+        );
+        assert!(before.elapsed() < Duration::from_secs(20));
+
+        // The slow watcher was dropped: what it reads now is what was
+        // written before its buffer filled, which ends before the last
+        // change, and then the end of the connection.
+        let mut last = None;
+        let mut lines = 0;
+        loop {
+            let mut line = String::new();
+            match slow.answers.read_line(&mut line) {
+                Ok(0) => break,
+                // The line that did not fit is cut short.
+                Ok(_) if !line.ends_with('\n') => break,
+                Ok(_) => {
+                    lines += 1;
+                    last = Some(line);
+                }
+                Err(error) => panic!("the slow watcher's connection is still open: {error}"),
+            }
+        }
+        assert!(lines > 0, "the slow watcher was told nothing");
+        assert!(lines < rounds, "the slow watcher was told everything");
+        let last: Response = serde_json::from_str(&last.unwrap()).unwrap();
+        let Response::Ok(Some(info)) = last else {
+            panic!("not a change");
+        };
+        let expected = format!("{} ", lines - 1);
+        assert!(
+            info.error.unwrap().starts_with(&expected),
+            "a change was skipped"
+        );
+
+        // And the socket goes on as before.
+        assert!(matches!(asking.ask("info"), Response::Ok(Some(_))));
+        let (stop, thread) = answering;
+        stop.store(true, Ordering::SeqCst);
+        drop(thread.join().unwrap());
+    }
+
+    // Without a socket nobody takes the changes, so none is kept: naos
+    // run with no socket uses no more memory the longer it runs.
+    #[test]
+    fn a_report_with_no_api_thread_keeps_no_changes() {
+        let report = report();
+        for state in [State::Created, State::Running, State::Stopped] {
+            change(&report, state);
+        }
+        assert_eq!(report.get().state, State::Stopped);
+        assert_eq!(report.current().0, 3);
+        assert_eq!(report.take_changes().len(), 0);
     }
 }

@@ -1331,3 +1331,249 @@ fn info_says_stopping_while_a_vm_is_being_stopped() {
     reader.join().unwrap();
     assert!(!socket.exists());
 }
+
+/// A guest that is up for `seconds` by its own clock and then halts. The
+/// image has no `sleep`.
+fn lives_for(seconds: u32) -> String {
+    format!(
+        "mount -t proc proc /proc; echo alive; \
+         while read up idle < /proc/uptime && [ ${{up%.*}} -lt {seconds} ]; do :; done; \
+         echo halting; poweroff -f"
+    )
+}
+
+/// A connection that sent `watch`. A thread reads what it is told, so that
+/// a test can wait for a line without waiting for ever.
+struct Watcher {
+    lines: std::sync::mpsc::Receiver<(Instant, serde_json::Value)>,
+}
+
+impl Watcher {
+    fn attach(socket: &Path) -> Self {
+        use std::io::{BufRead, Write};
+        let mut stream = UnixStream::connect(socket).expect("failed to connect to the socket");
+        stream.write_all(b"{\"request\": \"watch\"}\n").unwrap();
+        let (sender, lines) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in std::io::BufReader::new(stream).lines() {
+                let Ok(line) = line else { return };
+                let told: serde_json::Value = serde_json::from_str(&line).unwrap();
+                if sender.send((Instant::now(), told["ok"].clone())).is_err() {
+                    return;
+                }
+            }
+        });
+        Self { lines }
+    }
+
+    /// The next line, and when it came. `None` when the connection has
+    /// been closed.
+    fn next(&self) -> Option<(Instant, serde_json::Value)> {
+        let wait = Duration::from_secs(GUEST_TIMEOUT_SECS.parse().unwrap());
+        match self.lines.recv_timeout(wait) {
+            Ok(line) => Some(line),
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => None,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                panic!("the watcher was told nothing")
+            }
+        }
+    }
+
+    /// The next lines must report these states, in this order, with
+    /// nothing between them. Returns when the last one came.
+    fn sees(&self, states: &[&str]) -> Instant {
+        let mut came = Instant::now();
+        for state in states {
+            let Some((when, told)) = self.next() else {
+                panic!("the connection was closed before {state}");
+            };
+            assert_eq!(told["state"], *state, "of {states:?}: {told}");
+            came = when;
+        }
+        came
+    }
+}
+
+/// How long after a change a watcher may be told of it.
+const TOLD_WITHIN: Duration = Duration::from_millis(100);
+
+// A watcher attached before there is a VM is told of everything that
+// happens to it: each state a request takes it through, and the guest
+// halting by itself, in order, with none missed and none repeated. It is
+// told within a tenth of a second of the request being answered.
+#[test]
+fn a_watcher_is_told_of_every_state_a_vm_goes_through() {
+    if !can_run() {
+        return;
+    }
+    let mut naos = Naos::start_empty("watched", &["--reusable", "--id", "web"]);
+    let watcher = Watcher::attach(&naos.socket);
+    let (_, first) = watcher.next().unwrap();
+    assert_eq!(first, naos.info(), "the first line is what info says");
+    assert_eq!(first["state"], "empty");
+
+    let definition = naos.definition("watched", &lives_for(4), 128);
+    assert!(naos.create(&definition).status.success());
+    watcher.sees(&["creating", "created"]);
+
+    naos.ok("start");
+    let answered = Instant::now();
+    assert!(watcher.sees(&["starting", "running"]) < answered + TOLD_WITHIN);
+    naos.wait_for("alive");
+
+    naos.ok("pause");
+    let answered = Instant::now();
+    assert!(watcher.sees(&["paused"]) < answered + TOLD_WITHIN);
+    naos.ok("resume");
+    let answered = Instant::now();
+    assert!(watcher.sees(&["running"]) < answered + TOLD_WITHIN);
+
+    // The guest halts, which nobody asked for. The VM's definition is
+    // still in what the watcher is told.
+    naos.wait_for("halting");
+    let stopped = watcher.sees(&["stopping", "stopped"]);
+    assert!(stopped < Instant::now() + TOLD_WITHIN);
+    assert_eq!(naos.state(), "stopped");
+
+    naos.ok("delete");
+    let (_, told) = {
+        watcher.sees(&["deleting"]);
+        watcher.next().unwrap()
+    };
+    assert_eq!(told["state"], "deleted");
+    assert_eq!(told["config"], serde_json::Value::Null);
+    assert_eq!(told["id"], "web");
+
+    // When naos ends the connection is closed, with nothing more said:
+    // an empty naos has nothing to stop.
+    naos.ok("shutdown");
+    assert_eq!(watcher.next(), None);
+    naos.ends_cleanly();
+}
+
+// A guest that lives for two seconds: `starting`, `running` and `stopped`
+// are all seen by a watcher that was there before it started. This one is
+// a one-shot naos, which ends with its guest, and the watcher is told that
+// the VM has stopped before its connection is closed.
+#[test]
+fn a_watcher_sees_a_short_lived_guest_start_run_and_stop() {
+    if !can_run() {
+        return;
+    }
+    let mut naos = Naos::start_empty("short-lived", &[]);
+    let watcher = Watcher::attach(&naos.socket);
+    watcher.sees(&["empty"]);
+    let definition = naos.definition("short-lived", &lives_for(2), 128);
+    assert!(naos.create(&definition).status.success());
+    naos.ok("start");
+    watcher.sees(&[
+        "creating", "created", "starting", "running", "stopping", "stopped",
+    ]);
+    assert_eq!(watcher.next(), None);
+    naos.ends_cleanly();
+    assert_eq!(naos.lines_starting("halting"), 1);
+}
+
+// Under `--reusable` a guest that resets is booted again, and a watcher
+// sees it stop and start: the same VM, with no request made.
+#[test]
+fn a_watcher_sees_a_guest_that_resets_stop_and_start() {
+    if !can_run() {
+        return;
+    }
+    let mut naos = Naos::start("watch-reset", "echo booted; reboot -f", &["--reusable"]);
+    naos.wait_for("booted");
+    let watcher = Watcher::attach(&naos.socket);
+    // Whatever it is doing when the watcher comes, from the next time it
+    // is running it goes round the same four states.
+    while watcher.next().unwrap().1["state"] != "running" {}
+    for _ in 0..2 {
+        watcher.sees(&["stopping", "stopped", "starting", "running"]);
+    }
+    assert!(naos.lines_starting("booted") >= 2);
+    naos.ok("shutdown");
+    naos.ends_cleanly();
+}
+
+// `ctl watch` prints what it is told, a line for each, and ends when naos
+// does. A naos given `--id` says so, with its pid and its protocol.
+#[test]
+fn ctl_watch_prints_each_change_until_naos_ends() {
+    use std::io::BufRead;
+    if !can_run() {
+        return;
+    }
+    let mut naos = Naos::start("ctl-watch", IDLE, &["--id", "web 1"]);
+    naos.wait_for("idle");
+    let info = naos.info();
+    assert_eq!(info["id"], "web 1");
+    assert_eq!(info["pid"], naos.child.id());
+    assert_eq!(info["protocol"], 1);
+
+    let mut watch = Command::new("timeout")
+        .arg(GUEST_TIMEOUT_SECS)
+        .arg(env!("CARGO_BIN_EXE_naos-linux"))
+        .args([
+            "ctl",
+            "--api-socket",
+            naos.socket.to_str().unwrap(),
+            "watch",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("failed to spawn naos-linux ctl");
+    let mut printed = std::io::BufReader::new(watch.stdout.take().unwrap()).lines();
+    let mut line = || -> Option<serde_json::Value> {
+        let line = printed.next()?.unwrap();
+        Some(serde_json::from_str(&line).expect("a line is not one JSON object"))
+    };
+    // The first line is printed at once, before anything changes.
+    assert_eq!(line().unwrap(), info);
+
+    naos.ok("pause");
+    assert_eq!(line().unwrap()["state"], "paused");
+    naos.ok("resume");
+    let told = line().unwrap();
+    assert_eq!(told["state"], "running");
+    assert_eq!(told["id"], "web 1");
+
+    // A one-shot naos ends with its VM, and `ctl watch` with naos.
+    naos.ok("stop");
+    assert_eq!(line().unwrap()["state"], "stopping");
+    assert_eq!(line().unwrap()["state"], "stopped");
+    assert_eq!(line(), None);
+    let watch = watch.wait_with_output().unwrap();
+    assert!(watch.status.success(), "{watch:?}");
+    naos.ends_cleanly();
+}
+
+// Without `--id` a naos has no name, and `info` does not mention one. A
+// name that is not one line of text is refused before anything is started.
+#[test]
+fn a_naos_without_an_id_has_none_and_a_bad_id_is_refused() {
+    if !can_run() {
+        return;
+    }
+    let mut naos = Naos::start_empty("no-id", &[]);
+    let info = naos.info();
+    assert_eq!(info.get("id"), None);
+    assert_eq!(info["pid"], naos.child.id());
+    assert_eq!(info["protocol"], 1);
+    naos.ok("shutdown");
+    naos.ends_cleanly();
+
+    for id in ["", "two\nlines"] {
+        let socket = socket_path("bad-id");
+        let output = Command::new(env!("CARGO_BIN_EXE_naos-linux"))
+            .args(["--api-socket", socket.to_str().unwrap(), "--id", id])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{id:?}");
+        let said = String::from_utf8_lossy(&output.stderr);
+        assert!(said.contains("an id cannot"), "{said}");
+        assert!(!socket.exists());
+    }
+}
