@@ -6,6 +6,11 @@
 //! `{"error": "..."}`. One request carries more than its name: `create`
 //! has the VM's definition, as `{"request": "create", "config": {...}}`.
 //!
+//! One request is answered more than once: `watch`. Its first answer is
+//! what `info` says, and after it comes one more line, of the same shape,
+//! each time what `info` says changes, for as long as the connection is
+//! open. A connection that has sent `watch` may send nothing more.
+//!
 //! Nothing in this file does any I/O or touches a VM. [`Lines`] cuts a
 //! stream of bytes into lines, and [`State::after`] says what a request
 //! does to a VM in a given state, so both can be tested as plain functions.
@@ -18,6 +23,11 @@ use crate::config::VmConfig;
 /// VM's definition, which `create` carries, is a few hundred.
 pub const MAX_LINE: usize = 64 * 1024;
 
+/// Which protocol this is: the number `info` gives as `protocol`. It goes
+/// up when a client written for the one before would be wrong about what a
+/// VMM says or does. A request or a field that is only new does not count.
+pub const VERSION: u32 = 1;
+
 /// What a client may ask for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(any(test, feature = "clap"), derive(clap::ValueEnum))]
@@ -25,6 +35,9 @@ pub const MAX_LINE: usize = 64 * 1024;
 pub enum Request {
     /// The VM's state and its definition.
     Info,
+    /// What `info` says now, and again at every change, on a connection
+    /// that is held open.
+    Watch,
     /// Stop the guest where it is.
     Pause,
     /// Let a paused guest go on.
@@ -72,6 +85,10 @@ pub struct RequestLine {
 /// One line to a client.
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
+#[expect(
+    clippy::large_enum_variant,
+    reason = "a response is made, written and dropped: none is kept, so a box would only add an allocation"
+)]
 pub enum Response {
     /// The request was done. `info` has something to say; the others do
     /// not.
@@ -106,6 +123,15 @@ pub struct Info {
     pub rule: Rule,
     /// The VM's definition, if there is a VM.
     pub config: Option<VmConfig>,
+    /// The name this VMM was given with `--id`, if it was given one. A
+    /// VMM repeats it and makes nothing of it: it is how whoever started
+    /// the process can tell that this is the one it started.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
+    /// The VMM's process.
+    pub pid: u32,
+    /// The protocol the VMM speaks: [`VERSION`].
+    pub protocol: u32,
 }
 
 /// What a VM is doing.
@@ -161,7 +187,7 @@ impl State {
         const ONE_SHOT: &str = "this is a one-shot VMM: start naos with --reusable for this";
 
         match (request, self) {
-            (Request::Info, state) => Ok(state),
+            (Request::Info | Request::Watch, state) => Ok(state),
             (Request::Shutdown, _) | (Request::Stop, Self::Running | Self::Paused) => {
                 Ok(Self::Stopped)
             }
@@ -201,6 +227,22 @@ impl State {
             (Request::Pause | Request::Resume | Request::Stop, Self::Stopped) => Err(STOPPED),
         }
     }
+}
+
+/// Check a name given with `--id`: some text, on one line.
+///
+/// # Errors
+///
+/// The name is empty, or has a control character in it. The error says
+/// which.
+pub fn check_id(id: &str) -> Result<(), &'static str> {
+    if id.is_empty() {
+        return Err("an id cannot be empty");
+    }
+    if id.chars().any(char::is_control) {
+        return Err("an id cannot have a control character in it");
+    }
+    Ok(())
 }
 
 /// Read one line as a request. The error is for the client.
@@ -302,8 +344,8 @@ mod tests {
     use clap::ValueEnum;
 
     use super::{
-        Info, Lines, MAX_LINE, Request, RequestLine, Response, Rule, State, Status, TooLong, line,
-        parse, request_line,
+        Info, Lines, MAX_LINE, Request, RequestLine, Response, Rule, State, Status, TooLong,
+        VERSION, check_id, line, parse, request_line,
     };
     use crate::config::VmConfig;
 
@@ -320,12 +362,13 @@ mod tests {
     // and the state afterwards.
     #[test]
     fn every_request_in_every_state_under_each_rule() {
-        use Request::{Create, Delete, Info, Pause, Reboot, Resume, Shutdown, Start, Stop};
+        use Request::{Create, Delete, Info, Pause, Reboot, Resume, Shutdown, Start, Stop, Watch};
         use State::{Created, Deleted, Empty, Paused, Running, Stopped};
 
         // What both rules agree on.
         let both = [
             (Empty, Info, Ok(Empty)),
+            (Empty, Watch, Ok(Empty)),
             (Empty, Create, Ok(Created)),
             (Empty, Start, NO_VM),
             (Empty, Pause, NO_VM),
@@ -333,6 +376,7 @@ mod tests {
             (Empty, Stop, NO_VM),
             (Empty, Shutdown, Ok(Stopped)),
             (Created, Info, Ok(Created)),
+            (Created, Watch, Ok(Created)),
             (Created, Create, ALREADY),
             (Created, Start, Ok(Running)),
             (Created, Pause, NOT_STARTED),
@@ -340,6 +384,7 @@ mod tests {
             (Created, Stop, NOT_STARTED),
             (Created, Shutdown, Ok(Stopped)),
             (Running, Info, Ok(Running)),
+            (Running, Watch, Ok(Running)),
             (Running, Create, ALREADY),
             (Running, Start, Err("the VM is already running")),
             (Running, Pause, Ok(Paused)),
@@ -347,6 +392,7 @@ mod tests {
             (Running, Stop, Ok(Stopped)),
             (Running, Shutdown, Ok(Stopped)),
             (Paused, Info, Ok(Paused)),
+            (Paused, Watch, Ok(Paused)),
             (Paused, Create, ALREADY),
             (Paused, Start, Err("the VM is already running")),
             (Paused, Pause, Err("the VM is already paused")),
@@ -354,6 +400,7 @@ mod tests {
             (Paused, Stop, Ok(Stopped)),
             (Paused, Shutdown, Ok(Stopped)),
             (Stopped, Info, Ok(Stopped)),
+            (Stopped, Watch, Ok(Stopped)),
             (
                 Stopped,
                 Create,
@@ -417,20 +464,24 @@ mod tests {
     // `info` and `shutdown`.
     #[test]
     fn deleted_is_empty_and_a_vm_changing_state_is_busy() {
-        use Request::{Create, Delete, Info, Pause, Reboot, Resume, Shutdown, Start, Stop};
+        use Request::{Create, Delete, Info, Pause, Reboot, Resume, Shutdown, Start, Stop, Watch};
         use State::{Creating, Deleted, Deleting, Empty, Starting, Stopped, Stopping};
 
         for rule in [Rule::OneShot, Rule::Reusable] {
-            for request in [Info, Create, Start, Pause, Resume, Stop, Shutdown] {
+            for request in [Info, Watch, Create, Start, Pause, Resume, Stop, Shutdown] {
                 let got = Deleted.after(request, rule);
                 let same = Empty.after(request, rule);
-                let expected = if request == Info { Ok(Deleted) } else { same };
+                let expected = if matches!(request, Info | Watch) {
+                    Ok(Deleted)
+                } else {
+                    same
+                };
                 assert_eq!(got, expected, "{request:?} when deleted, {rule:?}");
             }
             for state in [Creating, Starting, Stopping, Deleting] {
                 for request in Request::value_variants() {
                     let expected = match request {
-                        Info => Ok(state),
+                        Info | Watch => Ok(state),
                         Shutdown => Ok(Stopped),
                         _ => BUSY,
                     };
@@ -456,6 +507,7 @@ mod tests {
     fn a_request_is_one_json_object() {
         for (text, request) in [
             ("info", Request::Info),
+            ("watch", Request::Watch),
             ("pause", Request::Pause),
             ("resume", Request::Resume),
             ("stop", Request::Stop),
@@ -483,7 +535,7 @@ mod tests {
             Request::Create.to_possible_value().unwrap().get_name(),
             "create"
         );
-        assert_eq!(Request::value_variants().len(), 9);
+        assert_eq!(Request::value_variants().len(), 10);
     }
 
     #[test]
@@ -552,6 +604,9 @@ mod tests {
             error: None,
             rule: Rule::OneShot,
             config: Some(VmConfig::new(PathBuf::from("/k"))),
+            id: None,
+            pid: 7,
+            protocol: VERSION,
         }));
         let sent = line(&info);
         let text = std::str::from_utf8(&sent).unwrap();
@@ -570,11 +625,14 @@ mod tests {
             error: None,
             rule: Rule::Reusable,
             config: None,
+            id: None,
+            pid: 7,
+            protocol: VERSION,
         }));
         let text = String::from_utf8(line(&empty)).unwrap();
         assert_eq!(
             text,
-            r#"{"ok":{"state":"empty","status":"none","error":null,"rule":"reusable","config":null}}"#
+            r#"{"ok":{"state":"empty","status":"none","error":null,"rule":"reusable","config":null,"pid":7,"protocol":1}}"#
                 .to_owned()
                 + "\n"
         );
@@ -586,6 +644,9 @@ mod tests {
             error: Some("no kernel".to_owned()),
             rule: Rule::Reusable,
             config: None,
+            id: None,
+            pid: 7,
+            protocol: VERSION,
         };
         let text = serde_json::to_string(&failed).unwrap();
         assert!(
@@ -679,5 +740,56 @@ mod tests {
             }
         }
         panic!("megabytes were taken in without complaint");
+    }
+
+    // What a VMM says of itself comes after what it says of its VM, so
+    // that a line reads as it did before there was any of it, and a VMM
+    // with no name does not mention one.
+    #[test]
+    fn info_says_who_is_answering() {
+        let mut info = Info {
+            state: State::Running,
+            status: Status::None,
+            error: None,
+            rule: Rule::Reusable,
+            config: None,
+            id: Some("web".to_owned()),
+            pid: 4242,
+            protocol: VERSION,
+        };
+        let text = serde_json::to_string(&info).unwrap();
+        assert!(
+            text.ends_with(r#""config":null,"id":"web","pid":4242,"protocol":1}"#),
+            "{text}"
+        );
+        assert_eq!(serde_json::from_str::<Info>(&text).unwrap(), info);
+
+        info.id = None;
+        let text = serde_json::to_string(&info).unwrap();
+        assert!(!text.contains("\"id\""), "{text}");
+        assert_eq!(serde_json::from_str::<Info>(&text).unwrap(), info);
+        assert_eq!(VERSION, 1);
+    }
+
+    #[test]
+    fn an_id_is_some_text_on_one_line() {
+        for id in ["web", "a", "web-1.prod", "with space", "ünïcode", "0"] {
+            assert_eq!(check_id(id), Ok(()), "{id:?}");
+        }
+        assert_eq!(check_id(""), Err("an id cannot be empty"));
+        for id in [
+            "a\nb",
+            "\n",
+            "tab\there",
+            "nul\0",
+            "esc\u{1b}[0m",
+            "del\u{7f}",
+        ] {
+            assert_eq!(
+                check_id(id),
+                Err("an id cannot have a control character in it"),
+                "{id:?}"
+            );
+        }
     }
 }

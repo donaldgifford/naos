@@ -71,6 +71,13 @@ struct Args {
     #[arg(long, requires = "api_socket")]
     reusable: bool,
 
+    /// A name for this naos, which "ctl info" repeats as "id" along with
+    /// the process's pid. naos makes nothing of it: it is for whoever
+    /// starts the process to tell that what answers on a socket is what
+    /// they started.
+    #[arg(long, value_name = "TEXT", value_parser = parse_id)]
+    id: Option<String>,
+
     /// Read the VM's definition from a JSON file. Its fields are named in
     /// DEVELOPMENT.md. A field it leaves out takes the default of its flag.
     #[arg(long, value_name = "FILE")]
@@ -155,7 +162,9 @@ struct Args {
 enum Command {
     /// Send one request to a running naos and print its answer.
     ///
-    /// "info" prints the VM's state and definition. "pause" stops the guest
+    /// "info" prints the VM's state and definition, and "watch" prints
+    /// them on one line now and again at every change, until it is
+    /// interrupted or naos ends. "pause" stops the guest
     /// where it is and "resume" lets it go on. "stop" ends the VM, as
     /// pulling its plug would: it is not a request to the guest. "shutdown"
     /// ends naos.
@@ -179,6 +188,11 @@ enum Command {
         #[arg(value_name = "FILE")]
         definition: Option<PathBuf>,
     },
+}
+
+/// Take the name given with `--id`, if it is one.
+fn parse_id(text: &str) -> Result<String, &'static str> {
+    protocol::check_id(text).map(|()| text.to_owned())
 }
 
 impl Args {
@@ -315,6 +329,7 @@ fn main() -> Result<()> {
         } else {
             Rule::OneShot
         },
+        id: args.id.as_deref(),
         test_device: args.virtio_test_device,
     };
     control::run(config, &options)
@@ -788,5 +803,23 @@ mod tests {
         let file = r#"{"kernel": "/k", "net": {"tap": "t0", "address": "192.168.7.2/24"}}"#;
         assert!(over(file, &[]).is_err());
         assert!(over(file, &["--gateway", "192.168.7.1"]).is_ok());
+    }
+
+    // `--id` is any text on one line. It says nothing about a VM, so it
+    // can be given to a naos that has none.
+    #[test]
+    fn an_id_is_some_text_on_one_line() {
+        assert_eq!(parse(&[]).unwrap().id, None);
+        for id in ["web", "web-1.prod", "with space", "0"] {
+            assert_eq!(parse(&["--id", id]).unwrap().id.as_deref(), Some(id));
+        }
+        for id in ["", "a\nb", "tab\there", "esc\u{1b}"] {
+            let error = parse(&["--id", id]).unwrap_err().to_string();
+            assert!(error.contains("an id cannot"), "{id:?}: {error}");
+        }
+        let empty = Args::try_parse_from(["naos-linux", "--api-socket", "/s", "--id", "web"]);
+        let empty = empty.unwrap();
+        assert_eq!(empty.id.as_deref(), Some("web"));
+        assert_eq!(empty.over(None).unwrap(), None);
     }
 }
