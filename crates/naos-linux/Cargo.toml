@@ -13,8 +13,10 @@ rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Minimum viable KVM-based hypervisor, Linux x86_64 backend"
-publish = false
-keywords = ["vmm", "virtualization", "hypervisor"]
+readme = "../../README.md"
+# The tests boot guests from files that are not in the package.
+exclude = ["tests/"]
+keywords = ["vmm", "virtualization", "hypervisor", "kvm"]
 categories = ["virtualization"]
 
 
@@ -43,7 +45,7 @@ vm-superio = "0.8.1"
 vmm-sys-util = "0.15.0"
 # naos-api: a VM's definition and the control socket's protocol, which the
 # manager shares. `clap` makes the two disk settings parse as flags.
-naos-api = { path = "../naos-api", features = ["clap"] }
+naos-api = { path = "../naos-api", version = "0.1.0", features = ["clap"] }
 serde.workspace = true
 serde_json.workspace = true
 # Planned MVP dependencies (see DESIGN-naos-linux "Crate dependencies"):

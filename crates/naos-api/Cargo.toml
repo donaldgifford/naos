@@ -6,7 +6,9 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 repository.workspace = true
-publish = false
+readme = "../../README.md"
+keywords = ["vmm", "virtualization", "hypervisor", "kvm"]
+categories = ["virtualization"]
 
 [features]
 # clap: the disk settings and the names of the requests are also words on

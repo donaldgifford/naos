@@ -6,6 +6,12 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [unreleased]
 
+### Miscellaneous Tasks
+
+- The crates can be published, and a tag publishes them
+
+## [0.1.0] - 2026-12-29
+
 ### Features
 
 - Naos-linux mvp
