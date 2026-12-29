@@ -34,7 +34,7 @@ const TUN_DEVICE: &str = "/dev/net/tun";
 const SIOCBRADDIF: libc::Ioctl = 0x89a2;
 
 /// The number of `CAP_NET_ADMIN`, from `linux/capability.h`.
-const CAP_NET_ADMIN: u32 = 12;
+pub const CAP_NET_ADMIN: u32 = 12;
 
 /// What every tap the manager makes is called, before its number.
 const TAP_PREFIX: &str = "naos-";
@@ -140,12 +140,6 @@ impl Network {
         &self.bridge
     }
 
-    /// The address guests reach everything else through.
-    #[must_use]
-    pub const fn gateway(&self) -> Ipv4Addr {
-        self.gateway
-    }
-
     /// The lowest address of the subnet that a VM can have and none has:
     /// not the network's own, not the one for broadcasts, not the
     /// gateway's, and none of `used`. `None` when none is left.
@@ -225,8 +219,7 @@ pub fn has_net_admin() -> bool {
 }
 
 /// The capabilities in effect, from the text of a `/proc/<pid>/status`.
-#[must_use]
-pub fn effective_capabilities(status: &str) -> Option<u64> {
+fn effective_capabilities(status: &str) -> Option<u64> {
     let held = status
         .lines()
         .find_map(|line| line.strip_prefix("CapEff:"))?;

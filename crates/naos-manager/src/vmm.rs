@@ -21,6 +21,8 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt, Interest};
 use tokio::net::UnixStream;
 use tokio::process::{Child, Command};
 
+use crate::net;
+
 /// How long a VMM has to answer a request. Every request but `stop` and
 /// `reboot` is answered as soon as it is read.
 pub const ANSWER_LIMIT: Duration = Duration::from_secs(10);
@@ -180,9 +182,6 @@ pub struct Launch<'a> {
     pub directory: &'a Path,
 }
 
-/// The number of `CAP_NET_ADMIN`, from `linux/capability.h`.
-const CAP_NET_ADMIN: libc::c_ulong = 12;
-
 /// The version of the capability system calls that has 64 bits of them,
 /// in two parts: `_LINUX_CAPABILITY_VERSION_3`.
 const CAPABILITY_VERSION: u32 = 0x2008_0522;
@@ -209,18 +208,31 @@ struct CapabilityData {
 /// A program is given capabilities by the ambient set and by the
 /// inheritable set. The inheritable set is emptied, and the kernel then
 /// empties the ambient set itself: a capability is ambient only while it
-/// is inheritable. A VMM run by root has every capability its bounding
-/// set allows, so `CAP_NET_ADMIN` is taken out of that as well, where
-/// this thread may: it needs `CAP_SETPCAP`, and a manager that is not
-/// root and lacks it has a child that is not root either, for which the
-/// first is enough.
+/// is inheritable. That is enough for a VMM that is not run by root.
+///
+/// One that is run by root has every capability its bounding set allows,
+/// whatever it inherits, so `CAP_NET_ADMIN` is taken out of that set as
+/// well. Taking it out needs `CAP_SETPCAP`. A manager that is not root
+/// and lacks it loses nothing: its VMM is not root either. A manager that
+/// is root and lacks it cannot keep the capability from its VMM, and
+/// starts none. Root's VMM still holds every other capability root has:
+/// the manager is not meant to be run as root.
 ///
 /// Called between `fork` and `exec`: it makes system calls and nothing
 /// else.
 fn shed_capabilities() -> io::Result<()> {
-    // May be refused, as said above.
-    // SAFETY: this request of prctl takes numbers and no pointer.
-    unsafe { libc::prctl(libc::PR_CAPBSET_DROP, CAP_NET_ADMIN, 0, 0, 0) };
+    let capability = libc::c_ulong::from(net::CAP_NET_ADMIN);
+    // SAFETY: this request of prctl takes numbers and no pointer, and
+    // geteuid takes nothing.
+    let (dropped, root) = unsafe {
+        (
+            libc::prctl(libc::PR_CAPBSET_DROP, capability, 0, 0, 0),
+            libc::geteuid() == 0,
+        )
+    };
+    if dropped == -1 && root {
+        return Err(io::Error::last_os_error());
+    }
     let mut header = CapabilityHeader {
         version: CAPABILITY_VERSION,
         pid: 0,

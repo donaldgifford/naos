@@ -97,6 +97,15 @@ fn ip(args: &[&str]) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 
+/// The MAC of the bridge, which is the gateway's to a guest.
+fn bridge_mac() -> String {
+    let link = ip(&["-oneline", "link", "show", "dev", "naos0"]);
+    let (_, mac) = link
+        .split_once("link/ether ")
+        .expect("the bridge has a MAC");
+    mac.split_whitespace().next().unwrap().to_owned()
+}
+
 /// Every interface of this network namespace whose name is one the
 /// manager gives a tap. Asked of `ip`, because `/sys` shows the
 /// interfaces of the namespace it was mounted in.
@@ -196,11 +205,15 @@ fn two_vms_reach_each_other_and_the_host() {
     );
     // A tap is made when the VM is started, and not before.
     assert_eq!(taps(), Vec::<String>::new());
+    let gateway_mac = bridge_mac();
 
     assert_eq!(daemon.ok(&["start", "a"]), "a: running\n");
     assert_eq!(daemon.ok(&["start", "b"]), "b: running\n");
     assert_eq!(taps(), ["naos-2", "naos-3"]);
     assert_eq!(on_the_bridge(), ["naos-2", "naos-3"]);
+    // The gateway is where it was: a bridge that was given no address
+    // takes the lowest among its ports'.
+    assert_eq!(bridge_mac(), gateway_mac);
     // A tap is its maker's, who is the only one that may attach to it
     // without a capability.
     for tap in ["naos-2", "naos-3"] {
@@ -230,6 +243,14 @@ fn two_vms_reach_each_other_and_the_host() {
     );
 
     assert_eq!(daemon.ok(&["stop", "--all"]), "a: stopped\nb: stopped\n");
+    assert_eq!(taps(), Vec::<String>::new());
+    assert_eq!(bridge_mac(), gateway_mac);
+
+    // A tap that was left, as one is whose removal failed, goes with its
+    // VM at the latest: after that nothing would know whose it was.
+    ip(&["tuntap", "add", "dev", "naos-2", "mode", "tap"]);
+    assert_eq!(taps(), ["naos-2"]);
+    assert_eq!(daemon.ok(&["rm", "a"]), "a: deleted\n");
     assert_eq!(taps(), Vec::<String>::new());
 }
 

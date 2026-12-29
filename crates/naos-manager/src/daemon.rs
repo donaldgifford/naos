@@ -53,8 +53,8 @@ struct Args {
     #[arg(long, value_name = "DIR")]
     runtime_dir: Option<PathBuf>,
 
-    /// The naos-linux binary to run VMs with. The default is what the
-    /// configuration says, then $NAOS_VMM, then the naos-linux beside this
+    /// The naos-linux binary to run VMs with. The default is $NAOS_VMM,
+    /// then what the configuration says, then the naos-linux beside this
     /// naosd, then the one on the PATH.
     #[arg(long, value_name = "PATH")]
     vmm: Option<PathBuf>,
@@ -78,12 +78,14 @@ enum Command {
 }
 
 /// The VMM to use: the one given, or the first of the defaults there is.
-fn find_vmm(given: Option<PathBuf>) -> Result<PathBuf> {
-    let named = given.or_else(|| {
-        std::env::var_os("NAOS_VMM")
-            .filter(|path| !path.is_empty())
-            .map(PathBuf::from)
-    });
+fn find_vmm(given: Option<PathBuf>, configured: Option<PathBuf>) -> Result<PathBuf> {
+    let named = given
+        .or_else(|| {
+            std::env::var_os("NAOS_VMM")
+                .filter(|path| !path.is_empty())
+                .map(PathBuf::from)
+        })
+        .or(configured);
     if let Some(vmm) = named {
         let vmm = std::path::absolute(&vmm)
             .with_context(|| format!("{} cannot be made an absolute path", vmm.display()))?;
@@ -119,7 +121,7 @@ pub fn main() -> Result<()> {
         Some(named) => Config::read(named, true)?,
         None => Config::read(Path::new(config::DEFAULT_PATH), false)?,
     };
-    let vmm = find_vmm(args.vmm.or(config.vmm))?;
+    let vmm = find_vmm(args.vmm, config.vmm)?;
     let network = network(config.network.as_ref())?;
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()

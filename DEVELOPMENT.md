@@ -742,8 +742,8 @@ Things to know:
   `console.log` is the guest's serial output and `vmm.log` is what the VMM
   itself printed. When a start fails, the reason `naos` prints is the last
   error in `vmm.log`.
-- `naosd` runs the `naos-linux` beside its own binary. `--vmm`, `vmm` in its
-  configuration, or `$NAOS_VMM` names another.
+- `naosd` runs the `naos-linux` beside its own binary. `--vmm`, `$NAOS_VMM` or
+  `vmm` in its configuration names another, the first of them that is there.
 - Its configuration is `/etc/naos/naosd.toml`, or the file `--config` names.
   It need not be there. A key in it that `naosd` does not know stops `naosd`
   with an error that names the key. `dist/naosd.toml` is an example.

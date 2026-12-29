@@ -682,6 +682,7 @@ that have no cards.
 vmm = "/usr/bin/naos-linux"
 
 [network]
+kind = "bridge"
 bridge = "naos0"
 subnet = "10.0.16.0/24"
 gateway = "10.0.16.1"

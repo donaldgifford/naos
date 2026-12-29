@@ -4,8 +4,9 @@
 # file runs VMs that have no network cards. A key that naosd does not know
 # is an error, and naosd does not start.
 
-# The naos-linux binary to run VMs with. Without it: $NAOS_VMM, then the
-# naos-linux beside naosd, then the one on the PATH.
+# The naos-linux binary to run VMs with. The flag --vmm and
+# $NAOS_VMM come before it. Without any: the naos-linux beside naosd, then
+# the one on the PATH.
 vmm = "/usr/local/bin/naos-linux"
 
 # The network that a VM's card is on. naosd makes a tap for each VM that

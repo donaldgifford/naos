@@ -258,7 +258,12 @@ impl Store {
             .mode(0o700)
             .create(&directory)
             .with_context(|| format!("Failed to make {}", directory.display()))?;
-        self.write_record(record)
+        let written = self.write_record(record);
+        if written.is_err() {
+            // The directory was made here, and holds no VM.
+            let _ = std::fs::remove_dir_all(&directory);
+        }
+        written
     }
 
     /// Write a VM's record.

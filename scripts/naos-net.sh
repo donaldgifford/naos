@@ -209,6 +209,12 @@ up() {
 bridge() {
   if ! tap_exists; then
     ip link add name "${TAP}" type bridge
+    # A bridge that was given no address of its own takes the lowest of
+    # its ports', and so changes it as taps come and go, under guests
+    # that know their gateway by it. Giving it the one it has keeps it.
+    local mac
+    mac="$(ip -oneline link show dev "${TAP}" | sed -n 's|.*link/ether \([0-9a-f:]*\).*|\1|p')"
+    ip link set dev "${TAP}" address "${mac}"
   fi
   # As in "up": one address, so that "nat" has one network to work from.
   ip -4 addr flush dev "${TAP}"

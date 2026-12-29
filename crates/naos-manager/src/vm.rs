@@ -148,9 +148,14 @@ impl Task {
             .await
             .map_err(|error| failed(error.to_string()))?
             .map_err(|error| failed(format!("{error:#}")))?;
-        self.set(State::Created, Status::None, "")
-            .await
-            .map_err(|error| failed(format!("{error:#}")))?;
+        if let Err(error) = self.set(State::Created, Status::None, "").await {
+            // Nothing of a VM that was not made is left: a record that
+            // stayed would hold its name, and its address with no VM in
+            // the list to say that it is taken.
+            let (store, name) = (Arc::clone(&self.shared.store), self.record.name.clone());
+            let _ = tokio::task::spawn_blocking(move || store.remove(&name)).await;
+            return Err(failed(format!("{error:#}")));
+        }
         Ok(self.vm())
     }
 
@@ -521,10 +526,19 @@ impl Task {
     }
 
     /// Remove the tap of a VM that has a card, if the tap is there.
+    ///
+    /// Not if the VM's address is no longer one of the network's: the
+    /// network was changed, the VM cannot be started on it, and a tap of
+    /// that name is by now another VM's.
     async fn remove_tap(&self) -> Result<()> {
         let Some(assigned) = &self.record.network else {
             return Ok(());
         };
+        if let Ok(network) = &self.shared.network
+            && network.card(assigned).is_err()
+        {
+            return Ok(());
+        }
         let tap = assigned.tap.clone();
         tokio::task::spawn_blocking(move || net::remove_tap(&tap))
             .await
@@ -593,6 +607,10 @@ impl Task {
         self.set(State::Deleting, before.1, &message)
             .await
             .map_err(|error| failed(format!("{error:#}")))?;
+        // A tap whose removal failed when the VM stopped, or that was
+        // left when something else answered on the VM's socket. After
+        // this nothing would know that it was the VM's.
+        self.note(self.remove_tap().await);
         let (store, name) = (Arc::clone(&self.shared.store), self.record.name.clone());
         let removed = tokio::task::spawn_blocking(move || store.remove(&name))
             .await
