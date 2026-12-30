@@ -13,6 +13,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 ### Testing
 
 - A write that finished before the first pause is tried again
+- A VMM was asked to shut down, whichever request was read last
 
 ### Miscellaneous Tasks
 
