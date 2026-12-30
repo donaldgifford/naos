@@ -463,11 +463,32 @@ const WRITTEN_MIB: usize = 64;
 /// The guest has four writers going at once, each handing the device four
 /// megabytes at a time, so that at any moment the device has a queue of
 /// requests it has been given and not yet done.
+///
+/// A run in which no pause fell inside the write has shown nothing of
+/// this, and is no failure of the VMM: a fast host can finish the write
+/// before the first pause is asked for. Such a run is made again, a few
+/// times. Everything else is checked in every run.
 fn disk_writes_stop_at_a_pause_and_are_whole_after_resume(engine: &str, cache: &str) {
     if !can_run() {
         return;
     }
     let name = format!("write_{engine}_{cache}");
+    for run in 1..=WRITE_RUNS {
+        if a_write_is_paused_and_is_whole(&name, engine, cache) > 0 {
+            return;
+        }
+        eprintln!("{name}: no pause fell inside the write, in run {run}");
+    }
+    panic!("{name}: no pause fell inside the write in {WRITE_RUNS} runs");
+}
+
+/// How many times the write test is run for a pause to fall inside the
+/// write.
+const WRITE_RUNS: usize = 5;
+
+/// One run of the write test. It returns how many pauses fell inside the
+/// write.
+fn a_write_is_paused_and_is_whole(name: &str, engine: &str, cache: &str) -> usize {
     let image = marked_image(&format!("control_e2e_{name}.img"), DISK_MIB);
     // Direct, so that the guest's writes go to the device as they are
     // made. Each writer has its own sixteen megabytes.
@@ -483,7 +504,7 @@ fn disk_writes_stop_at_a_pause_and_are_whole_after_resume(engine: &str, cache: &
         "--drive-cache",
         cache,
     ];
-    let mut naos = Naos::start(&name, script, &flags);
+    let mut naos = Naos::start(name, script, &flags);
     naos.wait_for("writing");
 
     // In blocks of 4 KiB, which is as small as the guest's writes get.
@@ -512,11 +533,6 @@ fn disk_writes_stop_at_a_pause_and_are_whole_after_resume(engine: &str, cache: &
         // Let the guest get somewhere before the next one.
         std::thread::sleep(Duration::from_millis(5));
     }
-    // Otherwise this test saw nothing.
-    assert!(
-        paused_mid_write > 0,
-        "{name}: no pause fell inside the write"
-    );
 
     // Everything the guest wrote, and nothing else.
     naos.ok("pause");
@@ -533,6 +549,7 @@ fn disk_writes_stop_at_a_pause_and_are_whole_after_resume(engine: &str, cache: &
     naos.ok("stop");
     naos.ends_cleanly();
     let _ = std::fs::remove_file(&image);
+    paused_mid_write
 }
 
 #[test]
