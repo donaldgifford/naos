@@ -25,7 +25,8 @@ naos-linux needs:
 - **mise.** `mise trust && mise install` installs the pinned Rust toolchain,
   `just`, and every tool the recipes use. Without mise, `rust-toolchain.toml`
   selects current stable through rustup, and you install the other tools
-  yourself.
+  yourself. A distribution's `just` can be too old for the `justfile`:
+  Ubuntu 24.04 has 1.21, which stops at the first `[group]`.
 - **Build essentials for the test kernel:** `gcc`, `make`, `flex`, `bison`,
   `bc`, `libelf-dev` (or your distro's equivalent), `libssl-dev`. On NixOS these
   come in via a one-shot `nix-shell -p` invocation documented below — we are
@@ -906,7 +907,9 @@ for the taps of VMs that have network cards. `dist/naosd.toml` is an
 example of its configuration, `/etc/naos/naosd.toml`.
 
 From nothing to two VMs that reach each other, as root where it says
-`sudo`:
+`sudo`. These steps were run as they are written on a new Ubuntu 24.04 on
+2026-12-30, with the test kernel, the initramfs and the key from the
+sections above:
 
 ```bash
 just build --release
