@@ -1,7 +1,7 @@
 [tools]
 # llvm-tools is for cargo-llvm-cov. rust-toolchain.toml declares the same
 # components for anyone driving rustup directly.
-rust = { version = "1.100", mr_boxington = true, components = "rustfmt,clippy,llvm-tools" }
+rust = { version = "1.101", mr_boxington = true, components = "rustfmt,clippy,llvm-tools" }
 # renovate: datasource=github-releases depName=jdx/mr-boxington
 mr-boxington = "1.31.0"
 
