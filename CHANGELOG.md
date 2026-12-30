@@ -10,6 +10,10 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 
 - A release that was cut off can be finished
 
+### Testing
+
+- A write that finished before the first pause is tried again
+
 ### Miscellaneous Tasks
 
 - The text of the licence, and no tmp/
