@@ -6,6 +6,12 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 
 ## [unreleased]
 
+### Bug Fixes
+
+- A release that was cut off can be finished
+
+## [0.2.0] - 2026-12-29
+
 ### Features
 
 - [**breaking**] Naos, the command-line client, is a crate of its own

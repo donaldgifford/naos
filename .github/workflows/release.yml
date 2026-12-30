@@ -6,6 +6,18 @@ on:
   push:
     tags:
       - 'v*'
+  # To finish a release that was cut off: run this by hand, from main, and
+  # name the tag. A run that a tag starts uses the workflow as it was at
+  # the tag, which is the one that was cut off.
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: The tag to release, which exists already (vX.Y.Z)
+        required: true
+        type: string
+
+env:
+  TAG: ${{ inputs.tag || github.ref_name }}
 
 permissions: {}
 
@@ -21,17 +33,26 @@ jobs:
       contents: read
       id-token: write
     steps:
+      # The crates are the tag's. The script that publishes them is this
+      # workflow's own, so that a mended one can finish an old tag.
       - uses: actions/checkout@v6
+        with:
+          ref: ${{ env.TAG }}
+      - uses: actions/checkout@v6
+        with:
+          path: .release
+          sparse-checkout: scripts/publish-crates.sh
+          sparse-checkout-cone-mode: false
       - name: Set up mise
         uses: jdx/mise-action@v4
         with:
           experimental: true
       - uses: rust-lang/crates-io-auth-action@v1
         id: auth
-      # naos-api first, which the others depend on: cargo orders them.
-      # naos-macos is a placeholder and is `publish = false`.
+      # Each crate, in the order they depend on each other, but for one
+      # whose version is on crates.io already.
       - name: Publish
-        run: cargo publish --workspace --exclude naos-macos
+        run: .release/scripts/publish-crates.sh
         env:
           CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
 
@@ -44,6 +65,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
+          ref: ${{ env.TAG }}
           fetch-depth: 0
       - name: Install git-cliff
         uses: jdx/mise-action@v4
@@ -55,4 +77,3 @@ jobs:
         run: gh release create "$TAG" --title "$TAG" --notes-file RELEASE_NOTES.md
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ github.ref_name }}
