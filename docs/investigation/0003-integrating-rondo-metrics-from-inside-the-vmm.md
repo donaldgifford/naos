@@ -143,8 +143,10 @@ closely enough here to be written again.
 
 ### 1. The dependency is small
 
-- rondo builds on Rust 1.92 (`cargo check`), although its `Cargo.toml`
-  says 1.93. naos's minimum need not move.
+- rondo builds on Rust 1.92 (`cargo check`). Its workspace says 1.93,
+  and the crate `rondo` does not take that over, so it declares no
+  minimum of its own. naos's minimum need not move, as long as rondo's
+  stays at or below it.
 - Without features rondo needs `serde`, `serde_json`, `thiserror` and
   `memmap2`. `naos-linux` has all of them in its tree already but
   **`memmap2`**, which is one crate with one dependency, `libc`.
@@ -272,7 +274,8 @@ In the order they would be met:
 3. A reader can see a **half-written slot** (finding 4).
 4. `record` needs `&mut`, so there is no handle a second thread can hold.
    With a sampler (finding 3) this does not matter.
-5. Its minimum Rust version says 1.93 and is 1.92 or lower.
+5. Its workspace says Rust 1.93 and the crate declares no minimum. A
+   dependency's minimum must not be above naos's, which is 1.92.
 6. Its demo VMM shows a pattern, a lock and a record at every exit, that
    naos should not copy.
 
@@ -313,8 +316,9 @@ missing is on the reader's side, and is small.
 <!--docz:recommendation:start-->
 ## Recommendation
 
-1. Mend rondo first, in rondo: a read-only open, an open that reads the
-   schema from the store, and a write that a reader cannot see half of.
+1. Mend rondo first, in rondo: a read-only open (rondo issue 6), an open
+   that reads the schema from the store (issue 7), and a write that a
+   reader cannot see half of (issue 8).
    Then release it as 0.1.0. Each is small, and each is a thing naos
    would otherwise carry a workaround for.
 2. Write a design for the integration, from the open questions below.
