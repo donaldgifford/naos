@@ -19,6 +19,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 - The text of the licence, and no tmp/
 - Each crate carries the licence, and the install steps were run
 - Rust 1.101 to build with, and 1.100 as the minimum
+- Remove .forge-lock.hcl
 
 ## [0.2.0] - 2026-12-29
 
