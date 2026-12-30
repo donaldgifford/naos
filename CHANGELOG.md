@@ -10,6 +10,10 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 
 - A release that was cut off can be finished
 
+### Documentation
+
+- INV-0003, integrating rondo for metrics from inside the VMM
+
 ### Testing
 
 - A write that finished before the first pause is tried again

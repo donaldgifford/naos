@@ -17,5 +17,6 @@ Design docs, plans, and implementation docs can reference investigations by ID
 | --- | --- | --- | --- | --- | --- |
 | INV-0001 | What can naos learn from virtax's VMM | In Progress | 2026-12-17 | Donald Gifford | [0001-what-can-naos-learn-from-virtaxs-vmm.md](0001-what-can-naos-learn-from-virtaxs-vmm.md) |
 | INV-0002 | The manager's stack: axum, utoipa and a Unix socket | Concluded | 2026-12-29 | Donald Gifford | [0002-the-managers-stack-axum-utoipa-and-a-unix-socket.md](0002-the-managers-stack-axum-utoipa-and-a-unix-socket.md) |
+| INV-0003 | Integrating rondo: metrics from inside the VMM | Open | 2026-12-30 | Donald Gifford | [0003-integrating-rondo-metrics-from-inside-the-vmm.md](0003-integrating-rondo-metrics-from-inside-the-vmm.md) |
 <!-- markdownlint-restore -->
 <!-- END DOCZ AUTO-GENERATED -->
