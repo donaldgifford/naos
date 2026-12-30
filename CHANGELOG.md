@@ -10,6 +10,10 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 
 - A release that was cut off can be finished
 
+### Miscellaneous Tasks
+
+- The text of the licence, and no tmp/
+
 ## [0.2.0] - 2026-12-29
 
 ### Features
