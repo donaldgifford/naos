@@ -55,6 +55,10 @@ workspace = true
 Without that table the workspace lints do not apply to the crate, and clippy
 passes without checking anything.
 
+A crate that is published also has a `LICENSE` that is a link to the
+repository's (`ln -s ../../LICENSE crates/<name>/LICENSE`): cargo packages
+what is in the crate's own directory, and follows the link.
+
 ## Releasing
 
 Tag a commit on `main` and push the tag:

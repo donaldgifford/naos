@@ -17,6 +17,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 ### Miscellaneous Tasks
 
 - The text of the licence, and no tmp/
+- Each crate carries the licence, and the install steps were run
 
 ## [0.2.0] - 2026-12-29
 
