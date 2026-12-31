@@ -104,8 +104,8 @@ flowchart LR
 
 1. Read rondo: its public API, what `Store::open` and a write do, and how
    its own demo VMM embeds it.
-2. Check the dependency: `cargo check` of rondo on Rust 1.92, which is
-   naos's minimum, and the crates rondo needs that `naos-linux` does not
+2. Check the dependency: `cargo check` of rondo on Rust 1.92, which was
+   naos's minimum then, and the crates rondo needs that `naos-linux` does not
    have already.
 3. Write a spike outside the repository, three small programs against
    rondo's source:
@@ -145,8 +145,9 @@ closely enough here to be written again.
 
 - rondo builds on Rust 1.92 (`cargo check`). Its workspace says 1.93,
   and the crate `rondo` does not take that over, so it declares no
-  minimum of its own. naos's minimum need not move, as long as rondo's
-  stays at or below it.
+  minimum of its own. naos's minimum has since moved to 1.100, for
+  reasons of its own, and rondo's must stay at or below it (rondo
+  issue 9).
 - Without features rondo needs `serde`, `serde_json`, `thiserror` and
   `memmap2`. `naos-linux` has all of them in its tree already but
   **`memmap2`**, which is one crate with one dependency, `libc`.
@@ -275,7 +276,8 @@ In the order they would be met:
 4. `record` needs `&mut`, so there is no handle a second thread can hold.
    With a sampler (finding 3) this does not matter.
 5. Its workspace says Rust 1.93 and the crate declares no minimum. A
-   dependency's minimum must not be above naos's, which is 1.92.
+   dependency's minimum must not be above naos's, which is now 1.100
+   (rondo issue 9).
 6. Its demo VMM shows a pattern, a lock and a record at every exit, that
    naos should not copy.
 

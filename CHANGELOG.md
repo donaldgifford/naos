@@ -14,6 +14,7 @@ this project adheres to [Semantic Versioning](https://semver.org/).
 
 - INV-0003, integrating rondo for metrics from inside the VMM
 - INV-0003 names the rondo issues and is exact about its Rust version
+- INV-0003 says the minimum Rust version as it now is
 
 ### Testing
 
