@@ -223,7 +223,7 @@ async fn a_vm_is_started_asked_things_and_stopped() {
         (stopped.state, stopped.status),
         (State::Stopped, Status::None)
     );
-    assert_eq!(vmm.last_request(), Some(Request::Shutdown));
+    assert!(vmm.asked_to_shut_down(), "{:?}", vmm.requests());
     assert!(!alive(pid));
     assert!(!host.paths.run("web").exists());
     assert_eq!(host.manager.host().memory_given_mib, 0);
@@ -266,7 +266,7 @@ async fn a_vm_that_stops_by_itself_is_stopped_and_its_vmm_ended() {
     vmm.tell(State::Stopped, None);
     let vm = host.until("web", |vm| vm.state == State::Stopped).await;
     assert_eq!((vm.status, vm.status_message.as_str()), (Status::None, ""));
-    assert_eq!(vmm.last_request(), Some(Request::Shutdown));
+    assert!(vmm.asked_to_shut_down(), "{:?}", vmm.requests());
     gone(pid).await;
     assert!(!host.paths.run("web").exists());
 
@@ -785,7 +785,7 @@ async fn a_vmm_is_ended_by_the_first_way_of_asking_that_it_obeys() {
         (State::Stopped, Status::None)
     );
     assert!(!alive(pid));
-    assert_eq!(vmm.last_request(), Some(Request::Shutdown));
+    assert!(vmm.asked_to_shut_down(), "{:?}", vmm.requests());
     // It ends at the second SIGTERM it is sent, and was sent no third.
     assert_eq!(std::fs::read_to_string(&signals).unwrap(), "term\nterm\n");
     // It was waited for after `shutdown` and after the first SIGTERM.
@@ -931,7 +931,7 @@ async fn a_vmm_that_answers_with_the_vms_id_is_adopted() {
         (State::Stopped, Status::Error)
     );
     assert_eq!(halted.status_message, "the VM failed: a vCPU thread ended");
-    assert_eq!(vmm.last_request(), Some(Request::Shutdown));
+    assert!(vmm.asked_to_shut_down(), "{:?}", vmm.requests());
     assert!(!alive(pid));
     last.shutdown().await;
     drop(vmm);

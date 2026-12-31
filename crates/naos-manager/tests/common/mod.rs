@@ -231,15 +231,19 @@ impl StandIn {
         }
     }
 
-    /// The last request, once it is a `shutdown` or a moment has gone
-    /// by. A request is read here a moment after the manager sent it, and
-    /// a `shutdown` is the last a VMM is sent.
-    pub fn last_request(&self) -> Option<Request> {
+    /// Whether the VMM was asked to shut down, waited for a moment. A
+    /// request is read here a moment after the manager sent it. It is
+    /// not asked whether `shutdown` was the last: each connection is
+    /// read by a thread of its own, so a `watch` that was sent first on
+    /// another connection can be read after it.
+    pub fn asked_to_shut_down(&self) -> bool {
         let end = Instant::now() + Duration::from_secs(10);
         loop {
-            let last = self.requests().last().copied();
-            if last == Some(Request::Shutdown) || Instant::now() >= end {
-                return last;
+            if self.requests().contains(&Request::Shutdown) {
+                return true;
+            }
+            if Instant::now() >= end {
+                return false;
             }
             thread::sleep(Duration::from_millis(1));
         }
