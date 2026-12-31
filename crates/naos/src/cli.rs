@@ -174,8 +174,7 @@ fn table(vms: &[Vm]) -> String {
                 format!("{} MiB", vm.spec.memory_mib),
                 // Without the prefix: what is typed after `ssh`.
                 vm.address
-                    .map(|address| address.address().to_string())
-                    .unwrap_or_default(),
+                    .map_or_default(|address| address.address().to_string()),
                 status,
             ]
         })

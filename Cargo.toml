@@ -17,7 +17,7 @@ members = [
 edition = "2024"
 # Minimum supported Rust version. This is separate from the development
 # toolchain pinned in mise.toml; the MSRV job in CI reads this value.
-rust-version = "1.92"
+rust-version = "1.100"
 license = "Apache-2.0"
 repository = "https://github.com/donaldgifford/naos"
 
